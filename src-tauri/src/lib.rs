@@ -1235,7 +1235,12 @@ mod tests {
             .status()
             .expect("run ffmpeg");
         assert!(generated.success(), "could not generate sub-second clip");
-        let app = tauri::test::mock_app();
+        let cache = root.join("cache");
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        // Keep mock preview writes inside this test's temporary fixture.
+        context.config_mut().identifier = cache.to_str().expect("UTF-8 fixture path").to_owned();
+        let app = tauri::test::mock_builder().build(context).expect("mock app");
+        assert_eq!(app.path().app_cache_dir().expect("cache directory"), cache);
         let thumbnail = generate_video_thumbnail_blocking(
             app.handle().clone(),
             clip.to_string_lossy().into_owned(),

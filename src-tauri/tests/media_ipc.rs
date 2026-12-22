@@ -49,10 +49,28 @@ fn invoke(webview: &WebviewWindow<MockRuntime>, cmd: &str, body: Value) -> Resul
         })
 }
 
-fn mock_app() -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
-    let app = tauri_app_lib::configure_tauri_builder(mock_builder())
-        .build(mock_context(noop_assets()))
-        .expect("mock app");
+struct CacheFixture(PathBuf);
+
+impl CacheFixture {
+    fn new() -> Self {
+        Self(unique_dir("media-ipc-cache"))
+    }
+}
+
+impl Drop for CacheFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mock_app(cache: &CacheFixture) -> (App<MockRuntime>, WebviewWindow<MockRuntime>) {
+    // Tauri's mock identifier defaults to empty. An absolute fixture path makes
+    // its desktop path resolver join directly to our isolated temporary cache.
+    let mut context = mock_context(noop_assets());
+    context.config_mut().identifier = cache.0.to_str().expect("UTF-8 fixture path").to_owned();
+    let app =
+        tauri_app_lib::configure_tauri_builder(mock_builder()).build(context).expect("mock app");
+    assert_eq!(app.path().app_cache_dir().expect("cache directory"), cache.0);
     tauri_app_lib::manage_native_video_state(app.handle());
     tauri_app_lib::manage_decode_arbiter(app.handle());
     let webview =
@@ -72,7 +90,8 @@ fn unique_dir(name: &str) -> PathBuf {
 
 #[test]
 fn stale_decode_generation_is_rejected_over_ipc() {
-    let (app, webview) = mock_app();
+    let cache = CacheFixture::new();
+    let (app, webview) = mock_app(&cache);
     let dir = unique_dir("stale-generation");
     let image_path = dir.join("frame.png");
     image::RgbaImage::from_pixel(32, 16, image::Rgba([10, 20, 30, 255]))
@@ -90,7 +109,13 @@ fn stale_decode_generation_is_rejected_over_ipc() {
     };
 
     let newest = decode(2).expect("current generation decodes");
-    assert!(newest.as_str().is_some_and(|preview| Path::new(preview).exists()), "{newest}");
+    assert!(
+        newest.as_str().is_some_and(|preview| {
+            let preview = Path::new(preview);
+            preview.starts_with(&cache.0) && preview.is_file()
+        }),
+        "{newest}"
+    );
     // An older request delivered after a newer one is obsolete and must not
     // decode (nor demote the item's latest generation).
     assert_eq!(decode(1).expect("stale request resolves"), Value::Null);
@@ -223,7 +248,8 @@ fn media_corpus_plan() {
     };
     let plan: Plan =
         serde_json::from_str(&fs::read_to_string(&plan_path).expect("read plan")).expect("plan");
-    let (app, webview) = mock_app();
+    let cache = CacheFixture::new();
+    let (app, webview) = mock_app(&cache);
     let cache_dir = app.path().app_cache_dir().expect("cache dir");
     for asset in plan.assets.iter().filter(|asset| asset.grant) {
         app.asset_protocol_scope().allow_file(&asset.path).expect("grant fixture");
