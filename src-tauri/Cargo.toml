@@ -2,9 +2,9 @@
 name = "sigma"
 version = "0.2.0"
 authors = ["David Pham <ph0ne@protonmail.com>"]
-description = "Scalable media canvas"
-homepage = "https://github.com/phooning/sigma"
-repository = "https://github.com/phooning/sigma"
+description = "Visual Manager desktop media canvas"
+homepage = "https://github.com/Asynthetic/sigma"
+repository = "https://github.com/Asynthetic/sigma"
 edition = "2021"
 
 [profile.release]
