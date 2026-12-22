@@ -1,18 +1,22 @@
 # Visual Manager
 
-Visual Manager is Asynthetic's local-first workspace for organizing and inspecting files and media on a spatial canvas. It continues the Sigma Canvas project and uses the same repository and Git history.
+<img src="public/visual-manager-titlemark.svg" alt="" width="320" height="56">
 
-The working desktop app uses React, Zustand, and Tauri. Drop supported images and videos onto the canvas, arrange and crop them, loop or scrub videos, and save or load workspace JSON. Desktop media probing, previews, and export use Rust and, for video operations, FFmpeg. The experimental native video compositor has a browser-video fallback.
+Visual Manager is Asynthetic’s local-first spatial workspace for organizing, inspecting, and working with files and media. It continues the Sigma Canvas project and uses the same repository and Git history.
 
-Phase 0 also includes an experimental macOS app built with Rust and GPUI. It provides a pannable, zoomable canvas with selectable, movable objects and bounded, read-only directory discovery with limited PNG and JPEG previews. It runs independently of the Tauri app and uses its own transient state. The native roadmap covers recursive filesystem discovery, image ingestion, durable workspaces, and video feasibility. Full RAW coverage and general-purpose filesystem operations are roadmap items.
+The working desktop preview uses Rust, Tauri, and React. Drop supported images and videos onto the canvas, arrange and crop them, loop or scrub videos, and save or load workspace JSON. Desktop media probing, previews, and export use Rust and, for video operations, FFmpeg. The experimental native video compositor has a browser-video fallback.
+
+The experimental macOS prototype uses Rust and GPUI. It provides a pannable, zoomable canvas with selectable, movable objects and bounded, read-only directory discovery with limited PNG and JPEG previews. It runs independently of the Tauri app and uses its own transient state. The native roadmap covers recursive filesystem discovery, durable asset identity, progressive media ingestion, persistent workspaces, and native video processing.
+
+[Product page](https://asynthetic.io/products/visual-manager/) · [GitHub Releases](https://github.com/Asynthetic/visual-manager/releases)
 
 ## Run the desktop app
 
 Install Node 26 (at least 26.12.1), pnpm 10.32.1, and the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml). Install [Tauri's platform prerequisites](https://v2.tauri.app/start/prerequisites/) and have `ffmpeg` and `ffprobe` on your PATH for video tooling.
 
 ```sh
-git clone https://github.com/Asynthetic/sigma.git
-cd sigma
+git clone https://github.com/Asynthetic/visual-manager.git
+cd visual-manager
 pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
