@@ -4,16 +4,16 @@ Live GitHub metadata identified `Asynthetic/sigma` as public and `main` as the d
 
 ## Branches and active work
 
-Counts show commits on each side of the baseline in the original checkout. Only the default branch and PR #77 head were verified live.
+Counts show commits on each side of the verified baseline. GitHub's compare endpoint confirmed the origin branches below. Local branch counts were checked in the supplied checkout.
 
 | Ref | Base only | Ref only | Observation |
 | --- | ---: | ---: | --- |
 | `main`, `origin/main`, `visual-manager-foundation` | 0 | 0 | Common Phase 0 baseline |
 | `origin/docs/architecture-graph-mvp` | 0 | 1 | Live draft [PR #77](https://github.com/Asynthetic/sigma/pull/77) |
 | `impl-9` | 0 | 1 | Local README commit |
-| `origin/impl-8` | 0 | 2 | Cached implementation branch |
-| `origin/misc4` | 32 | 0 | Cached historical branch |
-| `origin/pre-rel` | 21 | 3 | Cached pre-release branch |
+| `origin/impl-8` | 0 | 2 | Implementation branch |
+| `origin/misc4` | 32 | 0 | Historical branch |
+| `origin/pre-rel` | 21 | 3 | Pre-release branch |
 
 The GitHub search returned PR #77 as the sole open PR at the baseline. Relevant open issues include [#76 architecture graph](https://github.com/Asynthetic/sigma/issues/76), [#66 Linux LOD culling](https://github.com/Asynthetic/sigma/issues/66), [#72 workspace save destination](https://github.com/Asynthetic/sigma/issues/72), [#5 folder import](https://github.com/Asynthetic/sigma/issues/5), and [#41 platform artifacts](https://github.com/Asynthetic/sigma/issues/41). The baseline push's Test and Build and Playwright runs both succeeded. PR #77 had no returned comments. Its description records a Claude Code Review failure caused by the missing GitHub App. The original clone had zero tags. Live tag and release inventory could not be confirmed. The tracked release workflow targets macOS, Windows, and Ubuntu and requests draft releases.
 
