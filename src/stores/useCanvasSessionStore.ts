@@ -415,7 +415,7 @@ export const useCanvasSessionStore = create<CanvasSessionStore>()(
               const description =
                 result.error ??
                 (result.reason === "invalid"
-                  ? "Selected file is not a valid Sigma config."
+                  ? "Selected file is not a valid workspace file."
                   : "Failed to load config.");
               notify.error("Load failed", { description });
             }

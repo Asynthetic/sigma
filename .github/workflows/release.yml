@@ -62,11 +62,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.event.inputs.release_tag || github.ref_name }}
-          releaseName: "SIGMA Canvas Studio ${{ github.event.inputs.release_tag || github.ref_name }}"
+          releaseName: "Visual Manager ${{ github.event.inputs.release_tag || github.ref_name }}"
           releaseBody: |
-            Initial public build of SIGMA Canvas Studio.
-
-            SIGMA is a spatial canvas for structuring and editing photos and videos.
+            Visual Manager desktop release for spatial organization and inspection of local images and videos.
+            Installers retain the Sigma Canvas Studio package name for upgrade compatibility.
 
             ### Downloads
             - Windows: `.exe` / `.msi`

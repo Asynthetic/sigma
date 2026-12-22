@@ -64,6 +64,9 @@ jobs:
       - name: Test Rust
         run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets --all-features
 
+      - name: Test native domain core
+        run: cargo test --locked --manifest-path native/core/Cargo.toml
+
       - name: Check benchmark baselines
         run: pnpm bench:check
 

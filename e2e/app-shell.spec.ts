@@ -10,13 +10,19 @@ test("opens the settings dialog from the HUD and closes it with Escape", async (
   page,
 }) => {
   await gotoApp(page);
+  await expect(page).toHaveTitle("Visual Manager");
   await openSettings(page);
 
   await expect(page.getByRole("tab", { name: "General" })).toBeVisible();
   await expect(page.getByRole("tab", { name: "Appearance" })).toBeVisible();
   await expect(page.getByRole("tab", { name: "Hotkeys" })).toBeVisible();
   await expect(page.getByRole("tab", { name: "Debug" })).toBeVisible();
-  await expect(page.getByRole("tab", { name: "About" })).toBeVisible();
+  await page.getByRole("tab", { name: "About" }).click();
+  await expect(page.getByText("Visual Manager", { exact: true })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Source code" })).toHaveAttribute(
+    "href",
+    "https://github.com/Asynthetic/sigma",
+  );
 
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog", { name: "Settings" })).toBeHidden();

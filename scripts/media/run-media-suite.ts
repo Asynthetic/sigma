@@ -1,4 +1,4 @@
-// Sigma media suite orchestrator.
+// Visual Manager media suite orchestrator.
 //
 //   node scripts/media/run-media-suite.ts --tier smoke|full|perf|soak [options]
 //

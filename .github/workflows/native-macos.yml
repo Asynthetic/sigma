@@ -1,0 +1,46 @@
+name: Native macOS
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
+  push:
+    branches: [main]
+    paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
+
+jobs:
+  native-macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      NATIVE_RUST: '1.100.1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: rustup toolchain install "$NATIVE_RUST" --profile minimal --component clippy,rustfmt
+
+      - name: Check formatting
+        run: |
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/core/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/Cargo.toml -- --check
+
+      - name: Run Clippy
+        run: |
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/core/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test native core and GPUI target
+        run: |
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/core/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/Cargo.toml
+
+      - name: Typecheck macOS measurement harness
+        run: swiftc -typecheck native/scripts/measure-macos.swift
+
+      - name: Build locked release
+        run: cargo +"$NATIVE_RUST" build --locked --release --manifest-path native/Cargo.toml

@@ -99,7 +99,7 @@ test.describe("canvas save states", () => {
 
     await expect(page.getByText("Load failed")).toBeVisible();
     await expect(
-      page.getByText("Selected file is not a valid Sigma config."),
+      page.getByText("Selected file is not a valid workspace file."),
     ).toBeVisible();
     await expect(mediaItems(page)).toHaveCount(1);
   });

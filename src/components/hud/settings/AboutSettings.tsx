@@ -9,12 +9,10 @@ export function AboutSettings() {
   return (
     <FieldGroup>
       <Field>
-        <FieldTitle>
-          Developed with daily use for usability and performance.
-        </FieldTitle>
+        <FieldTitle>Visual Manager</FieldTitle>
         <FieldDescription>
           <a
-            href="https://github.com/phooning/sigma"
+            href="https://github.com/Asynthetic/sigma"
             target="_blank"
             rel="noopener noreferrer"
             className="font-medium text-primary underline underline-offset-4"
@@ -23,8 +21,6 @@ export function AboutSettings() {
           </a>
         </FieldDescription>
       </Field>
-
-      <p className="mt-4 text-sm text-muted-foreground">SIGMA Canvas Studio</p>
     </FieldGroup>
   );
 }

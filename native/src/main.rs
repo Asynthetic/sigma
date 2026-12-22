@@ -1,0 +1,15 @@
+#[cfg(target_os = "macos")]
+mod desktop;
+#[cfg(target_os = "macos")]
+mod thumbnail;
+
+#[cfg(target_os = "macos")]
+fn main() -> std::process::ExitCode {
+    desktop::run()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("The Visual Manager native prototype requires macOS.");
+    std::process::ExitCode::FAILURE
+}
