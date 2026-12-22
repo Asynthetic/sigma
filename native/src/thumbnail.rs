@@ -1,9 +1,13 @@
 use std::{
+    collections::HashMap,
     fs::OpenOptions,
     io::{Cursor, Read},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use gpui::RenderImage;
@@ -21,7 +25,18 @@ pub fn format(path: &Path) -> Option<ImageFormat> {
     }
 }
 
-pub fn load(path: &Path) -> Option<Arc<RenderImage>> {
+pub fn load_batch(
+    paths: Vec<PathBuf>,
+    cancelled: &AtomicBool,
+) -> HashMap<PathBuf, Arc<RenderImage>> {
+    paths
+        .into_iter()
+        .take_while(|_| !cancelled.load(Ordering::Relaxed))
+        .filter_map(|path| load(&path).map(|preview| (path, preview)))
+        .collect()
+}
+
+fn load(path: &Path) -> Option<Arc<RenderImage>> {
     let format = format(path)?;
     // Recheck the opened file, since the entry can change after discovery.
     let file = OpenOptions::new()
@@ -66,6 +81,16 @@ mod tests {
         assert_eq!(i32::from(size.width), 100);
         assert_eq!(i32::from(size.height), 56);
         assert_eq!(image.as_bytes(0).unwrap().len(), 100 * 56 * 4);
+    }
+
+    #[test]
+    fn cancelled_batch_does_not_publish_previews() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures/mock-image.png");
+        let cancelled = AtomicBool::new(false);
+        assert!(load_batch(vec![fixture.clone()], &cancelled).contains_key(&fixture));
+        cancelled.store(true, Ordering::Relaxed);
+        assert!(load_batch(vec![fixture], &cancelled).is_empty());
     }
 
     #[test]

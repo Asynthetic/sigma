@@ -11,15 +11,18 @@ use std::{
 };
 
 use gpui::{
-    Application, Bounds, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render,
-    RenderImage, ScrollEvent, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img,
-    prelude::*, px, rgb, size,
+    Application, Bounds, Context, Div, FocusHandle, KeyBinding, Menu, MenuItem, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Render, RenderImage, ScrollEvent, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, img, prelude::*, px, rgb,
+    size,
 };
 use gpui_platform_macos::MacPlatform;
 use visual_manager_core::{
     discovery::{ScanEnd, scan},
     spatial::{Camera, ObjectId, Point, Rect, Scene},
 };
+
+actions!(visual_manager, [Quit, CloseWindow]);
 
 const SCAN_LIMIT: usize = 512;
 const THUMBNAIL_LIMIT: usize = 24;
@@ -50,11 +53,20 @@ struct Workspace {
     drag_position: Option<Point>,
     scan_status: String,
     thumbnails: HashMap<PathBuf, Arc<RenderImage>>,
-    cancel_scan: Arc<AtomicBool>,
+    focus: FocusHandle,
+    cancelled: Arc<AtomicBool>,
+    _loading: Option<Task<()>>,
 }
 
 impl Workspace {
-    fn new(directory: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        directory: Option<PathBuf>,
+        cancelled: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let mut workspace = Self {
             scene: Scene::default(),
             camera: Camera::default(),
@@ -62,7 +74,9 @@ impl Workspace {
             drag_position: None,
             scan_status: "Pass a directory to show local files".into(),
             thumbnails: HashMap::new(),
-            cancel_scan: Arc::new(AtomicBool::new(false)),
+            focus,
+            cancelled,
+            _loading: None,
         };
 
         for index in 1..=6 {
@@ -71,14 +85,17 @@ impl Workspace {
 
         if let Some(directory) = directory {
             workspace.scan_status = "Reading directory…".into();
-            let cancelled = workspace.cancel_scan.clone();
+            let cancelled = workspace.cancelled.clone();
             let executor = cx.background_executor().clone();
             let scan_cancelled = cancelled.clone();
             let enumeration =
                 executor.spawn(async move { scan(&directory, SCAN_LIMIT, &scan_cancelled) });
 
-            cx.spawn(async move |entity, cx| {
+            workspace._loading = Some(cx.spawn(async move |entity, cx| {
                 let result = enumeration.await;
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
                 let candidates = entity.update(cx, |workspace, cx| {
                     let mut candidates = Vec::new();
                     match result {
@@ -112,23 +129,21 @@ impl Workspace {
                 if candidates.is_empty() {
                     return;
                 }
-                let thumbnails = executor
-                    .spawn(async move {
-                        candidates
-                            .into_iter()
-                            .take_while(|_| !cancelled.load(Ordering::Relaxed))
-                            .filter_map(|path| {
-                                crate::thumbnail::load(&path).map(|preview| (path, preview))
-                            })
-                            .collect()
-                    })
-                    .await;
+                let thumbnail_cancelled = cancelled.clone();
+                let thumbnails =
+                    executor
+                        .spawn(async move {
+                            crate::thumbnail::load_batch(candidates, &thumbnail_cancelled)
+                        })
+                        .await;
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
                 let _ = entity.update(cx, |workspace, cx| {
                     workspace.thumbnails = thumbnails;
                     cx.notify();
                 });
-            })
-            .detach();
+            }));
         }
 
         workspace
@@ -260,13 +275,15 @@ impl Workspace {
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        self.cancel_scan.store(true, Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus)
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
             .flex()
             .flex_col()
@@ -310,6 +327,23 @@ pub fn run() -> ExitCode {
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
     Application::with_platform(Rc::new(MacPlatform::new(false))).run(move |cx| {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let quit_cancelled = cancelled.clone();
+        cx.on_app_quit(move |_| {
+            quit_cancelled.store(true, Ordering::Relaxed);
+            std::future::ready(())
+        })
+        .detach();
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+        ]);
+        cx.set_menus([
+            Menu::new("Visual Manager").items([MenuItem::action("Quit Visual Manager", Quit)]),
+            Menu::new("File").items([MenuItem::action("Close Window", CloseWindow)]),
+        ]);
+
         let bounds = Bounds::centered(None, size(px(940.0), px(640.0)), cx);
         let result = cx.open_window(
             WindowOptions {
@@ -320,7 +354,7 @@ pub fn run() -> ExitCode {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| Workspace::new(directory, cx)),
+            move |window, cx| cx.new(|cx| Workspace::new(directory, cancelled, window, cx)),
         );
         cx.spawn(async move |cx| match result.await {
             Ok(_) => window_opened.set(true),
