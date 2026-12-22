@@ -90,7 +90,7 @@ export const countByStatus = (gates: readonly GateResult[]) => {
 export const renderMarkdown = (results: RunResults) => {
   const counts = countByStatus(results.gates);
   const lines: string[] = [];
-  lines.push(`# Sigma media suite — ${results.tier}`);
+  lines.push(`# Visual Manager media suite — ${results.tier}`);
   lines.push("");
   lines.push(`- Run: \`${results.runId}\``);
   lines.push(
