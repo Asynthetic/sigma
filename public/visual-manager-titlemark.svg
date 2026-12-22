@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="56" viewBox="0 0 320 56" fill="none">
+  <title>Visual Manager</title>
+  <style>
+    .ink { fill: #17202f; }
+    @media (prefers-color-scheme: dark) { .ink { fill: #ffffff; } }
+  </style>
+  <g transform="translate(0 0) scale(.56)">
+    <rect x="50.0895" y="14.7564" width="30.3046" height="15.1523" transform="rotate(45 50.0895 14.7564)" fill="#66E43C"/>
+    <rect x="60.804" y="25.4704" width="30.3046" height="15.1523" transform="rotate(135 60.804 25.4704)" fill="#E43C3C"/>
+    <rect x="25.0898" y="40.0101" width="30.3046" height="15.1523" transform="rotate(45 25.0898 40.0101)" class="ink"/>
+    <rect x="85.8041" y="50.7244" width="50.5076" height="15.1523" transform="rotate(135 85.8041 50.7244)" fill="#2F5FEF"/>
+    <rect x="7.57358" y="50" width="61" height="5" transform="rotate(45 7.57358 50)" class="ink"/>
+    <rect x="46.4645" y="95.9619" width="67" height="5" transform="rotate(-45 46.4645 95.9619)" class="ink"/>
+    <rect x="95.2548" y="54.2426" width="64.4029" height="4.99999" transform="rotate(-135 95.2548 54.2426)" class="ink"/>
+    <rect x="53.5355" y="5.45227" width="69" height="5" transform="rotate(135 53.5355 5.45227)" class="ink"/>
+  </g>
+  <text class="ink" x="68" y="39" font-family="system-ui, sans-serif" font-size="33" font-weight="650" letter-spacing="-0.6">Visual Manager</text>
+</svg>
