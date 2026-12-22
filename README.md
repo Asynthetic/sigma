@@ -29,7 +29,7 @@ cargo +1.100.1 build --locked --manifest-path native/Cargo.toml
 cargo +1.100.1 run --locked --manifest-path native/Cargo.toml -- public/fixtures
 ```
 
-Drag the background to pan, scroll over the viewport to zoom, and click and drag a tile to select and move it. The directory argument is optional. The core has no GPUI dependency and can be tested on its own with `cargo test --locked --manifest-path native/core/Cargo.toml`.
+Drag the background to pan, scroll over the viewport to zoom, and click and drag a tile to select and move it. The directory argument is optional. Use the [macOS smoke procedure](docs/visual-manager/NATIVE-SMOKE.md) to verify menus, gestures, and image display. The core has no GPUI dependency and can be tested on its own with `cargo test --locked --manifest-path native/core/Cargo.toml`.
 
 ## Verification and architecture
 

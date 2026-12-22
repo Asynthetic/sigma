@@ -45,3 +45,19 @@ The 100K-directory tail supports incremental delivery before raising the prototy
 ## Reproduce remaining qualification
 
 Use a macOS desktop session with loopback and writable Tauri cache. Run the desktop suite against an isolated profile, then launch the GPUI app on `public/fixtures` and a missing directory. Verify the PNG appears with its filename, the missing-directory status keeps synthetic tiles usable, the pointer anchor stays fixed during zoom, and dragging a file tile changes scene position without touching its file. Follow [Development](../../DEVELOPMENT.md) for the larger media corpus. Profile rendering and resource usage at equivalent viewport size, fixture count, codec, operation trace and warm/cold cache state before comparing the two apps.
+
+## VM-00.1 native integration
+
+Measured on Apple M5 with 16 GB RAM, macOS 27.3 (26C62), Xcode 27.3 (27C47), and Rust 1.100.1. The locked, unstripped arm64 native release executable is **14,452,880 bytes (13.78 MiB)**. This is the standalone executable, without an app bundle.
+
+| Check | VM-00.1 result |
+| --- | --- |
+| Native core and GPUI target | 5 core tests and 3 GPUI target tests passed on macOS, plus formatting, Clippy and the locked release build. The macOS CI workflow checks the same targets using Rust 1.100.1. |
+| Node 26.13.0 and pnpm 10.32.1 | Biome lint and lint:apply passed. Vitest passed 188 tests across 24 files. Local Playwright stopped before executing tests because the sandbox denied binding `127.0.0.1:1420`. |
+| Legacy Rust on macOS | `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml --no-fail-fast` reported 39 passing cases. The two Phase 0 failures passed when test-only mocks used temporary cache directories. The corpus plan case needs the separate smoke command to execute its workload. |
+| Tauri media smoke | `pnpm test:media:smoke` reported 24 gates passed, 0 failed and 4 not run. The native IPC workload executed against the tracked clips and synthetic faults. Browser playback, desktop media and two external corpus gates were not run in this configuration. |
+| Packaged desktop | `pnpm test:desktop` built the macOS test binary and stopped before WebDriver scenarios at the same denied loopback bind. |
+| Cold/warm first-window time and idle/populated RSS | Both workloads launched the release process, emitted AppKit service errors and timed out after 15 seconds without an observable window. No time or RSS sample was accepted. The populated fixture consists of 24 copies of the tracked PNG. |
+| Interactive evidence | On the reviewed Phase 0 head, the user built and launched the app and saw a rendered thumbnail. The updated Quit and Close Window paths still need interactive verification. |
+
+See [macOS smoke and measurement commands](NATIVE-SMOKE.md). Startup and RSS from an unlocked desktop can qualify this native workload. A comparison with Tauri requires matched fixtures and equivalent viewport and operation traces.
