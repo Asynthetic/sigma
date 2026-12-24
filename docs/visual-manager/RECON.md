@@ -44,3 +44,17 @@ The supplied workspace and GitHub both started at PR #78 head `2dfccc09c1bb565bf
 The pinned GPUI 0.3.0 `examples/image/image.rs` and `examples/on_window_close_quit.rs` show an application Quit action and a focused Close Window action. VM-00.1 adopts those routes. The macOS backend dispatches AppKit termination asynchronously, and GPUI calls `on_app_quit` observers before clearing its windows. This prototype still exits upon closing its sole window. Its view owns the foreground coordinator and signals cancellation during teardown, with a separate signal on app quit.
 
 The earlier Tauri failures both occurred in mock apps. Tauri's pinned `mock_context` initializes an empty identifier, and its desktop path resolver appends that identifier to the user's cache directory. The two test paths now assert an isolated temporary cache before invoking the real code. The tests pass locally with the new fixtures, including the sub-second thumbnail and stale-generation checks. A complete packaged desktop run still requires a terminal with loopback access. See [verification and measurements](BENCHMARKS.md) and [interactive smoke](NATIVE-SMOKE.md).
+
+## VM-01 reconnaissance
+
+Work started from `a55914ec20ebc9fa7fdf8e43c9db796ddadb02ee`, with `main` and `origin/main` equal and a clean tree. GitHub now serves `Asynthetic/sigma` as `Asynthetic/visual-manager`; the old remote URL redirects. [PR #79](https://github.com/Asynthetic/visual-manager/pull/79) was open and also edits `native/Cargo.toml` and `MIGRATION.md`.
+
+Every baseline gate passed before changes: 5 core, 3 GPUI, 188 Vitest and 39 legacy Rust tests, plus Biome.
+
+| Finding | Disposition |
+| --- | --- |
+| The native app drew no text. `gpui_platform_macos` was built without `font-kit`, so labels and footer messages described in earlier documents were invisible. | Enabled the feature. |
+| `ObjectId` was a plain index, so replacing a scene would let an old selection point at a new tile. | IDs are no longer reused. |
+| Previews were keyed by path and never released from GPUI's atlas. | Keyed by resource and dropped when the folder changes. |
+| Discovery ran as one blocking task that published once, limited to 512 entries. | Replaced. |
+| Playwright and window measurement were blocked in earlier environments. | Both ran on this host. |

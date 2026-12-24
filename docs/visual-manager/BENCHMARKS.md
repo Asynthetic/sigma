@@ -25,6 +25,8 @@ The baseline `pnpm bench:ipc:rust -- --quick` Criterion run estimated 12.29 µs 
 
 ## Native core microbenchmarks
 
+These are the Phase 0 results. Since VM-01 the `baseline` example covers linear visibility only, and [discovery has its own harness](#vm-01-discovery).
+
 ```sh
 cargo run --release --locked --manifest-path native/core/Cargo.toml --example baseline
 ```
@@ -61,3 +63,110 @@ Measured on Apple M5 with 16 GB RAM, macOS 27.3 (26C62), Xcode 27.3 (27C47), and
 | Interactive evidence | On the reviewed Phase 0 head, the user built and launched the app and saw a rendered thumbnail. The updated Quit and Close Window paths still need interactive verification. |
 
 See [macOS smoke and measurement commands](NATIVE-SMOKE.md). Startup and RSS from an unlocked desktop can qualify this native workload. A comparison with Tauri requires matched fixtures and equivalent viewport and operation traces.
+
+## VM-01 discovery
+
+Measured on 2026-12-24: Apple M5 (10 cores), 16 GB, macOS 27.3.1 (26C91), internal APFS, Rust 1.100.1 release build, on battery with ordinary desktop apps open. Commands are in [the smoke document](NATIVE-SMOKE.md#discovery-benchmark).
+
+**Fixtures.** Deterministic empty files. `flat` is one folder. `tree` spends one entry in every hundred on a folder, holding up to 99 files and ten subfolders. A dash marks a percentile the sample count cannot support.
+
+### Warm, 101 traversals
+
+| Workload | Entries | First batch p50 / p95 / p99 | Traversal p50 / p95 / p99 |
+| --- | ---: | ---: | ---: |
+| flat | 1,000 | 0.40 / 0.43 / 0.46 ms | 1.38 / 1.46 / 1.60 ms |
+| tree | 1,000 | 0.41 / 0.44 / 0.44 ms | 1.47 / 1.53 / 1.55 ms |
+| flat | 10,000 | 0.51 / 0.65 / 0.88 ms | 16.7 / 20.3 / 27.6 ms |
+| tree | 10,000 | 0.46 / 0.53 / 0.56 ms | 16.1 / 17.6 / 18.1 ms |
+| flat | 100,000 | 0.69 / 0.88 / 1.20 ms | 221 / 260 / 279 ms |
+| tree | 100,000 | 0.56 / 0.67 / 0.77 ms | 204 / 239 / 268 ms |
+
+On the same day the old scanner took 0.72, 8.30 and 135 ms at p50 for the flat sizes. The new traversal is 1.6 to 2 times slower because it reads metadata for each file key and hands over batches. The first files arrive in under 1.3 ms at p99 instead of after the whole scan, and none of it runs on the UI thread.
+
+### Cancellation, 101 mid-traversal stops
+
+| Measure | p50 | p99, worst workload | Max |
+| --- | ---: | ---: | ---: |
+| Time the caller is held | 0.2 µs | 5.0 µs | 8.3 µs |
+| Time until the reader is free | 1.9–2.6 µs | 11.4 µs | 16.2 µs |
+
+This is a local volume. A blocked system call has no upper bound.
+
+### Ingestion at the UI's pace
+
+Core only: one queue at most every 16 ms, then the visibility query a frame needs. Five runs per workload, with ticks pooled. The 1,000-entry runs finish in one tick each, so they are omitted.
+
+| Workload | Total p50 | Batch delivery p50 / p95 / p99 | Tick work p50 / p95 / p99 / max | Query p50 / p95 / p99 |
+| --- | ---: | ---: | ---: | ---: |
+| flat 10,000 | 198 ms | 18.3 / 35.9 / 37.9 ms | 0.61 / 1.59 / – / 1.70 ms | 12 / 34 / – µs |
+| tree 10,000 | 198 ms | 18.3 / 36.9 / 38.3 ms | 0.51 / 1.13 / – / 1.51 ms | 10 / 31 / – µs |
+| flat 100,000 | 1.99 s | 18.3 / 36.2 / 37.5 ms | 0.98 / 1.93 / 3.68 / 7.52 ms | 109 / 344 / 592 µs |
+| tree 100,000 | 1.93 s | 17.6 / 35.1 / 37.0 ms | 0.95 / 1.47 / 2.84 / 5.73 ms | 123 / 337 / 457 µs |
+
+Delivery includes the wait for queue space, so it reflects the pacing. A consumer that never waits receives a batch in 0.2 µs at p50. Totals are bounded by pacing, not by the disk.
+
+An earlier build hashed paths on the UI thread, and its worst 100,000-entry tick took 18.5 ms. Hashing them on the reader thread removed that stall.
+
+### Peak memory
+
+One paced ingestion per process, measured with `/usr/bin/time -l`.
+
+| Workload | Peak footprint |
+| --- | ---: |
+| Empty folder | 1.2 MB |
+| 1,000 flat / tree | 2.0 / 2.0 MB |
+| 10,000 flat / tree | 6.0 / 6.6 MB |
+| 100,000 flat / tree | 38.9 / 46.0 MB |
+
+That is about 380 to 450 bytes per file for its path, asset, indexes and scene object. Longer paths cost more.
+
+### Cold mount, tree, 11 samples
+
+Each sample detaches and reattaches a disk image, then scans once cold and once more on the same mount.
+
+| Entries | First batch, cold p50 / max | Traversal, cold p50 / max | Traversal again, p50 |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 4.5 / 5.2 ms | 13.4 / 19.6 ms | 2.5 ms |
+| 10,000 | 4.9 / 5.4 ms | 104 / 106 ms | 17.7 ms |
+| 100,000 | 3.6 / 5.6 ms | 981 / 1,109 ms | 257 ms |
+
+Remounting drops the volume's caches, but the image file may still be cached by the host. Treat this as a cold filesystem and not a cold disk.
+
+### Main thread in the real app
+
+The release GPUI app read 100,000 entries with `VISUAL_MANAGER_TRACE=1`, three runs per workload. The gap is the time between 16 ms timer ticks on the main thread. The control is 120 ticks after reading ends.
+
+| Workload | First file applied | All applied | Apply p95 / max | Gap while reading p95 / max | Gap when idle p95 / max | RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| flat | 50–66 ms | 1.70–1.72 s | 1.08 / 2.48 ms | 18.1 / 19.6 ms | 17.1 / 18.0 ms | 118 MiB |
+| tree | 62–68 ms | 1.68–1.69 s | 0.72 / 2.17 ms | 17.8 / 21.3 ms | 17.1 / 17.4 ms | 122 MiB |
+
+Figures are the worst of three runs. Reading added at most about 4 ms to a tick. First-file time includes opening the window. This shows that the main thread stayed available. It does not measure presented frames or input latency, and nobody was interacting during these runs.
+
+### Startup and size
+
+| Build | Release binary | First window, warm launches | RSS after 5 s, 24 previews |
+| --- | ---: | ---: | ---: |
+| Baseline `a55914e` | 14,436,368 bytes | 162–182 ms | 86–87 MiB |
+| VM-01 | 14,744,352 bytes | 177–202 ms | 88–90 MiB |
+
+VM-01 also loads fonts, which the baseline did not. Five launches each on a busy desktop cannot separate that from noise.
+
+### Linear visibility
+
+Run alternately with the baseline, the unchanged linear query took 57.6 µs before and 58.7 µs after at 100,000 objects. Samples taken straight after heavy work were up to twice as slow in both builds. No spatial index was added.
+
+### Gates
+
+| Check | Result |
+| --- | --- |
+| Native core, Rust 1.100.1 and 1.96.1 | 31 tests passed on macOS. A further non-UTF-8 test runs on Linux only. |
+| GPUI target | 10 tests passed, 7 of them driving the real view headlessly |
+| Repeat runs | Both native suites passed 25 consecutive times |
+| Native formatting, Clippy with `-D warnings`, locked release build | Passed |
+| Biome, Vitest, production build | Passed, 188 tests |
+| Playwright | 29 passed, 7 skipped |
+| Legacy Rust formatting and tests | Passed, 39 tests |
+| `pnpm bench:check` | Passed with committed thresholds unchanged |
+| `pnpm test:media:smoke` | 24 passed, 0 failed, 4 not run (external corpus and desktop) |
+| `pnpm test:desktop` | Not run. No legacy source changed. |
