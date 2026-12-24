@@ -92,8 +92,9 @@ impl Camera {
     }
 }
 
-/// A session-local logical identity. Display names and filesystem locators
-/// belong to the payload and may change independently of this ID.
+/// A session-local identity for one placement on the canvas. The payload refers
+/// to whatever is placed, so several objects can show the same asset. A
+/// [`Scene`] never reuses an ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectId(usize);
 
@@ -106,12 +107,15 @@ pub struct Object<T> {
 
 #[derive(Debug)]
 pub struct Scene<T> {
+    /// ID of `objects[0]`. Advances on `clear` so that IDs are never reused.
+    first_id: usize,
     objects: Vec<Object<T>>,
 }
 
 impl<T> Default for Scene<T> {
     fn default() -> Self {
         Self {
+            first_id: 0,
             objects: Vec::new(),
         }
     }
@@ -119,7 +123,7 @@ impl<T> Default for Scene<T> {
 
 impl<T> Scene<T> {
     pub fn insert(&mut self, bounds: Rect, payload: T) -> ObjectId {
-        let id = ObjectId(self.objects.len());
+        let id = ObjectId(self.first_id + self.objects.len());
         self.objects.push(Object {
             id,
             bounds,
@@ -129,7 +133,7 @@ impl<T> Scene<T> {
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object<T>> {
-        self.objects.get(id.0)
+        self.objects.get(id.0.checked_sub(self.first_id)?)
     }
 
     pub fn len(&self) -> usize {
@@ -140,8 +144,15 @@ impl<T> Scene<T> {
         self.objects.is_empty()
     }
 
+    /// Removes every object. IDs issued earlier stay invalid.
+    pub fn clear(&mut self) {
+        self.first_id += self.objects.len();
+        self.objects = Vec::new();
+    }
+
     pub fn translate(&mut self, id: ObjectId, delta: Point) {
-        if let Some(object) = self.objects.get_mut(id.0) {
+        let index = id.0.checked_sub(self.first_id);
+        if let Some(object) = index.and_then(|index| self.objects.get_mut(index)) {
             object.bounds.origin.x += delta.x;
             object.bounds.origin.y += delta.y;
         }
@@ -211,5 +222,17 @@ mod tests {
         assert_eq!(scene.visible(viewport).count(), 1);
         assert_eq!(scene.hit_test(Point { x: 15., y: 15. }), Some(back));
         assert_eq!(scene.hit_test(Point { x: 20., y: 0. }), Some(edge));
+    }
+
+    #[test]
+    fn clearing_never_reuses_an_object_id() {
+        let mut scene = Scene::default();
+        let stale = scene.insert(rect(0., 0., 10., 10.), "old");
+        scene.clear();
+        let current = scene.insert(rect(0., 0., 10., 10.), "new");
+        assert_ne!(stale, current);
+        assert!(scene.get(stale).is_none());
+        scene.translate(stale, Point { x: 5., y: 0. });
+        assert_eq!(scene.get(current).unwrap().bounds, rect(0., 0., 10., 10.));
     }
 }
