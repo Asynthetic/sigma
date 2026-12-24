@@ -3,7 +3,7 @@ use std::{
     fs::OpenOptions,
     io::{Cursor, Read},
     os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,6 +12,7 @@ use std::{
 
 use gpui::RenderImage;
 use image::{Frame, ImageFormat, ImageReader, Limits};
+use visual_manager_core::identity::{Locator, MediaResourceId};
 
 const MAX_ENCODED_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
@@ -26,13 +27,15 @@ pub fn format(path: &Path) -> Option<ImageFormat> {
 }
 
 pub fn load_batch(
-    paths: Vec<PathBuf>,
+    sources: Vec<(MediaResourceId, Locator)>,
     cancelled: &AtomicBool,
-) -> HashMap<PathBuf, Arc<RenderImage>> {
-    paths
+) -> HashMap<MediaResourceId, Arc<RenderImage>> {
+    sources
         .into_iter()
         .take_while(|_| !cancelled.load(Ordering::Relaxed))
-        .filter_map(|path| load(&path).map(|preview| (path, preview)))
+        .filter_map(|(resource, locator)| {
+            load(locator.as_path()).map(|preview| (resource, preview))
+        })
         .collect()
 }
 
@@ -72,6 +75,7 @@ fn load(path: &Path) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use visual_manager_core::identity::{Catalog, Observation};
 
     #[test]
     fn decodes_the_checked_in_png_to_a_bounded_thumbnail() {
@@ -85,12 +89,20 @@ mod tests {
 
     #[test]
     fn cancelled_batch_does_not_publish_previews() {
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures/mock-image.png");
+        let locator = Locator::new(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures/mock-image.png"),
+        );
+        let mut catalog = Catalog::default();
+        catalog.observe(Observation {
+            locator: locator.clone(),
+            file_key: None,
+        });
+        let id = catalog.id(&locator).expect("observed above");
+        let source = (catalog.resource(id).expect("observed above"), locator);
         let cancelled = AtomicBool::new(false);
-        assert!(load_batch(vec![fixture.clone()], &cancelled).contains_key(&fixture));
+        assert!(load_batch(vec![source.clone()], &cancelled).contains_key(&source.0));
         cancelled.store(true, Ordering::Relaxed);
-        assert!(load_batch(vec![fixture], &cancelled).is_empty());
+        assert!(load_batch(vec![source], &cancelled).is_empty());
     }
 
     #[test]

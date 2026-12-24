@@ -2,6 +2,8 @@
 mod desktop;
 #[cfg(target_os = "macos")]
 mod thumbnail;
+#[cfg(target_os = "macos")]
+mod trace;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
