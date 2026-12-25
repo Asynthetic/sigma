@@ -50,7 +50,10 @@ pub enum Codec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Primaries {
     Unspecified,
+    /// SMPTE C, for 525 lines.
     Bt601,
+    /// EBU Tech 3213, for 625 lines.
+    Bt601Pal,
     Bt709,
     DisplayP3,
     Bt2020,
@@ -96,10 +99,10 @@ impl Color {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Probe {
-    /// Size to display, after rotation and with square pixels.
+    /// Size to display, after cropping and rotation and with square pixels.
     pub width: u32,
     pub height: u32,
-    /// Size of a decoded frame.
+    /// Size of a decoded frame, before cropping.
     pub coded_width: u32,
     pub coded_height: u32,
     /// Clockwise turn that puts the decoded frame upright: 0, 90, 180 or 270.
@@ -132,10 +135,12 @@ fn container(path: &Path) -> Option<Container> {
     .map(|(_, container)| container)
 }
 
-/// Reads size, duration, codec and color without decoding a frame.
+/// Reads size, duration, codec and color without decoding a frame. `cancelled` is
+/// checked as in [`poster`].
 pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
     reading(path, cancelled, |fingerprint| {
-        Ok(source::Source::open(path)?.probe(fingerprint))
+        let stop = || proceed(cancelled).is_err();
+        Ok(source::Source::open(path, &stop)?.probe(fingerprint))
     })
 }
 
@@ -144,13 +149,14 @@ pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
 /// one. HDR is mapped to SDR by VideoToolbox.
 ///
 /// Keyframes a tenth into the film and later are tried until one is neither
-/// black nor blank. At most [`MAX_DECODED`] frames are decoded.
+/// black nor blank. At most [`MAX_DECODED`] frames are decoded. A frame that an
+/// edit cut away is never returned.
 ///
 /// `cancelled` is checked between frames and between reads of the Matroska
 /// reader. A call into AVFoundation or VideoToolbox cannot be interrupted.
 pub fn poster(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pixels, MediaError> {
     reading(path, cancelled, |fingerprint| {
-        let mut source = source::Source::open(path)?;
+        let mut source = source::Source::open(path, &|| proceed(cancelled).is_err())?;
         let probe = source.probe(fingerprint);
         poster::choose(&mut source, &probe, max_pixel, cancelled)
     })

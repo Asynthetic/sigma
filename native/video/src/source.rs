@@ -10,7 +10,7 @@ use std::{
 };
 
 use objc2_core_foundation::{
-    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CGSize,
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CGRect,
 };
 use objc2_core_media::*;
 use objc2_core_video::{
@@ -33,9 +33,19 @@ pub struct Sample {
     pub buffer: CFRetained<CMSampleBuffer>,
     pub pts_ns: i64,
     /// Decoding can start here.
-    #[cfg_attr(not(test), expect(dead_code, reason = "readers seek to keyframes"))]
     pub key: bool,
 }
+
+/// The part of a decoded frame that is to be shown, in pixels from the top left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crop {
+    pub start: (u32, u32),
+    pub size: (u32, u32),
+    pub coded: (u32, u32),
+}
+
+/// Frames that can come before one that is shown earlier. No codec allows more.
+const MAX_REORDER: u32 = 16;
 
 pub struct Source {
     reader: Reader,
@@ -44,10 +54,24 @@ pub struct Source {
     codec: Codec,
     display: (u32, u32),
     coded: (u32, u32),
+    pub crop: Option<Crop>,
     pub rotation: u16,
     pub duration: Option<Duration>,
-    end_ns: Option<i64>,
+    /// The time at which the video starts and that of the frame visible then.
+    pub start_ns: i64,
+    first_ns: i64,
+    pub end_ns: Option<i64>,
     pub frame_rate: Option<f64>,
+    tail: Tail,
+}
+
+/// What was read behind the end since the last seek.
+#[derive(Default)]
+struct Tail {
+    samples: u32,
+    key_ns: Option<i64>,
+    /// No frame before the end can follow.
+    over: bool,
 }
 
 enum Reader {
@@ -71,20 +95,33 @@ impl matroska::Input for Input {
 }
 
 impl Source {
-    pub fn open(path: &Path) -> Result<Self, MediaError> {
-        let source = match container(path).ok_or(MediaError::Unsupported)? {
+    pub fn open(path: &Path, stop: Stop) -> Result<Self, MediaError> {
+        Ok(match container(path).ok_or(MediaError::Unsupported)? {
             Container::Movie => {
                 let movie = Movie::open(path)?;
                 let format = movie.format.clone();
+                let coded = dimensions(&format)?;
+                let crop = aperture(&format, coded);
+                // The size in the track header may include what is cropped, so then
+                // AVFoundation takes the shape of the pixels, too.
+                let display = match crop {
+                    Some(crop) => fill(crop.size, pixel_shape(&format) * ratio(crop.size)),
+                    None if believable(coded, movie.natural) => movie.natural,
+                    None => fill(coded, pixel_shape(&format) * ratio(coded)),
+                };
                 Self {
                     color: color(&format, [2; 3]),
                     codec: codec(&format),
-                    display: movie.display,
-                    coded: dimensions(&format)?,
+                    display: turned(display, movie.rotation),
+                    coded,
+                    crop,
                     rotation: movie.rotation,
                     duration: movie.duration,
+                    start_ns: movie.start_ns,
+                    first_ns: movie.first_ns,
                     end_ns: movie.end_ns,
                     frame_rate: movie.frame_rate,
+                    tail: Tail::default(),
                     format,
                     reader: Reader::Movie(movie),
                 }
@@ -97,35 +134,42 @@ impl Source {
                     .open(path)
                     .map_err(unavailable)?;
                 let size = file.metadata().map_err(unavailable)?.len();
-                let reader = Matroska::open(Input { file, size })?;
+                let reader = Matroska::open(Input { file, size }, stop)?;
                 let track = &reader.track;
                 let format = describe(track)?;
                 let coded = dimensions(&format)?;
-                let square = presentation(&format);
-                // Square pixels in the video itself come before the container,
-                // whose display size may be an aspect ratio.
+                let [left, top, right, bottom] = track.crop;
+                let size = (
+                    coded.0.saturating_sub(left.saturating_add(right)),
+                    coded.1.saturating_sub(top.saturating_add(bottom)),
+                );
+                let crop = crop((left, top), size, coded);
+                let area = crop.map_or(coded, |crop| crop.size);
+                // The display size of the container may be an aspect ratio. Where
+                // it says nothing, square pixels are only the default of the
+                // format, and the video itself may know better.
                 let display = match track.display {
-                    (0, 0) => square,
-                    size => fill(coded, size),
+                    (0, 0) => fill(area, pixel_shape(&format) * ratio(area)),
+                    size => fill(area, ratio(size)),
                 };
                 Self {
                     color: color(&format, track.color),
                     codec: codec(&format),
                     display: turned(display, track.rotation),
                     coded,
+                    crop,
                     rotation: track.rotation,
                     duration: reader.duration_ns.map(Duration::from_nanos),
+                    start_ns: 0,
+                    first_ns: 0,
                     end_ns: None,
+                    tail: Tail::default(),
                     frame_rate: track.frame_ns.map(|ns| 1e9 / ns as f64),
                     format,
                     reader: Reader::Matroska(Box::new(reader)),
                 }
             }
-        };
-        match source.display {
-            (0, _) | (_, 0) => Err(MediaError::Corrupt),
-            _ => Ok(source),
-        }
+        })
     }
 
     pub fn probe(&self, fingerprint: Fingerprint) -> Probe {
@@ -150,26 +194,61 @@ impl Source {
     /// Makes [`next`](Self::next) continue with the last keyframe at or before
     /// `pts_ns`, or with the first one.
     pub fn seek(&mut self, pts_ns: i64, stop: Stop) -> Result<(), MediaError> {
+        self.tail = Tail::default();
         match &mut self.reader {
             Reader::Movie(movie) => movie.seek(pts_ns, stop),
             Reader::Matroska(reader) => reader.seek(pts_ns, stop),
         }
     }
 
-    /// The next sample in decoding order, or `None` at the end.
-    pub fn next(&mut self, stop: Stop) -> Result<Option<Sample>, MediaError> {
-        match &mut self.reader {
-            Reader::Movie(movie) => movie.next(),
-            Reader::Matroska(reader) => match reader.next_packet(stop)? {
-                Some(packet) => wrap(&packet, &self.format).map(Some),
-                None => Ok(None),
-            },
+    /// Makes [`next`](Self::next) continue with a keyframe after a part of the
+    /// video, from 0 to 1. Without a duration it is a part of the file.
+    pub fn seek_part(&mut self, part: f64, stop: Stop) -> Result<(), MediaError> {
+        match (self.duration, &mut self.reader) {
+            (None, Reader::Matroska(reader)) => {
+                self.tail = Tail::default();
+                reader.seek_part(part, stop)
+            }
+            (duration, _) => {
+                let length = duration.map_or(0, |duration| duration.as_nanos() as i64);
+                let after = (length as f64 * part) as i64;
+                self.seek(self.start_ns.saturating_add(after), stop)
+            }
         }
     }
 
-    /// Whether a frame is shown at all, or only there for others to refer to.
+    /// The next sample in decoding order, or `None` at the end.
+    pub fn next(&mut self, stop: Stop) -> Result<Option<Sample>, MediaError> {
+        if self.tail.over {
+            return Ok(None);
+        }
+        let sample = match &mut self.reader {
+            Reader::Movie(movie) => movie.next()?,
+            Reader::Matroska(reader) => match reader.next_packet(stop)? {
+                Some(packet) => Some(wrap(&packet, &self.format)?),
+                None => None,
+            },
+        };
+        // An edit can hide hours behind its end. Frames before the end may still
+        // follow a keyframe behind it, but not the first frame that is later than
+        // that keyframe.
+        if let (Some(sample), Some(end)) = (&sample, self.end_ns)
+            && sample.pts_ns >= end
+        {
+            self.tail.samples += 1;
+            self.tail.over = self.tail.samples > MAX_REORDER
+                || self.tail.key_ns.is_some_and(|key| sample.pts_ns > key);
+            if sample.key {
+                self.tail.key_ns.get_or_insert(sample.pts_ns);
+            }
+        }
+        Ok(sample.filter(|_| !self.tail.over))
+    }
+
+    /// Whether a frame is shown at all, or only there for others to refer to. The
+    /// first one that is can start before the edit does.
     pub fn shows(&self, pts_ns: i64) -> bool {
-        pts_ns >= 0 && self.end_ns.is_none_or(|end| pts_ns < end)
+        pts_ns >= self.first_ns && self.end_ns.is_none_or(|end| pts_ns < end)
     }
 
     /// Bytes read so far, known only for our own reader.
@@ -188,36 +267,74 @@ pub fn turned(size: (u32, u32), rotation: u16) -> (u32, u32) {
     }
 }
 
-/// The size with the aspect ratio of `shape` that keeps the coded height and,
-/// as CoreMedia does, stretches the width.
-fn fill(coded: (u32, u32), shape: (u32, u32)) -> (u32, u32) {
-    let width = f64::from(coded.1) * f64::from(shape.0) / f64::from(shape.1);
-    // An absurd ratio is a mistake in the file.
-    match width / f64::from(coded.0) {
-        0.2..=5.0 => (width.round() as u32, coded.1),
-        _ => coded,
+/// How far a size may be from that of the frame. More is a mistake in the file.
+const STRETCH: std::ops::RangeInclusive<f64> = 0.2..=5.0;
+
+fn has_too_many_pixels((width, height): (u32, u32)) -> bool {
+    u64::from(width) * u64::from(height) > MAX_FRAME_PIXELS
+}
+
+fn ratio((width, height): (u32, u32)) -> f64 {
+    f64::from(width) / f64::from(height)
+}
+
+/// The size with this aspect ratio that keeps the height of `area` and, as
+/// CoreMedia does, stretches the width.
+fn fill(area: (u32, u32), ratio: f64) -> (u32, u32) {
+    let width = f64::from(area.1) * ratio;
+    let size = (width.round().max(1.0) as u32, area.1);
+    match STRETCH.contains(&(width / f64::from(area.0))) && !has_too_many_pixels(size) {
+        true => size,
+        false => area,
     }
+}
+
+/// Whether a frame can have been meant to be shown in this size.
+fn believable(coded: (u32, u32), size: (u32, u32)) -> bool {
+    let near = |size: u32, coded: u32| STRETCH.contains(&(f64::from(size) / f64::from(coded)));
+    near(size.0, coded.0) && near(size.1, coded.1) && !has_too_many_pixels(size)
+}
+
+/// `None` if there is nothing to cut off, or if nothing would be left.
+fn crop(start: (u32, u32), size: (u32, u32), coded: (u32, u32)) -> Option<Crop> {
+    let size = (
+        size.0.min(coded.0.saturating_sub(start.0)),
+        size.1.min(coded.1.saturating_sub(start.1)),
+    );
+    (size.0 > 0 && size.1 > 0 && size != coded).then_some(Crop { start, size, coded })
+}
+
+/// The clean aperture of QuickTime.
+fn aperture(format: &CMFormatDescription, coded: (u32, u32)) -> Option<Crop> {
+    // SAFETY: the description is of a video track.
+    let CGRect { origin, size } = unsafe { CMVideoFormatDescriptionGetCleanAperture(format, true) };
+    let side = |value: f64| value.round() as u32;
+    crop(
+        (side(origin.x), side(origin.y)),
+        (side(size.width), side(size.height)),
+        coded,
+    )
 }
 
 fn dimensions(format: &CMFormatDescription) -> Result<(u32, u32), MediaError> {
     // SAFETY: the description is of a video track.
     let size = unsafe { CMVideoFormatDescriptionGetDimensions(format) };
     match (u32::try_from(size.width), u32::try_from(size.height)) {
-        (Ok(width @ 1..), Ok(height @ 1..)) => {
-            match u64::from(width) * u64::from(height) > MAX_FRAME_PIXELS {
-                true => Err(MediaError::TooLarge),
-                false => Ok((width, height)),
-            }
-        }
+        (Ok(width @ 1..), Ok(height @ 1..)) => match has_too_many_pixels((width, height)) {
+            true => Err(MediaError::TooLarge),
+            false => Ok((width, height)),
+        },
         _ => Err(MediaError::Corrupt),
     }
 }
 
-fn presentation(format: &CMFormatDescription) -> (u32, u32) {
+/// The width of a pixel in the video itself, for a height of one.
+fn pixel_shape(format: &CMFormatDescription) -> f64 {
     // SAFETY: the description is of a video track.
-    let CGSize { width, height } =
-        unsafe { CMVideoFormatDescriptionGetPresentationDimensions(format, true, true) };
-    (width.round() as u32, height.round() as u32)
+    let [wide, square] = [true, false].map(|shape| unsafe {
+        CMVideoFormatDescriptionGetPresentationDimensions(format, shape, false)
+    });
+    (wide.width / wide.height) / (square.width / square.height)
 }
 
 /// Lets CoreMedia read the parameter sets, which also yields the pixel shape and
@@ -225,7 +342,7 @@ fn presentation(format: &CMFormatDescription) -> (u32, u32) {
 fn describe(track: &matroska::Track) -> Result<CFRetained<CMFormatDescription>, MediaError> {
     let mut format = ptr::null();
     let status = if track.codec == matroska::Codec::Av1 {
-        if u64::from(track.width) * u64::from(track.height) > MAX_FRAME_PIXELS {
+        if has_too_many_pixels((track.width, track.height)) {
             return Err(MediaError::TooLarge);
         }
         let atoms = CFDictionary::<CFString, CFData>::from_slices(
@@ -382,7 +499,8 @@ fn color(format: &CMFormatDescription, container: [u64; 3]) -> Color {
         }) {
             1 => Primaries::Bt709,
             2 => Primaries::Unspecified,
-            5 | 6 => Primaries::Bt601,
+            5 => Primaries::Bt601Pal,
+            6 => Primaries::Bt601,
             9 => Primaries::Bt2020,
             12 => Primaries::DisplayP3,
             _ => Primaries::Other,
@@ -422,7 +540,7 @@ mod tests {
 
     fn open(name: &str) -> Source {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
-        Source::open(format!("{folder}{name}").as_ref()).unwrap()
+        Source::open(format!("{folder}{name}").as_ref(), &|| false).unwrap()
     }
 
     /// Time in milliseconds and whether it is a keyframe, in decoding order.

@@ -28,6 +28,11 @@ const MAX_HEADER: u64 = 4 << 20;
 const MAX_CUES: u64 = 16 << 20;
 /// Largest packet, far above a keyframe of an 8K video.
 const MAX_PACKET: u64 = 64 << 20;
+/// Elements in front of the segment, and in it in front of the first cluster.
+/// Files have about ten.
+const MAX_HEADERS: u32 = 1_000;
+/// Bytes searched for the start of a cluster. Writers begin one after 5 MB or less.
+const MAX_SEARCH: u64 = 8 << 20;
 /// Elements passed without finding a packet before the file counts as damaged.
 const MAX_ELEMENTS: u32 = 100_000;
 /// Clusters visited by a seek in a file without an index.
@@ -67,7 +72,9 @@ pub struct Track {
     pub private: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    /// Size to show, from the container. Zero when absent.
+    /// Pixels to cut off at the left, top, right and bottom.
+    pub crop: [u32; 4],
+    /// Size to show after that, from the container. Zero when absent or unknown.
     pub display: (u32, u32),
     /// Clockwise, a multiple of 90.
     pub rotation: u16,
@@ -126,7 +133,7 @@ pub struct Matroska<I> {
 
 impl<I: Input> Matroska<I> {
     /// Reads the headers up to the first cluster.
-    pub fn open(input: I) -> Result<Self> {
+    pub fn open(input: I, stop: &dyn Fn() -> bool) -> Result<Self> {
         let end = input.len();
         let mut this = Self {
             input,
@@ -144,6 +151,7 @@ impl<I: Input> Matroska<I> {
                 private: Vec::new(),
                 width: 0,
                 height: 0,
+                crop: [0; 4],
                 display: (0, 0),
                 rotation: 0,
                 frame_ns: None,
@@ -161,18 +169,24 @@ impl<I: Input> Matroska<I> {
             return Err(MediaError::Unsupported);
         }
         let mut at = this.after(header)?;
-        let segment = loop {
+        let mut segment = None;
+        for _ in 0..MAX_HEADERS {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
             let element = this.element(at)?.ok_or(MediaError::Corrupt)?;
             if element.id == id::SEGMENT {
-                break element;
+                segment = Some(element);
+                break;
             }
             at = this.after(element)?;
-        };
+        }
+        let segment = segment.ok_or(MediaError::Corrupt)?;
         this.segment = segment.body;
         if let Some(size) = segment.size {
             this.end = this.end.min(segment.body.saturating_add(size));
         }
-        this.headers()?;
+        this.headers(stop)?;
         Ok(this)
     }
 
@@ -181,10 +195,13 @@ impl<I: Input> Matroska<I> {
         self.read_bytes
     }
 
-    fn headers(&mut self) -> Result<()> {
+    fn headers(&mut self, stop: &dyn Fn() -> bool) -> Result<()> {
         let (mut track, mut tracks_at, mut duration) = (None, None, None);
         let mut at = self.segment;
-        for _ in 0..MAX_ELEMENTS {
+        for _ in 0..MAX_HEADERS {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
             let Some(element) = self.element(at)? else {
                 break;
             };
@@ -254,6 +271,76 @@ impl<I: Input> Matroska<I> {
         let result = self.find_keyframe(pts_ns, stop);
         self.window_size = WINDOW;
         result
+    }
+
+    /// Moves to the first keyframe after a part of the file, from 0 to 1, or to the
+    /// first one of all. It stands for a part of the time if that is not known.
+    pub fn seek_part(&mut self, part: f64, stop: &dyn Fn() -> bool) -> Result<()> {
+        let length = self.end - self.first_cluster;
+        let from = self.first_cluster + (length as f64 * part) as u64;
+        self.window_size = SKIM_WINDOW;
+        let result = self.keyframe_after(from, stop);
+        self.window_size = WINDOW;
+        if !result? {
+            self.rewind();
+        }
+        Ok(())
+    }
+
+    fn keyframe_after(&mut self, from: u64, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let Some(at) = self.find_cluster(from, stop)? else {
+            return Ok(false);
+        };
+        (self.position, self.cluster) = (at, None);
+        for _ in 0..MAX_ELEMENTS {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
+            let before = (self.position, self.cluster);
+            match self.step(true)? {
+                None => break,
+                Some(Some(packet)) if packet.key => {
+                    (self.position, self.cluster) = before;
+                    return Ok(true);
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first cluster at or after `from`, found by its ID. Other data can look
+    /// like one, so it must have a timestamp as well.
+    fn find_cluster(&mut self, from: u64, stop: &dyn Fn() -> bool) -> Result<Option<u64>> {
+        let wanted = id::CLUSTER.to_be_bytes();
+        let limit = self.end.min(from.saturating_add(MAX_SEARCH));
+        let mut chunk = vec![0; WINDOW];
+        let mut at = from;
+        while at < limit {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
+            let got = self.fetch(at, &mut chunk)?;
+            let bytes = chunk[..got].windows(wanted.len());
+            for (start, _) in bytes.enumerate().filter(|(_, bytes)| *bytes == wanted) {
+                let place = at + start as u64;
+                let time = match self.element(place) {
+                    Ok(Some(cluster)) => self.cluster_time(cluster),
+                    other => other.map(|_| None),
+                };
+                match time {
+                    Ok(Some(_)) => return Ok(Some(place)),
+                    Err(error @ MediaError::Unavailable(_)) => return Err(error),
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            if got < chunk.len() {
+                break;
+            }
+            // An ID may lie across two chunks.
+            at += (got - (wanted.len() - 1)) as u64;
+        }
+        Ok(None)
     }
 
     fn find_keyframe(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<()> {
@@ -383,21 +470,29 @@ impl<I: Input> Matroska<I> {
             if stop() {
                 return Err(MediaError::Cancelled);
             }
-            if self.cluster.is_some() {
-                if let Some(Some(packet)) = self.block(false)? {
-                    return Ok(Some(packet));
-                }
-                continue;
-            }
-            let Some(element) = self.element(self.position)? else {
-                return Ok(None);
-            };
-            match element.id {
-                id::CLUSTER => self.enter(element)?,
-                _ => self.position = self.after(element)?,
+            match self.step(false)? {
+                None => return Ok(None),
+                Some(None) => {}
+                Some(packet) => return Ok(packet),
             }
         }
         Err(MediaError::Corrupt)
+    }
+
+    /// Passes one element, in a cluster or between two, and returns the packet if
+    /// it held one of the video track. `None` means the end of the file.
+    fn step(&mut self, skim: bool) -> Result<Option<Option<Packet>>> {
+        if self.cluster.is_some() {
+            return Ok(Some(self.block(skim)?.flatten()));
+        }
+        let Some(element) = self.element(self.position)? else {
+            return Ok(None);
+        };
+        match element.id {
+            id::CLUSTER => self.enter(element)?,
+            _ => self.position = self.after(element)?,
+        }
+        Ok(Some(None))
     }
 
     fn enter(&mut self, cluster: Element) -> Result<()> {
@@ -746,14 +841,22 @@ fn video_track(tracks: &[u8]) -> Result<Track> {
         u32::try_from(value).map_err(|_| MediaError::TooLarge)
     };
     let (width, height) = (side(0xB0, 0)?, side(0xBA, 0)?);
-    let crop = |first, second| Ok(side(first, 0)?.saturating_add(side(second, 0)?));
+    let crop = [
+        side(0x54CC, 0)?,
+        side(0x54BB, 0)?,
+        side(0x54DD, 0)?,
+        side(0x54AA, 0)?,
+    ];
     let shown = (
-        width.saturating_sub(crop(0x54CC, 0x54DD)?),
-        height.saturating_sub(crop(0x54BB, 0x54AA)?),
+        width.saturating_sub(crop[0].saturating_add(crop[2])),
+        height.saturating_sub(crop[1].saturating_add(crop[3])),
     );
     // Unit 3 is an aspect ratio, and 4 is unknown. Others describe a real size.
+    let silent = find(video, 0x54B0).or(find(video, 0x54BA)).is_none();
+    let unknown = find(video, 0x54B2).map(unsigned) == Some(4);
     let display = match (side(0x54B0, shown.0)?, side(0x54BA, shown.1)?) {
         (0, _) | (_, 0) => (0, 0),
+        _ if silent || unknown => (0, 0),
         size => size,
     };
     let color = find(video, 0x55B0).unwrap_or_default();
@@ -769,6 +872,7 @@ fn video_track(tracks: &[u8]) -> Result<Track> {
         private: find(entry, 0x63A2).unwrap_or_default().to_vec(),
         width,
         height,
+        crop,
         display,
         // The roll is counterclockwise.
         rotation: ((-roll / 90.0).round().rem_euclid(4.0) * 90.0) as u16,
@@ -973,7 +1077,7 @@ mod tests {
     #[test]
     fn packets_of_the_video_track_come_in_file_order() {
         for open in [false, true] {
-            let mut reader = Matroska::open(film(&[], true, open)).unwrap();
+            let mut reader = Matroska::open(film(&[], true, open), GO_ON).unwrap();
             let packets = packets(&mut reader);
             let times: Vec<i64> = packets.iter().map(|packet| packet.pts_ns / MS).collect();
             assert_eq!(times, (0..30).map(|frame| frame * 100).collect::<Vec<_>>());
@@ -988,7 +1092,7 @@ mod tests {
     #[test]
     fn a_seek_lands_on_the_keyframe_before_with_and_without_an_index() {
         for (indexed, open) in [(true, false), (true, true), (false, false), (false, true)] {
-            let mut reader = Matroska::open(film(&[], indexed, open)).unwrap();
+            let mut reader = Matroska::open(film(&[], indexed, open), GO_ON).unwrap();
             for (target, expected) in [
                 (2_950, 2_000),
                 (0, 0),
@@ -1011,10 +1115,10 @@ mod tests {
             let compression = [element(0x4254, &[algorithm]), element(0x4255, &[7, 8])].concat();
             element(0x6D80, &element(0x6240, &element(0x5034, &compression)))
         };
-        let mut reader = Matroska::open(film(&encoding(3), true, false)).unwrap();
+        let mut reader = Matroska::open(film(&encoding(3), true, false), GO_ON).unwrap();
         let packet = reader.next_packet(GO_ON).unwrap().unwrap();
         assert_eq!(packet.data, [7, 8, 0, 0]);
-        let zlib = Matroska::open(film(&encoding(0), true, false));
+        let zlib = Matroska::open(film(&encoding(0), true, false), GO_ON);
         assert_eq!(zlib.err(), Some(MediaError::Unsupported));
     }
 
@@ -1032,7 +1136,7 @@ mod tests {
         let whole = film(&[], false, false);
         let mut fewer = usize::MAX;
         for end in (1..whole.len()).rev().step_by(7) {
-            let Ok(mut reader) = Matroska::open(whole[..end].to_vec()) else {
+            let Ok(mut reader) = Matroska::open(whole[..end].to_vec(), GO_ON) else {
                 continue;
             };
             let count = std::iter::from_fn(|| reader.next_packet(GO_ON).ok().flatten()).count();
@@ -1044,12 +1148,29 @@ mod tests {
 
     #[test]
     fn reading_stops_when_asked() {
-        let mut reader = Matroska::open(film(&[], false, false)).unwrap();
+        let opened = Matroska::open(film(&[], false, false), &|| true);
+        assert_eq!(opened.err(), Some(MediaError::Cancelled));
+        let mut reader = Matroska::open(film(&[], false, false), GO_ON).unwrap();
         assert_eq!(reader.next_packet(&|| true), Err(MediaError::Cancelled));
         assert_eq!(
             reader.seek(2_000 * MS, &|| true),
             Err(MediaError::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_part_of_the_file_leads_to_the_next_keyframe() {
+        for open in [false, true] {
+            let mut reader = Matroska::open(film(&[], false, open), GO_ON).unwrap();
+            // The second cluster has no keyframe, and none follows the third.
+            for (part, expected) in [(0.0, 0), (0.1, 2_000), (0.5, 2_000), (0.9, 0), (0.0, 0)] {
+                reader.seek_part(part, GO_ON).unwrap();
+                let packet = reader.next_packet(GO_ON).unwrap().unwrap();
+                assert!(packet.key);
+                assert_eq!(packet.pts_ns / MS, expected, "{part} {open}");
+            }
+            assert_eq!(reader.seek_part(0.5, &|| true), Err(MediaError::Cancelled));
+        }
     }
 
     #[test]
@@ -1117,7 +1238,7 @@ mod tests {
                 }
             }
             let size = bytes.len() as u64;
-            let Ok(mut reader) = Matroska::open(bytes) else {
+            let Ok(mut reader) = Matroska::open(bytes, GO_ON) else {
                 continue;
             };
             opened += 1;

@@ -44,7 +44,7 @@ use crate::{
     decoder::{Decoder, Frame, Layout},
     poster::fit,
     reading,
-    source::{Source, turned},
+    source::{Crop, Source, turned},
 };
 
 /// Frames decoded ahead: 100 ms at 60 frames per second hides a slow frame.
@@ -152,6 +152,10 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.generation.load(Ordering::Relaxed) == CLOSED
     }
 
     /// Whether the decoding thread should give up what it does for `generation`.
@@ -361,7 +365,7 @@ fn run(shared: &Shared, path: &std::path::Path, options: Options) {
 
 fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(), MediaError> {
     let (mut source, probe) = reading(path, &false.into(), |fingerprint| {
-        let source = Source::open(path)?;
+        let source = Source::open(path, &|| shared.is_closed())?;
         let probe = source.probe(fingerprint);
         Ok((source, probe))
     })?;
@@ -377,7 +381,12 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
     };
     let finisher = match format {
         None => None,
-        Some(format) => Some(Finisher::new(&probe, options.max_pixel, format)?),
+        Some(format) => Some(Finisher::new(
+            &probe,
+            source.crop,
+            options.max_pixel,
+            format,
+        )?),
     };
     {
         let mut state = shared.lock();
@@ -587,7 +596,12 @@ struct Finisher {
 }
 
 impl Finisher {
-    fn new(probe: &Probe, max_pixel: u32, format: u32) -> Result<Self, MediaError> {
+    fn new(
+        probe: &Probe,
+        crop: Option<Crop>,
+        max_pixel: u32,
+        format: u32,
+    ) -> Result<Self, MediaError> {
         let (width, height) = fit(probe.width, probe.height, max_pixel);
         // Two by two pixels share their color.
         let even = |side: u32| side.next_multiple_of(2);
@@ -602,7 +616,7 @@ impl Finisher {
             }
         };
         Ok(Self {
-            converter: Converter::new(probe.color)?,
+            converter: Converter::new(probe.color, crop)?,
             pool: Pool::new(width, height, format)?,
             turn,
         })
