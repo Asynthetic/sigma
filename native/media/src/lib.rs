@@ -29,6 +29,7 @@ use std::{
 use objc2::rc::autoreleasepool;
 
 use imageio::{Header, Source};
+pub use visual_manager_core::identity::Fingerprint;
 
 /// Largest file that is read, which holds a 16-bit RGB TIFF of 44 megapixels.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -40,19 +41,6 @@ pub const MAX_SOURCE_PIXELS: u64 = 128 * 1024 * 1024;
 const HEADER_BYTES: u64 = 256 * 1024;
 /// Cancellation is checked between reads of this size.
 const READ_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Identifies one revision of a file without reading its contents.
-///
-/// A rewrite that keeps the size within the volume's timestamp resolution goes
-/// unnoticed. APFS stores nanoseconds, FAT volumes up to two seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Fingerprint {
-    pub volume: u64,
-    pub file: u64,
-    pub size: u64,
-    pub modified_ns: i128,
-    pub changed_ns: i128,
-}
 
 /// The encoding found in the file, whatever its extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,6 +141,31 @@ pub fn probe(path: &Path) -> Result<Probe, MediaError> {
 /// cannot be interrupted; its result is discarded afterwards.
 pub fn decode(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pixels, MediaError> {
     decode_observed(path, max_pixel, cancelled, |_| {})
+}
+
+/// Estimates the most memory that [`decode`] uses at once. The `compare` example
+/// prints it next to measured peaks, which it exceeds or comes within 10% of.
+///
+/// ImageIO shrinks a JPEG by up to eight while it decodes, and works through
+/// HEIC, TIFF and PNG in parts, except for interlaced PNG. The other formats are
+/// assumed to be decoded at full size.
+pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
+    let pixels = u64::from(probe.width) * u64::from(probe.height);
+    let longest = u64::from(probe.width.max(probe.height).max(1));
+    let side = u64::from(max_pixel).clamp(1, longest);
+    let result = pixels * side * side / (longest * longest);
+    let whole = 8 * (pixels + result);
+    let work = match probe.format {
+        Format::Jpeg => {
+            let shrunk = [8, 4, 2].into_iter().find(|by| longest / by >= side);
+            let by = shrunk.unwrap_or(1);
+            8 * (pixels / (by * by) + result)
+        }
+        Format::Png | Format::Heic | Format::Tiff => (pixels + 24 * result).min(whole),
+        Format::Avif | Format::Gif | Format::WebP | Format::Bmp => whole,
+    };
+    const OVERHEAD: u64 = 2 << 20;
+    probe.fingerprint.size + OVERHEAD + work
 }
 
 /// Points where a test can act on the file or cancel.
@@ -374,6 +387,38 @@ mod tests {
             assert_eq!(
                 fixture.decode(act).err(),
                 Some(MediaError::ChangedWhileReading)
+            );
+        }
+    }
+
+    #[test]
+    fn working_memory_follows_the_measured_peaks() {
+        let probe = |format, size| Probe {
+            width: 4000,
+            height: 3000,
+            format,
+            has_alpha: false,
+            fingerprint: Fingerprint {
+                volume: 0,
+                file: 0,
+                size,
+                modified_ns: 0,
+                changed_ns: 0,
+            },
+        };
+        // Format, encoded size, longest side, measured peak, all in MB.
+        for (format, size, side, measured) in [
+            (Format::Jpeg, 4_500_000, 256, 8.),
+            (Format::Jpeg, 4_500_000, 2048, 117.),
+            (Format::Png, 16_100_000, 512, 28.),
+            (Format::Png, 16_100_000, 2048, 88.),
+            (Format::Heic, 5_400_000, 2048, 63.),
+            (Format::Tiff, 36_000_000, 2048, 119.),
+        ] {
+            let estimate = working_bytes(&probe(format, size), side) as f64 / 1e6;
+            assert!(
+                estimate > measured * 0.8 && estimate < measured * 1.7,
+                "{format:?} at {side}: {estimate}"
             );
         }
     }

@@ -7,5 +7,6 @@ pub mod discovery;
 pub mod geometry;
 pub mod identity;
 pub mod layout;
+pub mod previews;
 pub mod scene;
 pub mod workspace;

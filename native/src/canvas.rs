@@ -20,7 +20,11 @@ use visual_manager_core::{
     layout,
 };
 
-use crate::{theme::Theme, view::WorkspaceView};
+use crate::{
+    loader::{self, Image},
+    theme::Theme,
+    view::WorkspaceView,
+};
 
 /// Objects drawn individually in one frame. See the measurements in
 /// `docs/visual-manager/BENCHMARKS.md` before raising it.
@@ -51,9 +55,10 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
     let (view, painted) = (cx.entity(), cx.entity());
     gpui::canvas(
         move |bounds, window, cx| {
+            let scale = f64::from(window.scale_factor());
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
             let start = Instant::now();
-            let plan = view.update(cx, |view, _| {
+            let plan = view.update(cx, |view, cx| {
                 view.canvas.set_viewport(Size {
                     width: bounds.size.width.as_f32().into(),
                     height: bounds.size.height.as_f32().into(),
@@ -66,6 +71,7 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
                     canvas.selection(),
                     DRAW_BUDGET,
                 );
+                view.demand_previews(&plan, scale, cx);
                 view.cost.plan_micros = start.elapsed().as_micros();
                 plan
             });
@@ -78,8 +84,15 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
                 window.set_cursor_style(cursor(view.hint, view.space_held), &hitbox);
             });
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                painted.update(cx, |view, cx| paint(view, &plan, bounds, window, cx));
+                painted.update(cx, |view, cx| {
+                    let pictures = pictures(view, &plan, window.scale_factor().into());
+                    paint(view, &plan, &pictures, bounds, window, cx);
+                });
             });
+            if painted.read(cx).previews.postponed() {
+                let view = painted.clone();
+                window.on_next_frame(move |_, cx| view.update(cx, |_, cx| cx.notify()));
+            }
             painted.update(cx, |view, _| {
                 view.cost = FrameCost {
                     visible: plan.visible,
@@ -95,9 +108,20 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
     .w_full()
 }
 
+/// The preview to show for each drawn object, if there is one.
+fn pictures(view: &mut WorkspaceView, plan: &Plan, scale: f64) -> Vec<Option<Image>> {
+    let picture = |drawn: &Drawn| {
+        let asset = view.asset(drawn.id)?;
+        let pixels = drawn.bounds.width.max(drawn.bounds.height) * scale;
+        view.previews.paint(asset, pixels).cloned()
+    };
+    plan.drawn.iter().map(picture).collect()
+}
+
 fn paint(
     view: &WorkspaceView,
     plan: &Plan,
+    pictures: &[Option<Image>],
     bounds: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
@@ -114,9 +138,9 @@ fn paint(
             window.paint_quad(fill(place(rect), theme.tile));
         }
     });
-    let mut rest = plan.drawn.as_slice();
+    let (mut rest, mut images) = (plan.drawn.as_slice(), pictures);
     while let Some(first) = rest.first() {
-        if let Some(image) = view.preview(first.id) {
+        if let Some(image) = &images[0] {
             let (area, corners) = (place(first.bounds), gpui::Corners::default());
             // The only failure is a full image atlas; the tile stays empty.
             if window
@@ -125,13 +149,12 @@ fn paint(
             {
                 window.paint_quad(fill(area, theme.tile));
             }
-            rest = &rest[1..];
+            (rest, images) = (&rest[1..], &images[1..]);
             continue;
         }
-        let plain = rest
-            .iter()
-            .position(|drawn| view.preview(drawn.id).is_some());
+        let plain = images.iter().position(Option::is_some);
         let (group, remaining) = rest.split_at(plain.unwrap_or(rest.len()));
+        images = &images[group.len()..];
         window.paint_layer(|window| {
             for drawn in group {
                 window.paint_quad(fill(place(drawn.bounds), theme.tile));
@@ -140,7 +163,7 @@ fn paint(
         rest = remaining;
     }
 
-    paint_text(view, plan, &theme, bounds, window, cx);
+    paint_text(view, plan, pictures, &theme, bounds, window, cx);
     paint_selection(view, plan, &theme, bounds, window);
 }
 
@@ -149,6 +172,7 @@ fn paint(
 fn paint_text(
     view: &WorkspaceView,
     plan: &Plan,
+    pictures: &[Option<Image>],
     theme: &Theme,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -167,7 +191,8 @@ fn paint_text(
     let mut wrapper = cx.text_system().line_wrapper(font.clone(), CAPTION_SIZE);
     let text = window.text_system().clone();
     let mut above: Vec<Rect> = Vec::new();
-    for drawn in plan.drawn.iter().rev().take(MAX_LABELS) {
+    let objects = plan.drawn.iter().zip(pictures);
+    for (drawn, picture) in objects.rev().take(MAX_LABELS) {
         let hidden = |label: Rect| above.iter().any(|object| object.intersects(label));
         let (label, caption) = label_areas(drawn);
         let (label_hidden, caption_hidden) = match drawn.bounds.width >= MIN_TEXT_WIDTH {
@@ -203,12 +228,15 @@ fn paint_text(
             );
         };
         if !label_hidden
-            && view.preview(drawn.id).is_none()
+            && picture.is_none()
             && drawn.bounds.height >= f64::from(CAPTION_LINE.as_f32())
             && let Some(kind) = locator.as_path().extension()
         {
             let middle = area.origin.y + (area.size.height - CAPTION_LINE) / 2.0;
-            let kind = kind.to_string_lossy().to_uppercase();
+            let mut kind = kind.to_string_lossy().to_uppercase();
+            if let Some(failure) = view.failure(drawn.id) {
+                kind = format!("{kind} · {}", loader::describe(failure));
+            }
             line(kind.into(), theme.muted, middle, window);
         }
         if captions && !caption_hidden {

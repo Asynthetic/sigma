@@ -1,24 +1,34 @@
 //! A scripted session that measures drawing, for `--features workloads` builds.
 //!
 //! `VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64` fill the canvas without
-//! any files; otherwise the folder argument is measured. One synthetic input event
+//! any files. The first 64 have previews, which are drawn instead of decoded.
+//! Without these variables, [`crate::browse`] measures the folder argument. One synthetic input event
 //! per frame goes through GPUI's own dispatch, and each phase prints a CSV line.
 //!
 //! All times are GPUI's profiler events on the main thread. `submit` ends when
 //! the command buffer is committed. When the GPU finishes and when the display
 //! shows the frame is not visible here; use Instruments for those.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui::{
     App, Entity, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PinchEvent, Pixels, RenderImage, ScrollDelta, ScrollEvent, Window, point,
+    PinchEvent, Pixels, ScrollDelta, ScrollEvent, Window, point,
     profiler::{FrameEvent, FrameTiming, FrameTimingCollector, set_trace_enabled},
     px,
 };
-use image::{Frame, RgbaImage};
+use visual_manager_core::{
+    identity::Fingerprint,
+    previews::{Job, Outcome, Source, TIERS, Work},
+};
 
-use crate::{thumbnail::Preview, view::WorkspaceView};
+use crate::{loader::Image, view::WorkspaceView};
+
+/// Folder of files that exist only in name.
+pub const SYNTHETIC: &str = "/synthetic";
 
 /// Frames per phase, two seconds at 120 Hz.
 const FRAMES: usize = 240;
@@ -67,10 +77,12 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
 }
 
 pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window, cx: &mut App) {
-    if options.objects > 0 {
-        let images: Vec<_> = (0..options.images).map(synthetic_image).collect();
-        view.update(cx, |view, _| view.synthesize(options.objects, &images));
+    if options.objects == 0 {
+        return crate::browse::start(view, window);
     }
+    view.update(cx, |view, _| {
+        view.synthesize(options.objects, options.images)
+    });
     println!(
         "phase,objects,images,active,scale,frames,visible,drawn,areas,refresh_ms,\
          draw_p50,draw_p95,draw_p99,draw_max,submit_p50,submit_p99,\
@@ -232,42 +244,7 @@ impl Session {
     }
 
     fn report(&mut self, phase: Phase, window: &Window, cx: &App) {
-        let id = window.window_handle().window_id();
-        let mut waiting: Option<FrameTiming> = None;
-        let (mut draws, mut submits, mut latencies) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut ends, mut refresh) = (Vec::new(), Duration::ZERO);
-        for event in self.collector.collect_unseen() {
-            match event {
-                FrameEvent::Draw(frame) if frame.window_id == id => {
-                    refresh = frame.refresh_interval.unwrap_or_default();
-                    draws.push(frame.draw_duration());
-                    waiting = Some(frame);
-                }
-                FrameEvent::Present(present) if present.window_id == id => {
-                    submits.push(present.present_duration());
-                    ends.push(present.present_end);
-                    if let Some(dirty) = waiting.take().and_then(|frame| frame.dirty_at) {
-                        latencies.push(present.present_end - dirty);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut intervals: Vec<_> = ends.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let missed = intervals
-            .iter()
-            .filter(|&&interval| interval > refresh.mul_f64(1.5))
-            .count();
-        let at = |samples: &mut Vec<Duration>, percent: usize| {
-            samples.sort_unstable();
-            let index = (samples.len() * percent).div_ceil(100).max(1) - 1;
-            samples
-                .get(index)
-                .copied()
-                .unwrap_or_default()
-                .as_secs_f64()
-                * 1e3
-        };
+        let mut frames = Frames::collect(&mut self.collector, window);
         let cost = self.view.read(cx).cost;
         println!(
             "{phase:?},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
@@ -276,40 +253,118 @@ impl Session {
             self.images,
             window.is_window_active(),
             window.scale_factor(),
-            draws.len(),
+            frames.draws.len(),
             cost.visible,
             cost.drawn,
             cost.covered,
-            refresh.as_secs_f64() * 1e3,
-            at(&mut draws, 50),
-            at(&mut draws, 95),
-            at(&mut draws, 99),
-            at(&mut draws, 100),
-            at(&mut submits, 50),
-            at(&mut submits, 99),
-            at(&mut latencies, 50),
-            at(&mut latencies, 99),
-            at(&mut intervals, 50),
-            at(&mut intervals, 95),
-            at(&mut intervals, 99),
-            at(&mut intervals, 100),
+            frames.refresh.as_secs_f64() * 1e3,
+            at(&mut frames.draws, 50),
+            at(&mut frames.draws, 95),
+            at(&mut frames.draws, 99),
+            at(&mut frames.draws, 100),
+            at(&mut frames.submits, 50),
+            at(&mut frames.submits, 99),
+            at(&mut frames.latencies, 50),
+            at(&mut frames.latencies, 99),
+            at(&mut frames.intervals, 50),
+            at(&mut frames.intervals, 95),
+            at(&mut frames.intervals, 99),
+            at(&mut frames.intervals, 100),
+            missed = frames.missed(),
         );
     }
 }
 
-fn center(window: &Window) -> gpui::Point<Pixels> {
+pub fn center(window: &Window) -> gpui::Point<Pixels> {
     let size = window.viewport_size();
     point(size.width / 2., size.height / 2.)
 }
 
-/// A gradient of 320 x 214, unlike any other index's.
-fn synthetic_image(index: usize) -> Preview {
-    let shade = (index * 37 % 256) as u8;
-    let pixels = RgbaImage::from_fn(320, 214, |x, y| {
-        image::Rgba([shade, (x * 255 / 320) as u8, (y * 255 / 214) as u8, 255])
-    });
-    Preview {
-        image: Arc::new(RenderImage::new([Frame::new(pixels)])),
-        aspect: 320. / 214.,
+/// What GPUI recorded about the frames since the last collection.
+pub struct Frames {
+    pub refresh: Duration,
+    pub draws: Vec<Duration>,
+    pub submits: Vec<Duration>,
+    pub latencies: Vec<Duration>,
+    pub intervals: Vec<Duration>,
+}
+
+impl Frames {
+    pub fn collect(collector: &mut FrameTimingCollector, window: &Window) -> Self {
+        let id = window.window_handle().window_id();
+        let mut waiting: Option<FrameTiming> = None;
+        let mut ends = Vec::new();
+        let mut frames = Self {
+            refresh: Duration::ZERO,
+            draws: Vec::new(),
+            submits: Vec::new(),
+            latencies: Vec::new(),
+            intervals: Vec::new(),
+        };
+        for event in collector.collect_unseen() {
+            match event {
+                FrameEvent::Draw(frame) if frame.window_id == id => {
+                    frames.refresh = frame.refresh_interval.unwrap_or_default();
+                    frames.draws.push(frame.draw_duration());
+                    waiting = Some(frame);
+                }
+                FrameEvent::Present(present) if present.window_id == id => {
+                    frames.submits.push(present.present_duration());
+                    ends.push(present.present_end);
+                    if let Some(dirty) = waiting.take().and_then(|frame| frame.dirty_at) {
+                        frames.latencies.push(present.present_end - dirty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let intervals = ends.windows(2).map(|pair| pair[1] - pair[0]);
+        frames.intervals = intervals.collect();
+        frames
     }
+
+    /// Intervals that lasted at least one more refresh than they should.
+    pub fn missed(&self) -> usize {
+        let late = |interval: &&Duration| **interval > self.refresh.mul_f64(1.5);
+        self.intervals.iter().filter(late).count()
+    }
+}
+
+/// A percentile in milliseconds. Sorts the samples.
+pub fn at(samples: &mut [Duration], percent: usize) -> f64 {
+    samples.sort_unstable();
+    let index = (samples.len() * percent).div_ceil(100).max(1) - 1;
+    let sample = samples.get(index).copied().unwrap_or_default();
+    sample.as_secs_f64() * 1e3
+}
+
+/// Stands in for reading a file: a gradient unlike that of any other file.
+pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
+    let name = path.file_stem().and_then(|name| name.to_str());
+    let index: usize = name.and_then(|name| name.parse().ok()).unwrap_or(0);
+    let fingerprint = Fingerprint {
+        volume: 0,
+        file: index as u64,
+        size: 0,
+        modified_ns: 0,
+        changed_ns: 0,
+    };
+    let Work::Decode(side) = job.work else {
+        return Outcome::Probed(Source {
+            width: 6000,
+            height: 4000,
+            fingerprint,
+            decode_mib: [1; TIERS.len()],
+        });
+    };
+    let (width, height) = (side, side * 2 / 3);
+    let shade = (index * 37 % 256) as u8;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let across = (x * 255 / width) as u8;
+            pixels.extend([(y * 255 / height) as u8, across, shade, 255]);
+        }
+    }
+    crate::loader::decoded(width, height, pixels, fingerprint)
 }

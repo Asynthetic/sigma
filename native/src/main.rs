@@ -1,11 +1,13 @@
+#[cfg(all(target_os = "macos", feature = "workloads"))]
+mod browse;
 #[cfg(target_os = "macos")]
 mod canvas;
 #[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
-mod theme;
+mod loader;
 #[cfg(target_os = "macos")]
-mod thumbnail;
+mod theme;
 #[cfg(target_os = "macos")]
 mod trace;
 #[cfg(target_os = "macos")]

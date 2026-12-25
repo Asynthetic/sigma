@@ -1,25 +1,18 @@
 //! The workspace window: its state, commands, toolbar and status bar.
 
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
-    PathPromptOptions, Render, RenderImage, SharedString, Subscription, Task, Window, div,
-    prelude::*, px,
+    PathPromptOptions, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use visual_manager_core::{
     canvas::{Canvas, Hint},
-    discovery::{Discovery, Limits, Poll, Progress, QUEUE_BATCHES, ScanEnd},
-    geometry::Point,
-    identity::{AssetId, Locator, MediaResourceId},
+    density::Plan,
+    discovery::{self, Discovery, Poll, Progress, QUEUE_BATCHES, ScanEnd},
+    geometry::{Point, Rect},
+    identity::{AssetId, Locator},
+    previews::{Demand, Failure, JobId, Outcome, Previews},
     scene::ObjectId,
     workspace::{Ingestion, Workspace},
 };
@@ -30,27 +23,25 @@ use crate::{
         ActualSize, Cancel, CloseWindow, FitAll, FitSelection, OpenFolder, SelectAll,
         ToggleDiagnostics, ZoomIn, ZoomOut,
     },
+    loader::{self, Image, LIMITS},
     theme::Theme,
-    thumbnail::Preview,
     trace::Trace,
 };
 
-const LIMITS: Limits = Limits {
+const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
     max_entries: 100_000,
     max_depth: 16,
 };
 /// Interval between checks for discovered files. Each check takes at most one
 /// full queue, which bounds the work added to a frame.
 const INGEST_INTERVAL: Duration = Duration::from_millis(16);
-const THUMBNAIL_LIMIT: usize = 24;
+/// Smaller objects are drawn as plain tiles.
+const MIN_PREVIEW_PIXELS: f64 = 16.0;
+/// Files around the screen that are read ahead at a time. None are when even
+/// more are on screen.
+const MAX_READ_AHEAD: usize = 256;
 /// One step of the zoom commands.
 const ZOOM_STEP: f64 = 1.25;
-
-/// Previews wanted for one opened folder.
-struct PreviewRequest {
-    sources: Vec<(MediaResourceId, Locator)>,
-    cancelled: Arc<AtomicBool>,
-}
 
 pub struct WorkspaceView {
     pub workspace: Workspace,
@@ -70,16 +61,12 @@ pub struct WorkspaceView {
     folder_name: String,
     /// A problem outside discovery itself, shown until the next folder opens.
     notice: Option<String>,
-    preview_sources: Vec<(MediaResourceId, Locator)>,
-    pub previews: HashMap<MediaResourceId, Preview>,
-    /// Cancels preview work for the folder that is currently open.
-    previews_cancelled: Arc<AtomicBool>,
-    waiting_previews: Option<PreviewRequest>,
-    decoding: bool,
+    /// Files in the open folder that may have a preview, by their extension.
+    images: HashSet<AssetId>,
+    pub previews: Previews<Image>,
     trace: Option<Trace>,
     pub focus: FocusHandle,
     _ingesting: Option<Task<()>>,
-    _decoder: Option<Task<()>>,
     picker: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
@@ -100,15 +87,11 @@ impl WorkspaceView {
             discovery: Discovery::default(),
             folder_name: String::new(),
             notice: None,
-            preview_sources: Vec::new(),
-            previews: HashMap::new(),
-            previews_cancelled: Arc::default(),
-            waiting_previews: None,
-            decoding: false,
+            images: HashSet::new(),
+            previews: Previews::new(LIMITS),
             trace: None,
             focus,
             _ingesting: None,
-            _decoder: None,
             picker: None,
             _subscriptions: [
                 cx.on_app_quit(|view, _| {
@@ -122,8 +105,11 @@ impl WorkspaceView {
                         view.release();
                         view.space_held = false;
                         view.escape_spent = false;
-                        cx.notify();
+                    } else {
+                        // Files may have been edited in another app.
+                        view.previews.recheck();
                     }
+                    cx.notify();
                 }),
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             ],
@@ -137,25 +123,20 @@ impl WorkspaceView {
     /// Cancels background work. Nothing here waits for it to finish.
     fn stop(&mut self) {
         self.discovery.stop();
-        self.previews_cancelled.store(true, Ordering::Relaxed);
-        self.waiting_previews = None;
+        self.images.clear();
+        self.previews.clear();
     }
 
     /// Replaces the workspace contents with those of another folder.
     pub fn open(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
         self.stop();
-        self.previews_cancelled = Arc::default();
-        self.preview_sources.clear();
-        for (_, preview) in self.previews.drain() {
-            cx.drop_image(preview.image, None); // The window's atlas holds it as well.
-        }
         self.canvas.reset();
         self.pressed = None;
         self.hint = Hint::Background;
         self.folder_name = Locator::new(directory.clone()).display_name().into_owned();
         self.notice = None;
         self.trace = Trace::from_env();
-        match self.discovery.start(directory, LIMITS) {
+        match self.discovery.start(directory, DISCOVERY_LIMITS) {
             Ok(generation) => {
                 self.workspace.begin(generation);
                 self._ingesting = Some(cx.spawn(async move |view, cx| {
@@ -182,9 +163,8 @@ impl WorkspaceView {
         for _ in 0..QUEUE_BATCHES {
             match self.discovery.poll() {
                 Poll::Batch(batch) => {
-                    let ended = batch.end.is_some();
                     if let Some(added) = self.workspace.apply(batch) {
-                        self.collect_preview_sources(added, ended, cx);
+                        self.collect_images(added);
                         cx.notify();
                     }
                 }
@@ -201,79 +181,104 @@ impl WorkspaceView {
         }
     }
 
-    /// Requests previews once per folder, for the first supported files found.
-    fn collect_preview_sources(
+    fn collect_images(&mut self, added: Vec<AssetId>) {
+        let catalog = self.workspace.catalog();
+        let image = |&id: &AssetId| {
+            let asset = catalog.get(id);
+            asset.is_some_and(|asset| visual_manager_media::supported(asset.locator.as_path()))
+        };
+        self.images.extend(added.into_iter().filter(image));
+    }
+
+    /// Asks for previews of what a frame shows, then for what lies around it.
+    /// `scale` is the number of physical pixels per point.
+    pub fn demand_previews(&mut self, plan: &Plan, scale: f64, cx: &mut Context<Self>) {
+        let (scene, camera) = (self.workspace.scene(), self.canvas.camera());
+        let viewport = self.canvas.viewport();
+        let demand = |asset, bounds: Rect, selected, visible| Demand {
+            asset,
+            pixels: bounds.width.max(bounds.height) * scale,
+            distance: (bounds.origin.x + (bounds.width - viewport.width) / 2.0)
+                .hypot(bounds.origin.y + (bounds.height - viewport.height) / 2.0),
+            selected,
+            visible,
+        };
+        let images = &self.images;
+        let shown = plan.drawn.iter().filter_map(|drawn| {
+            let asset = scene.get(drawn.id)?.payload;
+            let demand = demand(asset, drawn.bounds, drawn.selected, true);
+            (images.contains(&asset) && demand.pixels >= MIN_PREVIEW_PIXELS).then_some(demand)
+        });
+        // Files change what is around while they arrive, and reading them ahead
+        // would compete with finding them.
+        let ahead = self.previews.is_settled()
+            && plan.drawn.len() <= MAX_READ_AHEAD
+            && matches!(self.workspace.ingestion(), Ingestion::Ended(..));
+        let around = ahead.then(|| {
+            let area = Rect::new(
+                -viewport.width / 2.0,
+                -viewport.height / 2.0,
+                viewport.width * 2.0,
+                viewport.height * 2.0,
+            );
+            let corner = |x, y| camera.to_world(Point { x, y });
+            let area = Rect::between(
+                corner(area.origin.x, area.origin.y),
+                corner(area.right(), area.bottom()),
+            );
+            let nearby = scene.visible(area);
+            nearby
+                .filter(|object| images.contains(&object.payload))
+                .map(|object| demand(object.payload, camera.project(object.bounds), false, false))
+                .take(MAX_READ_AHEAD)
+        });
+        self.previews
+            .want(shown.chain(around.into_iter().flatten()));
+        self.load_previews(cx);
+    }
+
+    /// Starts as many jobs as the limits allow.
+    fn load_previews(&mut self, cx: &mut Context<Self>) {
+        while let Some(job) = self.previews.dispatch() {
+            let Some(asset) = self.workspace.catalog().get(job.asset) else {
+                self.previews.complete(job.id, Outcome::Cancelled);
+                continue;
+            };
+            let (locator, id, asset) = (asset.locator.clone(), job.id, job.asset);
+            let work = cx
+                .background_executor()
+                .spawn(async move { loader::run(&job, locator.as_path()) });
+            cx.spawn(async move |view, cx| {
+                let outcome = work.await;
+                // Without a view there is nobody to show it to.
+                let _ = view.update(cx, |view, cx| view.finish_preview(id, asset, outcome, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn finish_preview(
         &mut self,
-        added: Vec<AssetId>,
-        ended: bool,
+        id: JobId,
+        asset: AssetId,
+        outcome: Outcome<Image>,
         cx: &mut Context<Self>,
     ) {
-        let wanted = THUMBNAIL_LIMIT - self.preview_sources.len();
-        if wanted == 0 {
-            return;
-        }
-        let catalog = self.workspace.catalog();
-        self.preview_sources.extend(
-            added
-                .into_iter()
-                .filter_map(|id| Some((catalog.resource(id)?, catalog.get(id)?.locator.clone())))
-                .filter(|(_, locator)| crate::thumbnail::format(locator.as_path()).is_some())
-                .take(wanted),
-        );
-        if self.preview_sources.len() == THUMBNAIL_LIMIT
-            || (ended && !self.preview_sources.is_empty())
+        let probed = matches!(outcome, Outcome::Probed(_));
+        let changed = self.previews.complete(id, outcome);
+        if changed
+            && probed
+            && let Some(source) = self.previews.source(asset)
+            && let Some(object) = self.workspace.object_of(asset)
         {
-            self.waiting_previews = Some(PreviewRequest {
-                sources: self.preview_sources.clone(),
-                cancelled: self.previews_cancelled.clone(),
-            });
-            self.decode_previews(cx);
+            let aspect = f64::from(source.width) / f64::from(source.height);
+            self.canvas
+                .resolve_aspect(self.workspace.scene_mut(), object, aspect);
         }
-    }
-
-    /// Runs one preview batch at a time. A request made while the decoder is
-    /// busy with an obsolete folder waits, and only the latest one is kept.
-    fn decode_previews(&mut self, cx: &mut Context<Self>) {
-        if self.decoding {
-            return;
+        if changed {
+            cx.notify();
         }
-        self.decoding = true;
-        self._decoder = Some(cx.spawn(async move |view, cx| {
-            loop {
-                let request = view.update(cx, |view, _| {
-                    let request = view.waiting_previews.take();
-                    view.decoding = request.is_some();
-                    request
-                });
-                let Ok(Some(PreviewRequest { sources, cancelled })) = request else {
-                    return;
-                };
-                let decode_cancelled = cancelled.clone();
-                let previews = cx
-                    .background_executor()
-                    .spawn(async move { crate::thumbnail::load_batch(sources, &decode_cancelled) })
-                    .await;
-                let published = view.update(cx, |view, cx| {
-                    if !cancelled.load(Ordering::Relaxed) {
-                        view.show(previews);
-                        cx.notify();
-                    }
-                });
-                if published.is_err() {
-                    return;
-                }
-            }
-        }));
-    }
-
-    fn show(&mut self, previews: HashMap<MediaResourceId, Preview>) {
-        for (resource, preview) in &previews {
-            if let Some(object) = self.workspace.object_of(resource.asset()) {
-                self.canvas
-                    .resolve_aspect(self.workspace.scene_mut(), object, preview.aspect);
-            }
-        }
-        self.previews = previews;
+        self.load_previews(cx);
     }
 
     fn pick_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
@@ -321,7 +326,7 @@ impl WorkspaceView {
             Ingestion::Ended(progress, end) => {
                 let outcome = match end {
                     ScanEnd::EntryLimit => {
-                        format!(" · stopped at {} entries", LIMITS.max_entries)
+                        format!(" · stopped at {} entries", DISCOVERY_LIMITS.max_entries)
                     }
                     ScanEnd::Interrupted => " · reading stopped unexpectedly".into(),
                     ScanEnd::Exhausted | ScanEnd::RootUnavailable(_) => String::new(),
@@ -331,17 +336,26 @@ impl WorkspaceView {
         }
     }
 
-    /// Fills the workspace without a filesystem. Every image stands for many objects.
+    /// Fills the workspace without a filesystem. The first `images` files have a
+    /// preview, which the loader draws instead of reading it.
     #[cfg(feature = "workloads")]
-    pub fn synthesize(&mut self, objects: usize, images: &[Preview]) {
+    pub fn synthesize(&mut self, objects: usize, images: usize) {
         use visual_manager_core::{discovery::Batch, identity::Observation};
         let empty = PathBuf::from("/var/empty");
-        let generation = self.discovery.start(empty, LIMITS).expect("a reader");
+        let generation = self
+            .discovery
+            .start(empty, DISCOVERY_LIMITS)
+            .expect("a reader");
         self.discovery.stop();
         self.workspace.begin(generation);
-        let observation = |index| Observation {
-            locator: Locator::new(format!("/synthetic/{index:06}.jpg").into()),
-            file_key: None,
+        let observation = |index| {
+            let kind = if index < images { "jpg" } else { "txt" };
+            Observation {
+                locator: Locator::new(
+                    format!("{}/{index:06}.{kind}", crate::workload::SYNTHETIC).into(),
+                ),
+                file_key: None,
+            }
         };
         let added = self.workspace.apply(Batch {
             generation,
@@ -350,20 +364,20 @@ impl WorkspaceView {
             flushed_at: std::time::Instant::now(),
             end: Some(ScanEnd::Exhausted),
         });
-        let added = added.expect("the current generation").into_iter();
-        if !images.is_empty() {
-            let resource = |asset| self.workspace.catalog().resource(asset).expect("added");
-            let previews = added.zip(images.iter().cycle());
-            let previews = previews.map(|(asset, image)| (resource(asset), image.clone()));
-            let previews = previews.collect();
-            self.show(previews);
-        }
+        self.collect_images(added.expect("the current generation"));
     }
 
-    pub fn preview(&self, object: ObjectId) -> Option<&Arc<RenderImage>> {
-        let asset = self.workspace.scene().get(object)?.payload;
-        let resource = self.workspace.catalog().resource(asset)?;
-        Some(&self.previews.get(&resource)?.image)
+    pub fn asset(&self, object: ObjectId) -> Option<AssetId> {
+        Some(self.workspace.scene().get(object)?.payload)
+    }
+
+    /// Why an object has no preview, unless it may still get one.
+    pub fn failure(&self, object: ObjectId) -> Option<Failure> {
+        let asset = self.asset(object)?;
+        match self.images.contains(&asset) {
+            true => self.previews.failure(asset),
+            false => Some(Failure::Unsupported),
+        }
     }
 
     pub fn locator(&self, object: ObjectId) -> Option<&Locator> {
@@ -526,6 +540,15 @@ impl WorkspaceView {
             .text_color(theme.muted)
             .child(div().flex_1().min_w_0().truncate().child(self.status()))
             .when(self.show_diagnostics, |bar| {
+                let stats = self.previews.stats();
+                let bar = bar.child(format!(
+                    "{} previews · {} MiB · {} running · {} waiting{}",
+                    stats.held,
+                    stats.held_bytes >> 20,
+                    stats.running,
+                    stats.waiting,
+                    self.explain_selection(),
+                ));
                 // The cost is that of the previous frame.
                 bar.child(format!(
                     "{} objects · {} visible · {} drawn · {} areas · plan {} µs · paint {} µs",
@@ -537,6 +560,22 @@ impl WorkspaceView {
                     cost.paint_micros,
                 ))
             })
+    }
+
+    /// Which resolutions the only selected object has and wants.
+    fn explain_selection(&self) -> String {
+        let &[object] = self.canvas.selection().ids() else {
+            return String::new();
+        };
+        let Some(asset) = self.asset(object) else {
+            return String::new();
+        };
+        if let Some(failure) = self.failure(object) {
+            return format!(" · selected: {}", loader::describe(failure));
+        }
+        let (held, wanted) = self.previews.tiers(asset);
+        let wanted = wanted.map_or("nothing".into(), |side| format!("{side} px"));
+        format!(" · selected: has {held:?} px, wants {wanted}")
     }
 
     /// Shown in the middle of a canvas without objects.
@@ -664,10 +703,19 @@ mod tests {
     use super::*;
     use gpui::{
         Entity, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
-        point,
+        point, size,
     };
-    use std::{fs, path::Path, sync::atomic::AtomicUsize, thread, time::Instant};
-    use visual_manager_core::{geometry::Rect, layout};
+    use std::{
+        fs,
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::Instant,
+    };
+    use visual_manager_core::layout;
 
     /// Enough files to need several ingestion ticks.
     const MANY: usize = 256 * QUEUE_BATCHES * 3;
@@ -1068,50 +1116,135 @@ mod tests {
         assert!(status.starts_with("missing is unavailable: "), "{status}");
     }
 
-    #[gpui::test]
-    fn previews_stay_within_the_limit_and_are_released_with_their_folder(cx: &mut TestAppContext) {
-        let (images, plain) = (Fixture::new(3), Fixture::new(1));
-        for index in 0..THUMBNAIL_LIMIT + 4 {
-            images.image(&format!("image-{index:02}.png"));
+    /// Draws and loads until nothing on screen is missing.
+    fn settle(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+        finish(view, cx);
+        for _ in 0..20 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
         }
-        let (view, cx) = open_view(Some(images.0.clone()), cx);
-        finish(&view, cx);
-        cx.run_until_parked();
-        let preview = view.read_with(cx, |view, _| {
-            assert_eq!(view.previews.len(), THUMBNAIL_LIMIT);
-            assert!(!view.decoding);
-            Arc::downgrade(&view.previews.values().next().unwrap().image)
-        });
+        assert!(view.read_with(cx, |view, _| view.previews.is_settled()));
+    }
 
-        view.update(cx, |view, cx| view.open(plain.0.clone(), cx));
-        finish(&view, cx);
-        cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.previews.is_empty()));
-        assert!(preview.upgrade().is_none(), "the window retained a preview");
+    /// Sizes of the previews that the object at `index` has.
+    fn held(view: &Entity<WorkspaceView>, index: usize, cx: &mut VisualTestContext) -> Vec<u32> {
+        view.read_with(cx, |view, _| {
+            let object = &view.workspace.scene().objects()[index];
+            view.previews.tiers(object.payload).0
+        })
     }
 
     #[gpui::test]
-    fn a_corrupt_image_does_not_prevent_other_previews(cx: &mut TestAppContext) {
-        let fixture = Fixture::new(0);
-        fs::write(fixture.0.join("broken.png"), b"not a png").unwrap();
-        fixture.image("valid.png");
-        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
-        finish(&view, cx);
-        cx.run_until_parked();
-        assert_eq!(tiles(&view, cx), 2);
-        view.read_with(cx, |view, _| {
-            assert_eq!(view.previews.len(), 1);
-            // Only the object with a preview takes on its proportions.
-            let mut widths: Vec<_> = view
-                .workspace
-                .scene()
-                .objects()
-                .iter()
-                .map(|object| (object.bounds.width / object.bounds.height * 100.).round())
-                .collect();
-            widths.sort_by(f64::total_cmp);
-            assert_eq!(widths, [100., 178.]);
+    fn previews_follow_the_screen_and_are_released_with_their_folder(cx: &mut TestAppContext) {
+        let (images, plain) = (Fixture::new(0), Fixture::new(1));
+        for index in 0..400 {
+            images.image(&format!("image-{index:03}.png"));
+        }
+        let (view, cx) = open_view(Some(images.0.clone()), cx);
+        cx.simulate_resize(size(px(800.), px(600.)));
+        settle(&view, cx);
+        assert!(!held(&view, 0, cx).is_empty());
+        assert_eq!(held(&view, 399, cx), [0; 0], "far from the screen");
+
+        // Bring the last one into view.
+        view.update(cx, |view, cx| {
+            let bounds = view.workspace.scene().objects()[399].bounds;
+            let delta = Point {
+                x: 100. - bounds.origin.x,
+                y: 100. - bounds.origin.y,
+            };
+            view.canvas.pan(view.workspace.scene_mut(), delta);
+            cx.notify();
         });
+        settle(&view, cx);
+        let before = held(&view, 399, cx);
+        assert_eq!(before.len(), 1);
+
+        // Zooming in adds a sharper one, up to the size of the file.
+        view.update(cx, |view, cx| {
+            let at = Point { x: 180., y: 180. };
+            view.canvas.zoom_at(view.workspace.scene_mut(), at, 4.0);
+            cx.notify();
+        });
+        settle(&view, cx);
+        let after = held(&view, 399, cx);
+        assert!(after.last() > before.last(), "{after:?}");
+
+        let image = view.update(cx, |view, _| {
+            let asset = view.workspace.scene().objects()[399].payload;
+            Arc::downgrade(view.previews.paint(asset, 100.).unwrap())
+        });
+        view.update(cx, |view, cx| view.open(plain.0.clone(), cx));
+        settle(&view, cx);
+        assert_eq!(view.read_with(cx, |view, _| view.previews.stats().held), 0);
+        assert!(image.upgrade().is_none(), "the window retained a preview");
+    }
+
+    #[gpui::test]
+    fn files_without_a_preview_say_why_and_do_not_affect_others(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fs::write(fixture.0.join("a.png"), b"not a png").unwrap();
+        fs::write(fixture.0.join("b.mov"), b"").unwrap();
+        fixture.image("c.png");
+        let whole = fs::read(fixture.0.join("c.png")).unwrap();
+        fs::write(fixture.0.join("d.png"), &whole[..whole.len() / 2]).unwrap();
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.read_with(cx, |view, _| {
+            let of = |index: usize| {
+                let object = &view.workspace.scene().objects()[index];
+                let aspect = object.bounds.width / object.bounds.height;
+                (view.failure(object.id), (aspect * 100.).round())
+            };
+            // Only files that could be probed take on their proportions.
+            assert_eq!(of(0), (Some(Failure::Unsupported), 100.));
+            assert_eq!(of(1), (Some(Failure::Unsupported), 100.));
+            assert_eq!(of(2), (None, 178.));
+            assert_eq!(of(3), (Some(Failure::Corrupt), 178.));
+        });
+    }
+
+    #[gpui::test]
+    fn a_file_edited_elsewhere_is_read_again_when_the_window_returns(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let image = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                let asset = view.workspace.scene().objects()[0].payload;
+                view.previews.paint(asset, 100.).map(|image| image.id)
+            })
+        };
+        let first = image(&view, cx);
+        assert!(first.is_some());
+
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        assert_eq!(image(&view, cx), first, "nothing changed");
+
+        cx.deactivate_window();
+        let path = fixture.0.join("a.png");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes.extend([0; 16]);
+        fs::write(&path, bytes).unwrap();
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        assert_ne!(image(&view, cx), first);
+
+        // A deleted file keeps the last preview that was seen.
+        let last = image(&view, cx);
+        cx.deactivate_window();
+        fs::remove_file(path).unwrap();
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        assert_eq!(image(&view, cx), last);
+        let failure = view.read_with(cx, |view, _| {
+            view.failure(view.workspace.scene().objects()[0].id)
+        });
+        assert_eq!(failure, Some(Failure::Unavailable));
     }
 
     #[gpui::test]
@@ -1119,13 +1252,11 @@ mod tests {
         let fixture = Fixture::new(MANY);
         let (view, cx) = open_view(Some(fixture.0.clone()), cx);
         tick(cx);
-        let cancelled = view.read_with(cx, |view, _| view.previews_cancelled.clone());
         let weak = view.downgrade();
         drop(view);
         cx.dispatch_action(CloseWindow);
         cx.run_until_parked();
         assert!(weak.upgrade().is_none());
-        assert!(cancelled.load(Ordering::Relaxed));
     }
 
     #[gpui::test]
@@ -1138,7 +1269,8 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         view.update(&mut cx.cx, |view, _| {
             assert!(matches!(view.discovery.poll(), Poll::Idle));
-            assert!(view.previews_cancelled.load(Ordering::Relaxed));
+            let stats = view.previews.stats();
+            assert_eq!((stats.held, stats.running - stats.abandoned), (0, 0));
         });
     }
 }

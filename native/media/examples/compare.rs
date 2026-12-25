@@ -1,5 +1,5 @@
 //! Compares this decoder with a full decode and downscale by the `image` crate,
-//! as `native/src/thumbnail.rs` does, on generated photographic fixtures.
+//! as the app did before VM-03, on generated photographic fixtures.
 //!
 //! Run with `cargo run --release --example compare`. It prints CSV and takes
 //! about a minute. Files are read from a warm page cache. Peak footprint is the
@@ -30,7 +30,7 @@ mod compare {
     };
 
     use image::{ImageFormat, ImageReader};
-    use visual_manager_media::decode;
+    use visual_manager_media::{decode, probe, working_bytes};
 
     use crate::support::{Directory, Source, encode};
 
@@ -50,7 +50,7 @@ mod compare {
 
         let directory = Directory::new();
         println!(
-            "decoder,format,megapixels,encoded_mb,target,p50_ms,p95_ms,max_ms,samples,peak_mb"
+            "decoder,format,megapixels,encoded_mb,target,p50_ms,p95_ms,max_ms,samples,peak_mb,estimate_mb"
         );
         for (width, height) in [(4000, 3000), (6000, 4000)] {
             let rgba = photograph(width, height);
@@ -69,10 +69,11 @@ mod compare {
                     for target in TARGETS {
                         let [p50, p95, max, samples] = latency(decoder, &path, target);
                         println!(
-                            "{decoder},{extension},{},{:.1},{target},{p50:.1},{p95:.1},{max:.1},{samples},{:.0}",
+                            "{decoder},{extension},{},{:.1},{target},{p50:.1},{p95:.1},{max:.1},{samples},{:.0},{:.0}",
                             width * height / 1_000_000,
                             megabytes(bytes.len() as u64),
                             megabytes(peak(decoder, &path, target)),
+                            megabytes(working_bytes(&probe(&path).unwrap(), target)),
                         );
                     }
                 }
