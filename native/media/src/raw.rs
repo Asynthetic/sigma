@@ -18,9 +18,13 @@ const MIN_SIDE: u32 = 256;
 const MAX_PREVIEW_BYTES: u32 = 64 * 1024 * 1024;
 /// Directories looked at, which ends cycles together with skipping known ones.
 const MAX_DIRECTORIES: usize = 32;
+/// Up to this size a 4:3 preview may be one of fixed shape, too.
+const MAX_FIXED_SIDE: u32 = 640;
 /// JPEG segments before the one with the size.
 const MAX_SEGMENTS: usize = 64;
 
+const WIDTH: u16 = 256;
+const HEIGHT: u16 = 257;
 const COMPRESSION: u16 = 259;
 const PHOTOMETRIC: u16 = 262;
 const STRIP_OFFSETS: u16 = 273;
@@ -78,12 +82,13 @@ impl Raw {
         *self.previews.last().expect("never empty")
     }
 
-    /// The smallest preview with at least this many pixels on its longest side,
-    /// or else the largest.
-    pub fn covering(&self, side: u32) -> Preview {
-        let enough = |preview: &&Preview| preview.side() >= side;
-        let found = self.previews.iter().find(enough);
-        found.copied().unwrap_or_else(|| self.largest())
+    /// The previews with at least this many pixels on their longest side, from
+    /// the smallest on, or else the largest.
+    pub fn covering(&self, side: u32) -> impl Iterator<Item = Preview> {
+        let enough = |preview: &Preview| preview.side() >= side;
+        let first = self.previews.iter().position(enough);
+        let last = self.previews.len() - 1;
+        self.previews[first.unwrap_or(last)..].iter().copied()
     }
 }
 
@@ -105,7 +110,14 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
     let mut damaged = None;
     let mut known = vec![first];
     let mut directories = vec![main];
+    let mut image = (0, 0);
     while let Some(directory) = directories.pop() {
+        let mut length = |tag| match self::known(first_integer(&mut tiff, directory.get(tag))) {
+            Ok(value) => Ok(value.flatten().unwrap_or(0)),
+            Err(error) => Err(error),
+        };
+        // The RAW image is the largest of all.
+        image = image.max((length(WIDTH)?, length(HEIGHT)?));
         match preview(&mut tiff, &directory, adobe_rgb) {
             Ok(preview) => previews.extend(preview),
             Err(error @ MediaError::Corrupt) => damaged = Some(error),
@@ -137,12 +149,23 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
         return Err(damaged.unwrap_or(MediaError::Unsupported));
     };
     let shape = (largest.width, largest.height);
+    if largest.side() <= MAX_FIXED_SIDE && same_shape(shape, (4, 3)) && !is_near(shape, image) {
+        // It has black bars.
+        return Err(MediaError::Unsupported);
+    }
     previews.retain(|preview| same_shape((preview.width, preview.height), shape));
     Ok(Some(Raw {
         orientation,
         previews,
         read: tiff.total,
     }))
+}
+
+/// Whether an image of this size, if it is known, has about the same shape. Its
+/// borders are often left out of a preview.
+fn is_near(shape: (u32, u32), image: (u32, u32)) -> bool {
+    let ratio = |(width, height): (u32, u32)| f64::from(width) / f64::from(height);
+    image.0 == 0 || image.1 == 0 || (ratio(image) / ratio(shape) - 1.0).abs() < 0.05
 }
 
 /// Reads when and with which camera the picture was taken. What is damaged or
@@ -337,7 +360,7 @@ mod tests {
         let raw = find(&both).unwrap().unwrap();
         assert_eq!(raw.orientation, 6);
         assert!(raw.previews.iter().all(|preview| preview.adobe_rgb));
-        let side = |side| raw.covering(side).side();
+        let side = |side| raw.covering(side).next().unwrap().side();
         assert_eq!(
             [side(1), side(300), side(301), side(9000)],
             [300, 300, 600, 600]

@@ -15,10 +15,19 @@ const MAX_ITEMS: u64 = 4096;
 /// Thirty times what an iPhone stores.
 const MAX_BYTES: u64 = 2 * 1024 * 1024;
 
+/// What an auxiliary picture is called if it holds the transparency. Others are
+/// depth and gain maps.
+const ALPHA: [&[u8]; 2] = [
+    b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+    b"urn:mpeg:hevc:2015:auxid:1",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thumbnail {
     /// The longest side.
     pub side: u32,
+    /// The size of the image as stored.
+    pub image: (u32, u32),
     /// Where it is in the file.
     pub start: u64,
     pub length: u64,
@@ -28,10 +37,12 @@ pub struct Thumbnail {
 
 /// The thumbnail of the primary image, if there is exactly one that can stand in
 /// for it. It has to be stored in one piece inside a file of `size` bytes, have
-/// the proportions of the image, and be rotated, mirrored, cropped and colored by
-/// the same properties. That reveals an editor which changed those and kept the
-/// thumbnail. New pixels of the same proportions behind an old thumbnail are not
-/// noticed.
+/// the proportions of the image, and be rotated, mirrored and colored by the same
+/// properties. That reveals an editor which changed those and kept the thumbnail.
+/// New pixels of the same proportions behind an old thumbnail are not noticed.
+///
+/// An image that is cropped or transparent has none: a crop is given in pixels,
+/// and the transparency is a picture of its own that belongs to the image.
 pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
     if head.get(4..8)? != b"ftyp" {
         return None;
@@ -71,11 +82,22 @@ pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
         indices.map(property).collect::<Option<Vec<_>>>()
     };
     let (own, shown) = (of(item)?, of(primary)?);
+    if shown.iter().any(|property| &property.1 == b"clap") {
+        return None;
+    }
+    for item in auxiliary(part(b"iref")?, primary)? {
+        let properties = of(item)?;
+        let role = properties.iter().find(|property| &property.1 == b"auxC");
+        let role = role?.2.get(4..)?;
+        if ALPHA.iter().any(|name| role.starts_with(name)) {
+            return None;
+        }
+    }
     let presentation = |properties: &[(bool, [u8; 4], &[u8])]| -> Vec<_> {
         let kept = properties
             .iter()
             .map(|&(_, kind, body)| (kind, body.to_vec()));
-        kept.filter(|(kind, _)| matches!(kind, b"irot" | b"imir" | b"clap" | b"colr"))
+        kept.filter(|(kind, _)| matches!(kind, b"irot" | b"imir" | b"colr" | b"clap"))
             .collect()
     };
     if presentation(&own) != presentation(&shown) {
@@ -97,6 +119,7 @@ pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
     let inside = media.iter().any(|&(from, to)| from <= start && end <= to);
     ((1..=MAX_BYTES).contains(&length) && inside).then(|| Thumbnail {
         side: picture.0.max(picture.1),
+        image,
         start,
         length,
         properties: own
@@ -178,22 +201,33 @@ fn is_hevc(items: &[u8], item: u64) -> Option<bool> {
 
 /// The one item that is a thumbnail of `primary`.
 fn only_thumbnail(references: &[u8], primary: u64) -> Option<u64> {
+    match referring(references, b"thmb", primary)?[..] {
+        [item] => Some(item),
+        _ => None,
+    }
+}
+
+/// Pictures that add something to `primary`.
+fn auxiliary(references: &[u8], primary: u64) -> Option<Vec<u64>> {
+    referring(references, b"auxl", primary)
+}
+
+/// The items that refer to `primary` in this way.
+fn referring(references: &[u8], how: &[u8; 4], primary: u64) -> Option<Vec<u64>> {
     let id = id_size(references)?;
-    let mut found = None;
+    let mut found = Vec::new();
     for (kind, body) in Boxes::within(references.get(4..)?) {
-        if &kind != b"thmb" {
+        if &kind != how {
             continue;
         }
         let count = number(body, id, 2, true)? as usize;
         for index in 0..count {
-            if number(body, id + 2 + index * id, id, true)? == primary
-                && found.replace(number(body, 0, id, true)?).is_some()
-            {
-                return None;
+            if number(body, id + 2 + index * id, id, true)? == primary {
+                found.push(number(body, 0, id, true)?);
             }
         }
     }
-    found
+    Some(found)
 }
 
 /// The properties of an item, as indices that count from one. The flag says

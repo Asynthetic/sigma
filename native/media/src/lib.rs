@@ -285,18 +285,25 @@ fn decode_observed(
     let result = autoreleasepool(|_| {
         let (image, drawing) = match previews(path, &file, size)? {
             Some(raw) => {
-                let preview = raw.covering(max_pixel);
-                file.seek(SeekFrom::Start(preview.offset))
-                    .map_err(unavailable)?;
-                let bytes = read(&mut file, preview.length, proceed)?;
-                reached(Stage::Read);
-                proceed()?;
-                let has_profile = || bytes.windows(12).any(|name| name == b"ICC_PROFILE\0");
-                let drawing = Drawing {
-                    orientation: raw.orientation,
-                    adobe_rgb: preview.adobe_rgb && !has_profile(),
-                };
-                (whole_picture(bytes, max_pixel, false)?, drawing)
+                let mut result = Err(MediaError::Unsupported);
+                for preview in raw.covering(max_pixel) {
+                    file.seek(SeekFrom::Start(preview.offset))
+                        .map_err(unavailable)?;
+                    let bytes = read(&mut file, preview.length, proceed)?;
+                    reached(Stage::Read);
+                    proceed()?;
+                    let has_profile = || bytes.windows(12).any(|name| name == b"ICC_PROFILE\0");
+                    let drawing = Drawing {
+                        orientation: raw.orientation,
+                        adobe_rgb: preview.adobe_rgb && !has_profile(),
+                    };
+                    result = whole_picture(bytes, max_pixel, false).map(|image| (image, drawing));
+                    // The next larger one may be intact.
+                    if result.as_ref().err() != Some(&MediaError::Corrupt) {
+                        break;
+                    }
+                }
+                result?
             }
             None => {
                 if size > MAX_ENCODED_BYTES {
@@ -360,6 +367,7 @@ fn embedded_picture(
         return Ok(None);
     };
     let (from, length) = (thumbnail.start, thumbnail.length as usize);
+    let image = thumbnail.image;
     let single = match start.get(from as usize..from as usize + length) {
         Some(data) => thumbnail.into_file(data),
         None => {
@@ -368,11 +376,16 @@ fn embedded_picture(
             thumbnail.into_file(&data)
         }
     };
-    let image = Source::new(single)?.picture(max_pixel.max(1), true).ok();
+    let picture = Source::new(single)?.picture(max_pixel.max(1), true).ok();
     // The size it was said to have might be wrong.
-    Ok(image.filter(|image| {
-        let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-        width.max(height) == max_pixel.max(1) as usize
+    Ok(picture.filter(|picture| {
+        let side = |pixels| u32::try_from(pixels).unwrap_or(u32::MAX);
+        let width = side(CGImage::width(Some(picture)));
+        let height = side(CGImage::height(Some(picture)));
+        // It may have been turned.
+        let shapes = [(width, height), (height, width)];
+        width.max(height) == max_pixel.max(1)
+            && shapes.iter().any(|&shape| same_shape(shape, image))
     }))
 }
 
