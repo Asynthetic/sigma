@@ -36,11 +36,16 @@ pub fn build(
     handle.with_view(question, window, cx)
 }
 
-/// Enter gives the first answer, and Escape the one that changes nothing, if any.
+/// Answers that change nothing. Every question with a choice needs one of them.
+const HARMLESS: [&str; 4] = ["Cancel", "Not Now", "Keep Waiting", "Only This One"];
+
+/// Enter gives the first answer, and Escape the one that changes nothing.
 fn answer(key: &str, answers: &[PromptButton]) -> Option<usize> {
     match (key, answers) {
         ("enter", _) | ("escape", [_]) => Some(0),
-        ("escape", _) => answers.iter().position(PromptButton::is_cancel),
+        ("escape", _) => answers
+            .iter()
+            .position(|answer| HARMLESS.contains(&answer.label().as_ref())),
         _ => None,
     }
 }
@@ -176,6 +181,10 @@ mod tests {
         let replace = answers(&["Save As…", "Cancel", "Replace"]);
         assert_eq!(answer("escape", &replace), Some(1));
         let recover = answers(&["Recover", "Not Now", "Delete"]);
-        assert_eq!(answer("escape", &recover), None);
+        assert_eq!(answer("escape", &recover), Some(1));
+        let wait = answers(&["Keep Waiting", "Don’t Wait"]);
+        assert_eq!(answer("escape", &wait), Some(0));
+        let others = answers(&["Use Them Too", "Only This One"]);
+        assert_eq!(answer("escape", &others), Some(1));
     }
 }
