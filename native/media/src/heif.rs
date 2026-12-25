@@ -5,7 +5,7 @@
 //! now. When its bytes are missing it returns a picture anyway. Anything
 //! unusual here means that the thumbnail is not used.
 
-use crate::container::number;
+use crate::{MAX_SOURCE_PIXELS, container::number, same_shape};
 
 /// More than any camera writes. Every loop below is bounded by it or by the
 /// bytes that were read.
@@ -20,8 +20,8 @@ pub struct Thumbnail {
 }
 
 /// The thumbnail of the primary image, if there is exactly one, it is stored in
-/// one piece inside a file of `size` bytes, and it is rotated, mirrored, cropped
-/// and colored by the same properties as the primary image. An editor that
+/// one piece inside a file of `size` bytes, it has the same proportions as the
+/// image, and it is rotated, mirrored, cropped and colored by the same properties. An editor that
 /// changes those without a new thumbnail is noticed by that. New pixels of the
 /// same proportions behind an old thumbnail are not.
 pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
@@ -62,22 +62,27 @@ pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
         }
         Some(shown)
     };
-    let own = of(item)?;
-    if presentation(&own)? != presentation(&of(primary)?)? {
+    let (own, shown) = (of(item)?, of(primary)?);
+    if presentation(&own)? != presentation(&shown)? {
         return None;
     }
-    let extent = own
-        .iter()
-        .filter_map(|index| all.get(index.checked_sub(1)?))
-        .find(|property| &property.0 == b"ispe")?
-        .1;
-    let side = number(extent, 4, 4, true)?.max(number(extent, 8, 4, true)?);
+    let size_of = |indices: &[usize]| -> Option<(u32, u32)> {
+        let mut properties = indices.iter().filter_map(|at| all.get(at.checked_sub(1)?));
+        let size = properties.find(|property| &property.0 == b"ispe")?.1;
+        let side = |at| u32::try_from(number(size, at, 4, true)?).ok();
+        Some((side(4)?, side(8)?)).filter(|size| size.0 > 0 && size.1 > 0)
+    };
+    // Both as stored, and shown the same way.
+    let (image, picture) = (size_of(&shown)?, size_of(&own)?);
+    if !same_shape(picture, image) || u64::from(image.0) * u64::from(image.1) > MAX_SOURCE_PIXELS {
+        return None;
+    }
 
     let (start, length) = location(part(b"iloc")?, item)?;
     let end = start.checked_add(length)?;
     let inside = media.iter().any(|&(from, to)| from <= start && end <= to);
-    (side > 0 && length > 0 && inside).then_some(Thumbnail {
-        side: side.try_into().ok()?,
+    (length > 0 && inside).then_some(Thumbnail {
+        side: picture.0.max(picture.1),
         end,
     })
 }

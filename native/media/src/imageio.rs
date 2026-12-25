@@ -118,7 +118,7 @@ impl Source {
         })
     }
 
-    fn format(&self) -> Option<Format> {
+    pub fn format(&self) -> Option<Format> {
         // SAFETY: the source is valid, and the returned string is retained.
         let kind = unsafe { self.source.r#type() }?;
         match kind.to_string().as_str() {

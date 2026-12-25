@@ -225,6 +225,8 @@ pub fn decode(path: &Path, max_pixel: u32, cancelled: &AtomicBool) -> Result<Pix
 /// Estimates the most memory that [`decode`] uses at once. The `compare` example
 /// prints it next to measured peaks, which it exceeds or comes within 10% of.
 ///
+/// An embedded picture counts by its own size, whatever the size of the file.
+///
 /// ImageIO shrinks a JPEG by up to eight while it decodes, and works through
 /// HEIC, TIFF and PNG in parts, except for interlaced PNG. The other formats are
 /// assumed to be decoded at full size.
@@ -240,8 +242,9 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let encoded = embedded.map_or(probe.fingerprint.size, |embedded| embedded.bytes);
     let work = match probe.format {
         Format::Heic if let Some(embedded) = embedded => {
+            const DECODER: u64 = 5 << 20;
             let side = u64::from(embedded.side);
-            8 * (pixels * side * side / (longest * longest) + result)
+            DECODER + 8 * (pixels * side * side / (longest * longest) + result)
         }
         Format::Jpeg | Format::Raw => {
             let shrunk = [8, 4, 2].into_iter().find(|by| longest / by >= side);
@@ -363,16 +366,17 @@ fn embedded_picture(
     let bytes = read_on(file, start, thumbnail.end, &proceed)?;
     proceed()?;
     let source = Source::new(bytes)?;
-    let picture = source.header().and_then(|header| {
-        let image = source.picture(max_pixel.max(1), Picture::Embedded)?;
-        let shown = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
-        let shown = (shown.0 as u32, shown.1 as u32);
-        // ImageIO looks for the thumbnail by itself, so it might find another.
-        let trusted = header.format == Format::Heic
-            && shown.0.max(shown.1) == max_pixel.max(1)
-            && same_shape(shown, (header.width, header.height));
-        trusted.then_some(image).ok_or(MediaError::Corrupt)
-    });
+    // Reading the properties, as for a whole image, would take longer than this.
+    let picture = match source.format() {
+        Some(Format::Heic) => source.picture(max_pixel.max(1), Picture::Embedded),
+        _ => Err(MediaError::Corrupt),
+    };
+    // ImageIO looks for the thumbnail by itself, so it might find another.
+    let expected = |image: &CFRetained<CGImage>| {
+        let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+        width.max(height) == max_pixel.max(1) as usize
+    };
+    let picture = picture.ok().filter(expected).ok_or(());
     Ok(picture.map_err(|_| source.into_bytes()))
 }
 
@@ -640,6 +644,32 @@ mod tests {
             let estimate = working_bytes(&probe(format, size), side) as f64 / 1e6;
             assert!(
                 estimate > measured * 0.8 && estimate < measured * 1.7,
+                "{format:?} at {side}: {estimate}"
+            );
+        }
+        // Size, side and bytes of the embedded picture, longest side requested,
+        // and the median of the measured peaks.
+        for (format, width, height, embedded, side, measured) in [
+            (Format::Heic, 5712, 4284, (416, 262_144), 64, 6.8),
+            (Format::Heic, 5712, 4284, (416, 262_144), 256, 7.4),
+            (Format::Raw, 1616, 1080, (1616, 700_000), 64, 2.1),
+            (Format::Raw, 1616, 1080, (1616, 700_000), 512, 5.8),
+            (Format::Raw, 1616, 1080, (1616, 700_000), 4096, 26.0),
+            (Format::Raw, 1024, 684, (1024, 130_000), 512, 3.7),
+            (Format::Raw, 1024, 684, (1024, 130_000), 4096, 10.1),
+        ] {
+            let probe = Probe {
+                width,
+                height,
+                embedded: Some(Embedded {
+                    side: embedded.0,
+                    bytes: embedded.1,
+                }),
+                ..probe(format, 25_000_000)
+            };
+            let estimate = working_bytes(&probe, side) as f64 / 1e6;
+            assert!(
+                estimate > measured && estimate < measured * 1.7,
                 "{format:?} at {side}: {estimate}"
             );
         }
