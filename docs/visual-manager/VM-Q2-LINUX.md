@@ -41,11 +41,11 @@ The [M5](BENCHMARKS.md#frames-in-the-real-app) drew four times the pixels at 120
 | --- | ---: | ---: | ---: | ---: |
 | 1,000 generated, 12 to 24 MP, NVMe | 2.3 s | 0.6 s after browsing | 0.2 s | 0 |
 | 745 real JPEGs, 24 MP, hard disk | | 37 s | 0.2 s | 0 |
-| 219 real JPEGs among 377 files, hard disk | | 2.4 s with the files in memory | 0.2 s | 0 |
+| 219 real JPEGs among 377 files, hard disk | | 2.4 s with the files partly in memory | 0.2 s | 0 |
 
 Files without a preview (RAW, videos, sidecars) are named on their tiles and not tried again: the queue is empty and the process idle. Reopening a workspace of 1,490 objects shows all of them in the next frame, and looks for the files in 67 ms.
 
-**Appearance.** 60 of the real JPEGs were decoded to 512 pixels and compared with Pillow: all had the same size and orientation, a PSNR of 35.8 to 51 dB (median 46), and no mean color shift above 0.3 of 255. None had an embedded profile.
+**Appearance.** 60 of the real JPEGs were decoded to 512 pixels and compared with Pillow: all had the same size and orientation, a PSNR of at least 35.8 dB (median 46), and no mean color shift above 0.3 of 255. None had an embedded profile.
 
 **Memory.** With 1,000 images, the process grows to 470 MiB and stays there after the pictures are closed, while the app holds 12 MiB. This is not a leak: with `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072` it falls back to 77 MiB. glibc keeps freed blocks of 128 KiB to 1 MiB, which are previews of 256 and 512 pixels. The setting makes the longest draw 7 ms instead of 2 to 3, so the app does not set it. Returning memory while the app is idle would be the better way. The GPU has its own copy of each texture: 38 MiB when idle, up to 210 MiB here. No limit in the app counts that.
 
@@ -59,7 +59,7 @@ Each was reproduced first, and has a test.
 | Of eight simultaneous saves that knew one version, several reported success | Exactly one |
 | Without its disk, a workspace adopted other photos with the same names | Sizes and times have to prove a new place |
 | Another disk at the old place went unnoticed | The status bar counts replaced files |
-| A hostile workspace took up to 140 times its size: 35 GB for 256 MiB | Refused in 0.3 s without extra memory. Honest ones of 100,000 objects take 104 instead of 75 ms to read, in the background. |
+| A hostile workspace took up to 140 times its size, measured with 32 MiB. The limit of 256 MiB would have allowed about 35 GB. | Refused in 0.3 s without extra memory. Honest ones of 100,000 objects take 104 instead of 75 ms to read, in the background. |
 | Unknown fields in `root` and `view` were lost | Kept |
 | **Ctrl+Q** twice ended the app on Linux while it asked about unsaved work | The question stays |
 | Questions on Linux were cut off and ignored the keyboard | They wrap. Enter and Escape answer. |
@@ -71,7 +71,7 @@ The [guarantees](ARCHITECTURE.md#saving) differ: apps of this kind take turns th
 
 ## Matroska reader
 
-60 million damaged files, made from five real ones by changing, removing, repeating and truncating parts, caused no panic, no endless loop and no excessive reading, with 2 GiB of address space. A file made of nothing but false cluster marks is read fewer than 40 times over. Against `ffprobe`, the packets, keyframes and 11 seek targets agree in 14 of 14 generated files and 4 of 4 real AV1 files with up to 10,150 packets. VP9 is refused as unsupported.
+60 million damaged files, made from five small valid ones by changing, removing, repeating and truncating parts, caused no panic, no endless loop and no excessive reading, with 2 GiB of address space. A file made of nothing but false cluster marks is read fewer than 40 times over. Against `ffprobe`, the packets, keyframes and 11 seek targets agree in 14 of 14 generated files and 4 of 4 real AV1 files with up to 10,150 packets. VP9 is refused as unsupported.
 
 ```sh
 cd native/matroska
@@ -86,7 +86,7 @@ Recommendations only. Nothing here is implemented.
 
 - **RAW.** 12 of 12 sampled ARW files contain a JPEG of 1,616 × 1,080 that takes 2.5% of the file. Reading it needs a small bounded TIFF reader and the present JPEG decoder, as on macOS. Developing a file with LibRaw takes 0.3 s and does not match what the camera shows. No RAF file was available, so Fujifilm RAW is **not evaluated**.
 - **HEIC.** libheif is the candidate. It is a large native dependency with a history of security fixes, so it belongs in a separate process or behind strict limits. No real file was available.
-- **Videos.** NVDEC decoded every codec found: H.264 and HEVC up to 4K, AV1 and VP9, with the decoder seen at up to 100% and 240 to 600 MiB of GPU memory per stream. Eight CPU threads were faster for most of the samples, so one still frame per file needs no GPU decoder. Playback does: GPUI 0.3.0 has no way to draw a decoded surface on Linux, and copying every frame through its images was already too expensive on macOS.
+- **Videos.** NVDEC decoded every codec found: H.264, AV1 and VP9 up to 4K, and HEVC up to 1440p, with the decoder seen at up to 100% and 240 to 600 MiB of GPU memory per stream. Eight CPU threads were faster for most of the samples, so one still frame per file needs no GPU decoder. Playback does: GPUI 0.3.0 has no way to draw a decoded surface on Linux, and copying every frame through its images was already too expensive on macOS.
 
 | Decoded by | H.264 1080p | H.264 4K | HEVC 1440p | AV1 4K | VP9 4K |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -95,7 +95,7 @@ Recommendations only. Nothing here is implemented.
 
 Up to 15 s of one file each, read from a hard disk, so these are orders of magnitude.
 
-- **Many large recordings.** 728 MP4 files of 127 GB are listed in under 1 ms once the folder is in memory. All sampled ones have their index at the end. Finding and reading it takes 68 KiB and 17 ms per file, and 0.35 s for 32 files at once with 16 readers. The same with one `ffprobe` process each takes 79 ms per file, or 0.57 s. About 3% are damaged. More than eight readers gain little on a hard disk.
+- **Many large recordings.** 728 MP4 files of 127 GB are listed in under 1 ms once the folder is in memory. All sampled ones have their index at the end. Finding and reading it takes 68 KiB and 17 ms per file, and 0.35 s for 32 files at once with 16 readers. The same with one `ffprobe` process each takes 79 ms per file, or 0.57 s. Two of 40 files in a first sample could not be read by `ffprobe`, and later samples of 32 had none or one. More than eight readers gain little on a hard disk.
 
 The contract of `native/media-linux` is that of `native/media`: same errors, limits, orientation and cancellation. The cache stores the same pixels for both. Different formats are supported, so `REPRESENTATION` has to be raised when a platform gains one that changes existing entries.
 
