@@ -403,3 +403,55 @@ The additional 33 MiB with previews come with sharper previews and Apple's image
 | Native formatting, Clippy with `-D warnings`, locked release build | Passed, also with `workloads` |
 | Biome, Vitest, production build | Passed, 188 tests |
 | Playwright | 29 passed, 7 skipped |
+
+## Qualification of the native stack
+
+Measured on 2026-12-24 with the consolidated build, on the machine and with the generated folders of [VM-03](#vm-03-image-system). The sections above are unchanged.
+
+### Memory of concurrent probes
+
+Finding the size of some files means reading them whole. `native/media/tests/probing.rs` measures how much the process grows, with 12 threads, the limit for running jobs. Six runs:
+
+| Probes | Growth |
+| --- | ---: |
+| 12 small files | 42–43 MB |
+| 1 file of 96 MiB | 143–144 MB, including what the previous step retained |
+| 12 files of 96 MiB | 144–146 MB |
+| Small and large mixed | 145–146 MB |
+
+Without taking turns, 12 large files reached 1,214 MB and the test fails. Files had to take turns only above 16 MiB before, which let 12 smaller ones add up to 192 MiB. The threshold is now 4 MiB.
+
+### Browsing
+
+Five runs per folder. A phase counts only while the window was active, which left 3 to 5 runs per phase. Synthetic input.
+
+| | 100 files | 1,000 files |
+| --- | ---: | ---: |
+| Folder opened until everything on screen is sharp | 346–450 ms | 323–424 ms |
+| Steady scrolling: longest time without a preview | 67–75 ms | 25–42 ms |
+| Fast scrolling: longest time without a preview | 25–33 ms | 100–125 ms |
+| All files on screen at once | 557–585 ms | 5.6–6.2 s |
+| Missed frames per phase | 0–2 | 0–5 |
+| Preview pixels held, highest | 160 MiB | 247 MiB |
+| Process footprint, highest | 507 MiB | 681 MiB |
+
+The longest draw was 17.1 ms, in one phase that opened a folder.
+
+**Runs with another app in front.** Some runs missed 100 to 360 frames in a phase. The build before these changes did the same when the two were run alternately. Each time, another app had become active. macOS then draws the covered window less often. The workload now prints an `active` column, and phases with `false` say nothing about speed.
+
+### Gates
+
+| Check | Result |
+| --- | --- |
+| Native core, Rust 1.100.1 and 1.96.1 | 65 unit and 14 ingestion tests passed |
+| Media crate | 29 tests passed |
+| GPUI target | 17 tests passed, five times in a row, and with `workloads` |
+| Native formatting, Clippy with `-D warnings`, locked release build | Passed, 11,462,864 bytes |
+| Biome, Vitest, production build | Passed, 188 tests |
+| Playwright | 29 passed, 7 skipped |
+| Tauri Rust 1.96.1 | 39 tests, formatting and Clippy passed |
+| `pnpm bench:check` | No stable benchmark regressed by more than 15% |
+| `pnpm test:media:smoke` | 24 passed, 0 failed, 4 not run (external corpus and desktop) |
+| `pnpm test:desktop` | Passed |
+
+Not run: a real photo library, a network volume, and a physical trackpad and keyboard. They are part of the [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library).

@@ -68,6 +68,9 @@ struct Session {
 /// When previews of what is on screen arrived in one phase.
 #[derive(Default)]
 struct Seen {
+    /// Another app was in front for a while. macOS then draws covered windows at
+    /// a quarter of the rate, so the phase says nothing about speed.
+    inactive: bool,
     blank_since: HashMap<AssetId, Instant>,
     blurred_since: HashMap<AssetId, Instant>,
     shown: HashSet<AssetId>,
@@ -89,7 +92,7 @@ pub fn start(view: &Entity<WorkspaceView>, window: &mut Window) {
     println!(
         "phase,ms,frames,missed,draw_p50,draw_p99,draw_max,first_ms,shown,on_time,\
          blank_p50,blank_p95,blank_max,sharp_p50,sharp_p95,sharp_max,waiting_max,abandoned_ms,\
-         probes,decodes,cancelled,stale,failed,evicted,held,held_mib,peak_mib,footprint_mib"
+         probes,decodes,cancelled,stale,failed,evicted,held,held_mib,peak_mib,footprint_mib,active"
     );
     set_trace_enabled(true);
     let session = Session {
@@ -109,6 +112,9 @@ impl Session {
     fn step(mut self, window: &mut Window, cx: &mut App) {
         let (phase, steps) = PHASES[self.phase];
         self.observe(cx);
+        // The window is not active yet when it appears.
+        let appearing = phase == Phase::Open && self.step <= 10;
+        self.seen.inactive |= !appearing && !window.is_window_active();
         let settled = self.view.read_with(cx, |view, _| {
             matches!(view.workspace.ingestion(), Ingestion::Ended(..))
                 && view.previews.is_settled()
@@ -236,7 +242,7 @@ impl Session {
         let (seen, before) = (&mut self.seen, &self.before);
         println!(
             "{phase:?},{elapsed:.0},{},{},{:.2},{:.2},{:.2},{:.0},{},{},{:.0},{:.0},{:.0},{:.0},\
-             {:.0},{:.0},{},{:.0},{},{},{},{},{},{},{},{},{},{}",
+             {:.0},{:.0},{},{:.0},{},{},{},{},{},{},{},{},{},{},{}",
             frames.draws.len(),
             frames.missed(),
             at(&mut frames.draws, 50),
@@ -263,6 +269,7 @@ impl Session {
             stats.held_bytes >> 20,
             stats.peak_bytes >> 20,
             footprint(),
+            !seen.inactive,
         );
         self.before = stats;
     }
