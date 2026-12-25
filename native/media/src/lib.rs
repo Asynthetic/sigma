@@ -242,7 +242,7 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
     let encoded = embedded.map_or(probe.fingerprint.size, |embedded| embedded.bytes);
     let work = match probe.format {
         Format::Heic if let Some(embedded) = embedded => {
-            const DECODER: u64 = 5 << 20;
+            const DECODER: u64 = 4 << 20;
             let side = u64::from(embedded.side);
             DECODER + 8 * (pixels * side * side / (longest * longest) + result)
         }
@@ -650,8 +650,8 @@ mod tests {
         // Size, side and bytes of the embedded picture, longest side requested,
         // and the median of the measured peaks.
         for (format, width, height, embedded, side, measured) in [
-            (Format::Heic, 5712, 4284, (416, 262_144), 64, 6.8),
-            (Format::Heic, 5712, 4284, (416, 262_144), 256, 7.4),
+            (Format::Heic, 5712, 4284, (416, 262_144), 64, 5.7),
+            (Format::Heic, 5712, 4284, (416, 262_144), 256, 6.0),
             (Format::Raw, 1616, 1080, (1616, 700_000), 64, 2.1),
             (Format::Raw, 1616, 1080, (1616, 700_000), 512, 5.8),
             (Format::Raw, 1616, 1080, (1616, 700_000), 4096, 26.0),
