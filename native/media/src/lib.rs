@@ -18,9 +18,11 @@
 //! get.
 #![cfg(target_os = "macos")]
 
+mod companion;
 mod container;
 mod heif;
 mod imageio;
+mod movie;
 mod raw;
 mod tiff;
 
@@ -41,6 +43,7 @@ use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 
+pub use companion::{Evidence, Pairing, evidence};
 use imageio::{Drawing, Header, Picture, Source};
 use raw::Raw;
 pub use visual_manager_core::identity::Fingerprint;
@@ -189,10 +192,7 @@ pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
 
 fn raw_probe(raw: &Raw, fingerprint: Fingerprint) -> Probe {
     let largest = raw.largest();
-    let (width, height) = match raw.orientation {
-        5..=8 => (largest.height, largest.width),
-        _ => (largest.width, largest.height),
-    };
+    let (width, height) = raw.shown();
     Probe {
         width,
         height,

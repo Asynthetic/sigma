@@ -3,6 +3,8 @@
 //! printed, so the output of a private collection can be shared.
 //!
 //! `cargo run --release --example embedded -- agreement|warm|cold|memory FOLDER...`
+//!
+//! `pairs` instead counts the files that belong to one photo.
 
 #[cfg(target_os = "macos")]
 #[path = "../tests/support/mod.rs"]
@@ -49,11 +51,12 @@ mod qualify {
         kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache,
         kCGImageSourceThumbnailMaxPixelSize,
     };
-    use visual_manager_media::{Format, Pixels, Probe, decode, probe, working_bytes};
+    use visual_manager_media::{Format, Pixels, Probe, decode, evidence, probe, working_bytes};
 
     use crate::support::footprint;
 
     const GRID: usize = 16;
+    const KINDS: [&str; 6] = ["heic", "arw", "dng", "jpg", "jpeg", "mov"];
 
     pub fn main() {
         let arguments: Vec<String> = env::args().skip(1).collect();
@@ -71,6 +74,11 @@ mod qualify {
         for folder in rest {
             walk(Path::new(folder), &mut files);
         }
+        if mode == "pairs" {
+            pairs(&files);
+            return;
+        }
+        files.retain(|kind, _| ["heic", "arw", "dng"].contains(&kind.as_str()));
         for (kind, files) in &files {
             match mode.as_str() {
                 "agreement" => agreement(kind, files),
@@ -97,7 +105,7 @@ mod qualify {
             let hidden = entry.file_name().as_bytes().starts_with(b".");
             if kind.is_dir() {
                 walk(&path, files);
-            } else if !hidden && ["heic", "arw", "dng"].contains(&extension.as_str()) {
+            } else if !hidden && KINDS.contains(&extension.as_str()) {
                 files.entry(extension).or_default().push(path);
             }
         }
@@ -283,6 +291,29 @@ mod qualify {
             rank(&color, 50),
             rank(&color, 100),
         );
+    }
+
+    /// Compares every file with every other one.
+    fn pairs(files: &BTreeMap<String, Vec<PathBuf>>) {
+        let read = |path: &PathBuf| evidence(path, &AtomicBool::new(false)).unwrap();
+        let files: Vec<_> = files
+            .iter()
+            .map(|(kind, paths)| (kind, paths, paths.iter().map(read).collect::<Vec<_>>()))
+            .collect();
+        for (index, (kind, paths, all)) in files.iter().enumerate() {
+            println!("{kind}: {} files", all.len());
+            for (other, other_paths, others) in &files[index + 1..] {
+                let mut counts = BTreeMap::<_, usize>::new();
+                let mut named = 0;
+                for (path, a) in paths.iter().zip(all) {
+                    for (other_path, b) in other_paths.iter().zip(others) {
+                        *counts.entry(format!("{:?}", a.pairing(b))).or_default() += 1;
+                        named += usize::from(path.file_stem() == other_path.file_stem());
+                    }
+                }
+                println!("{kind} and {other}: {counts:?}, {named} of equal names");
+            }
+        }
     }
 
     fn rank(sorted: &[f64], percent: usize) -> f64 {

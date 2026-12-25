@@ -171,14 +171,14 @@ fn id_size(full_box: &[u8]) -> Option<usize> {
     Some(if *full_box.first()? == 0 { 2 } else { 4 })
 }
 
-fn find<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+pub fn find<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
     Boxes::within(bytes)
         .find(|found| &found.0 == kind)
         .map(|found| found.1)
 }
 
-/// Walks boxes that follow each other.
-struct Boxes<'a> {
+/// Walks boxes that follow each other, in HEIC as in QuickTime.
+pub struct Boxes<'a> {
     bytes: &'a [u8],
     at: u64,
     size: u64,
@@ -186,7 +186,7 @@ struct Boxes<'a> {
 
 impl<'a> Boxes<'a> {
     /// The boxes of a file of which only the start is known.
-    fn top(head: &'a [u8], size: u64) -> Self {
+    pub fn top(head: &'a [u8], size: u64) -> Self {
         Self {
             bytes: head,
             at: 0,
@@ -195,7 +195,7 @@ impl<'a> Boxes<'a> {
     }
 
     /// The type and contents of the boxes in `bytes` that are whole.
-    fn within(bytes: &'a [u8]) -> impl Iterator<Item = ([u8; 4], &'a [u8])> {
+    pub fn within(bytes: &'a [u8]) -> impl Iterator<Item = ([u8; 4], &'a [u8])> {
         Self::top(bytes, bytes.len() as u64).map_while(|(kind, start, end)| {
             Some((kind, bytes.get(start as usize..usize::try_from(end).ok()?)?))
         })

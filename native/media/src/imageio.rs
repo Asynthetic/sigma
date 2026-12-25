@@ -11,13 +11,16 @@ use objc2_core_graphics::{
     CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceAdobeRGB1998, kCGColorSpaceSRGB,
 };
 use objc2_image_io::{
-    CGImageSource, kCGImagePropertyHasAlpha, kCGImagePropertyOrientation,
-    kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
-    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
-    kCGImageSourceShouldCache, kCGImageSourceThumbnailMaxPixelSize,
+    CGImageSource, kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDictionary,
+    kCGImagePropertyExifSubsecTimeOriginal, kCGImagePropertyHasAlpha,
+    kCGImagePropertyMakerAppleDictionary, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
+    kCGImagePropertyPixelWidth, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFMake,
+    kCGImagePropertyTIFFModel, kCGImageSourceCreateThumbnailFromImageAlways,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache,
+    kCGImageSourceThumbnailMaxPixelSize,
 };
 
-use crate::{Format, MAX_SOURCE_PIXELS, MediaError};
+use crate::{Format, MAX_SOURCE_PIXELS, MediaError, companion::Capture};
 
 type Dictionary = CFDictionary<CFString, CFType>;
 
@@ -116,6 +119,43 @@ impl Source {
             // The last byte of the PNG header.
             interlaced: format == Format::Png && self.bytes.get(28) == Some(&1),
         })
+    }
+
+    /// Reads when and with which camera the picture was taken, and the identifier
+    /// that Apple gives to both parts of a Live Photo.
+    pub fn capture(&self) -> Capture {
+        // SAFETY: ImageIO documents string keys, and every value is a CFType.
+        let properties = unsafe {
+            self.source
+                .properties_at_index(self.source.primary_image_index(), None)
+                .map(|properties| CFRetained::cast_unchecked::<Dictionary>(properties))
+        };
+        let text = |group: &CFString, key: &CFString| {
+            let group = properties.as_ref()?.get(group)?;
+            // SAFETY: as above. The groups are dictionaries with string keys.
+            let group = unsafe {
+                CFRetained::cast_unchecked::<Dictionary>(group.downcast::<CFDictionary>().ok()?)
+            };
+            let text = group.get(key)?.downcast_ref::<CFString>()?.to_string();
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        };
+        // SAFETY: the keys are immutable strings exported by ImageIO.
+        unsafe {
+            let exif = kCGImagePropertyExifDictionary;
+            let camera = kCGImagePropertyTIFFDictionary;
+            Capture {
+                time: text(exif, kCGImagePropertyExifDateTimeOriginal),
+                fraction: text(exif, kCGImagePropertyExifSubsecTimeOriginal),
+                make: text(camera, kCGImagePropertyTIFFMake),
+                model: text(camera, kCGImagePropertyTIFFModel),
+                // Apple does not name this field.
+                content_identifier: text(
+                    kCGImagePropertyMakerAppleDictionary,
+                    &CFString::from_static_str("17"),
+                ),
+            }
+        }
     }
 
     pub fn format(&self) -> Option<Format> {

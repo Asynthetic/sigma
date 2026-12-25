@@ -3,12 +3,18 @@
 
 mod support;
 
-use std::{fs, ops::Range, os::unix::fs::FileExt, path::Path, sync::atomic::AtomicBool};
+use std::{
+    fs, ops::Range, os::unix::fs::FileExt, path::Path, sync::atomic::AtomicBool, time::Duration,
+};
 
 use objc2_core_graphics::kCGColorSpaceDisplayP3;
 use support::{
     Directory, Source, encode,
     raw::{LONG, SHORT, Tiff, arw, dng},
+};
+use visual_manager_core::{
+    identity::{Catalog, Locator, Observation, Reconciled},
+    previews::{self, Demand, Limits, Outcome, Previews, TIERS, Work},
 };
 use visual_manager_media::{Embedded, Format, MediaError, Pixels, Probe, working_bytes};
 
@@ -314,4 +320,79 @@ fn a_file_only_named_like_a_raw_file_is_read_by_its_contents() {
         (Format::Jpeg, None::<Embedded>)
     );
     assert_corners(&decode(&path, 100).unwrap(), TURNED[0]);
+}
+
+/// Runs the scheduler of the app until nothing is left to do for one image shown
+/// at this size, and returns what it decoded and the size of the result.
+fn load(path: &Path, pixels: f64) -> (Vec<u32>, (u32, u32)) {
+    const MIB: u64 = 1 << 20;
+    let mut catalog = Catalog::default();
+    let locator = Locator::new(path.to_owned());
+    let observation = Observation {
+        locator,
+        file_key: None,
+    };
+    let Reconciled::New { id: asset, .. } = catalog.observe(observation) else {
+        panic!("a new asset");
+    };
+    let mut previews = Previews::new(Limits {
+        held_bytes: 256 * MIB,
+        working_bytes: 256 * MIB,
+        patience: Duration::from_secs(60),
+        jobs: 1,
+        threads: 1,
+        upload_bytes: 8 * MIB,
+        parked_bytes: 48 * MIB,
+    });
+    let mut decoded = Vec::new();
+    for _ in 0..10 {
+        previews.want([Demand {
+            asset,
+            pixels,
+            distance: 0.,
+            selected: false,
+            visible: true,
+        }]);
+        while let Some(job) = previews.dispatch() {
+            let outcome = match job.work {
+                Work::Probe => {
+                    let probed = probe(path).unwrap();
+                    let mib = |side| working_bytes(&probed, side).div_ceil(MIB) as u16;
+                    Outcome::Probed(previews::Source {
+                        width: probed.width,
+                        height: probed.height,
+                        fingerprint: probed.fingerprint,
+                        decode_mib: TIERS.map(mib),
+                    })
+                }
+                Work::Decode(side) => {
+                    decoded.push(side);
+                    assert!(decoded.len() < 10, "asks again and again");
+                    let preview = decode(path, side).unwrap();
+                    Outcome::Decoded {
+                        fingerprint: preview.fingerprint,
+                        bytes: preview.bgra.len() as u64,
+                        preview: size(&preview),
+                    }
+                }
+            };
+            previews.complete(job.id, outcome);
+        }
+    }
+    assert!(previews.is_settled());
+    let shown = *previews.paint(asset, pixels).unwrap();
+    (decoded, shown)
+}
+
+#[test]
+fn the_scheduler_is_content_with_the_largest_embedded_preview() {
+    let directory = Directory::new();
+    let raw = directory.file("a.arw", arw(8, &jpeg(600, 400), &gray(160, 120)));
+    assert_eq!(load(&raw, 200.), (vec![256], (171, 256)));
+    // The first request is made before the size is known.
+    assert_eq!(load(&raw, 9000.), (vec![4096, 1024], (400, 600)));
+    // A thumbnail does not limit the image.
+    let heic = directory.file("a.heic", HEIC);
+    assert_eq!(load(&heic, 200.), (vec![256], (192, 256)));
+    assert_eq!(load(&heic, 9000.), (vec![4096, 2048], (1200, 1600)));
 }

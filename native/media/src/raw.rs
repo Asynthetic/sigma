@@ -5,7 +5,9 @@
 //! preview of another shape than the image is not told apart.
 
 use crate::{
-    MAX_SOURCE_PIXELS, MediaError, same_shape,
+    MAX_SOURCE_PIXELS, MediaError,
+    companion::Capture,
+    same_shape,
     tiff::{Directory, Entry, ReadAt, Tiff},
 };
 
@@ -22,12 +24,16 @@ const MAX_SEGMENTS: usize = 64;
 const COMPRESSION: u16 = 259;
 const PHOTOMETRIC: u16 = 262;
 const STRIP_OFFSETS: u16 = 273;
+const MAKE: u16 = 271;
+const MODEL: u16 = 272;
 const ORIENTATION: u16 = 274;
 const STRIP_LENGTHS: u16 = 279;
 const SUBDIRECTORIES: u16 = 330;
 const JPEG_OFFSET: u16 = 513;
 const JPEG_LENGTH: u16 = 514;
 const EXIF: u16 = 34665;
+const TIME: u16 = 0x9003;
+const FRACTION: u16 = 0x9291;
 const INTEROPERABILITY: u16 = 40965;
 const PREVIEW_COLOR_SPACE: u16 = 50970;
 
@@ -59,6 +65,15 @@ pub struct Raw {
 }
 
 impl Raw {
+    /// The size of the largest preview after orientation.
+    pub fn shown(&self) -> (u32, u32) {
+        let largest = self.largest();
+        match self.orientation {
+            5..=8 => (largest.height, largest.width),
+            _ => (largest.width, largest.height),
+        }
+    }
+
     pub fn largest(&self) -> Preview {
         *self.previews.last().expect("never empty")
     }
@@ -128,6 +143,41 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
         previews,
         read: tiff.total,
     }))
+}
+
+/// Reads when and with which camera the picture was taken. What is damaged or
+/// missing is left out.
+pub fn capture(file: &dyn ReadAt, size: u64) -> Result<Capture, MediaError> {
+    let mut capture = Capture::default();
+    let Some((mut tiff, first)) = known(Tiff::open(file, size))?.flatten() else {
+        return Ok(capture);
+    };
+    let Some(main) = known(tiff.directory(first))? else {
+        return Ok(capture);
+    };
+    let text = |tiff: &mut Tiff, directory: &Directory, tag| match directory.get(tag) {
+        Some(entry) => Ok(known(tiff.text(entry))?.flatten()),
+        None => Ok(None),
+    };
+    capture.make = text(&mut tiff, &main, MAKE)?;
+    capture.model = text(&mut tiff, &main, MODEL)?;
+    let exif = known(first_integer(&mut tiff, main.get(EXIF)))?.flatten();
+    let exif = exif
+        .map(|offset| known(tiff.directory(offset)))
+        .transpose()?;
+    if let Some(exif) = exif.flatten() {
+        capture.time = text(&mut tiff, &exif, TIME)?;
+        capture.fraction = text(&mut tiff, &exif, FRACTION)?;
+    }
+    Ok(capture)
+}
+
+/// Turns damage into nothing, but keeps the failure to read.
+fn known<T>(result: Result<T, MediaError>) -> Result<Option<T>, MediaError> {
+    match result {
+        Err(MediaError::Corrupt) => Ok(None),
+        other => other.map(Some),
+    }
 }
 
 fn first_integer(tiff: &mut Tiff, entry: Option<Entry>) -> Result<Option<u32>, MediaError> {
