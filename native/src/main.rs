@@ -1,9 +1,19 @@
+#[cfg(all(target_os = "macos", feature = "workloads"))]
+mod browse;
+#[cfg(target_os = "macos")]
+mod canvas;
 #[cfg(target_os = "macos")]
 mod desktop;
 #[cfg(target_os = "macos")]
-mod thumbnail;
+mod loader;
+#[cfg(target_os = "macos")]
+mod theme;
 #[cfg(target_os = "macos")]
 mod trace;
+#[cfg(target_os = "macos")]
+mod view;
+#[cfg(all(target_os = "macos", feature = "workloads"))]
+mod workload;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {

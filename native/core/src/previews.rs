@@ -1,0 +1,1605 @@
+//! Decides which previews to load, at which resolution, and which to keep.
+//!
+//! Each frame states its [`Demand`]. Everything else follows from the latest
+//! one, including which jobs come next, so a request that no longer matters
+//! disappears by itself. The caller runs each [`Job`] on another thread and reports its
+//! [`Outcome`]. Nothing here blocks, reads files or knows what a preview is.
+//!
+//! Five identities stay apart:
+//!
+//! - [`AssetId`]: what is shown, on any number of objects.
+//! - [`Fingerprint`]: the revision of its file that something was read from.
+//! - [`JobId`]: one attempt to read it.
+//! - Asset, fingerprint and tier: one preview held in memory.
+//! - Whatever the UI toolkit names the texture it uploads for that preview.
+//!
+//! Three separate limits bound memory: previews held, estimated working memory
+//! of running decoders, and bytes handed to the GPU in one frame.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::identity::{AssetId, Fingerprint};
+
+/// Longest side in pixels of a preview at each tier. Doubling keeps the decoded
+/// size within twice the size on screen. Images above the last tier are shown
+/// magnified when zoomed in further.
+pub const TIERS: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
+const TOP: usize = TIERS.len() - 1;
+
+/// One dispatch in this many takes whatever has waited longest instead of what
+/// is most important, so that nothing on screen waits forever.
+const FAIR_SHARE: u64 = 8;
+/// How many of the next jobs are ranked at a time. Ranking looks at everything
+/// that is wanted, which would be too slow for every single job.
+const SHORTLIST: usize = 64;
+/// Attempts at a file that is unavailable or keeps changing.
+const ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Pixels of previews in memory.
+    pub held_bytes: u64,
+    /// Estimated working memory of running decoders. A job that needs more than
+    /// this on its own runs alone.
+    pub working_bytes: u64,
+    /// How long a job may run before others stop waiting for a large one that
+    /// needs its memory. It may be stuck on a volume that does not answer.
+    pub patience: Duration,
+    /// Jobs whose results are wanted.
+    pub jobs: usize,
+    /// Jobs in total, including cancelled ones that have not returned. A read
+    /// from an unreachable volume can hold its thread for minutes.
+    pub threads: usize,
+    /// Pixels handed to the GPU in one frame. A larger preview goes alone.
+    pub upload_bytes: u64,
+    /// Previews that the UI toolkit keeps on the GPU after they leave the screen.
+    pub parked_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Demand {
+    pub asset: AssetId,
+    /// Longest side on screen in physical pixels.
+    pub pixels: f64,
+    /// Screen distance from where the user is looking.
+    pub distance: f64,
+    pub selected: bool,
+    /// False for something that is only likely to come into view.
+    pub visible: bool,
+}
+
+/// What a probe learned about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub width: u32,
+    pub height: u32,
+    pub fingerprint: Fingerprint,
+    /// Estimated MiB of working memory to decode at each tier, rounded up.
+    pub decode_mib: [u16; TIERS.len()],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Cannot be read at the moment.
+    Unavailable,
+    /// Changed during every attempt to read it.
+    Changing,
+    Unsupported,
+    Corrupt,
+    TooLarge,
+    /// The decoder panicked.
+    Crashed,
+}
+
+#[derive(Debug)]
+pub enum Outcome<T> {
+    Probed(Source),
+    Decoded {
+        fingerprint: Fingerprint,
+        bytes: u64,
+        preview: T,
+    },
+    Failed(Failure),
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct JobId(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    Probe,
+    /// Decode with the longest side at most this many pixels.
+    Decode(u32),
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub id: JobId,
+    pub asset: AssetId,
+    pub work: Work,
+    /// Set when the result is no longer wanted.
+    pub cancelled: Arc<AtomicBool>,
+}
+
+/// Totals since the start, and the state at this moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub probes: u64,
+    pub decodes: u64,
+    pub cancelled: u64,
+    /// Results discarded because the file or the folder had changed.
+    pub stale: u64,
+    pub failed: u64,
+    pub evicted: u64,
+    /// Demands of visible assets that found the wanted tier in memory, and all.
+    pub hits: u64,
+    pub lookups: u64,
+    /// Demands for an asset that another object had already asked for.
+    pub shared: u64,
+    pub held: usize,
+    pub held_bytes: u64,
+    /// The most that was ever held.
+    pub peak_bytes: u64,
+    pub working_bytes: u64,
+    pub running: usize,
+    /// Cancelled jobs that have not returned.
+    pub abandoned: usize,
+    /// Assets on screen that still need work, including what is running.
+    pub waiting: usize,
+}
+
+struct Held<T> {
+    tier: usize,
+    fingerprint: Fingerprint,
+    bytes: u64,
+    preview: T,
+    /// The last frame that showed it.
+    painted: u64,
+    /// Whether the GPU is expected to have it.
+    uploaded: bool,
+}
+
+/// Demand for one asset, merged from all of its objects.
+#[derive(Clone, Copy, Default)]
+struct Want {
+    frame: u64,
+    /// Number of the dispatch that came first after the asset was wanted.
+    since: u64,
+    pixels: f64,
+    distance: f64,
+    selected: bool,
+    visible: bool,
+    /// The tier to hold, unless the budget has no room for it.
+    tier: Option<usize>,
+}
+
+struct Entry<T> {
+    source: Option<Source>,
+    /// Files are checked again when this falls behind the current check.
+    checked: u64,
+    failure: Option<Failure>,
+    attempts: u8,
+    job: Option<JobId>,
+    want: Want,
+    held: Vec<Held<T>>,
+}
+
+impl<T> Entry<T> {
+    fn new() -> Self {
+        Self {
+            source: None,
+            checked: 0,
+            failure: None,
+            attempts: 0,
+            job: None,
+            want: Want::default(),
+            held: Vec::new(),
+        }
+    }
+
+    /// The highest tier that differs from the one below it.
+    fn top(&self) -> usize {
+        let side = self.source.map_or(u32::MAX, |s| s.width.max(s.height));
+        tier_for(side.into())
+    }
+
+    /// Bytes of a preview, or the most it can take when the size is unknown.
+    fn bytes(&self, tier: usize) -> u64 {
+        let side = u64::from(TIERS[tier]);
+        let Some(source) = &self.source else {
+            return side * side * 4;
+        };
+        let (width, height) = (u64::from(source.width), u64::from(source.height));
+        let longest = width.max(height).max(1);
+        let scaled = |length: u64| match side < longest {
+            true => (length * side).div_ceil(longest).max(1),
+            false => length,
+        };
+        scaled(width) * scaled(height) * 4
+    }
+
+    fn current(&self, held: &Held<T>) -> bool {
+        self.source
+            .is_none_or(|source| source.fingerprint == held.fingerprint)
+    }
+
+    fn has(&self, tier: usize) -> bool {
+        let same = |held: &Held<T>| held.tier == tier && self.current(held);
+        self.held.iter().any(same)
+    }
+
+    /// The work this asset needs next.
+    fn next(&self, check: u64) -> Option<Work> {
+        let tier = self.want.tier?;
+        if self.job.is_some() {
+            return None;
+        }
+        if self.checked < check || (self.source.is_none() && self.failure.is_none()) {
+            return Some(Work::Probe);
+        }
+        (self.failure.is_none() && !self.has(tier)).then_some(Work::Decode(TIERS[tier]))
+    }
+
+    fn working_bytes(&self, work: Work) -> u64 {
+        match (work, &self.source) {
+            (Work::Decode(side), Some(source)) => {
+                u64::from(source.decode_mib[tier_for(side.into())]) << 20
+            }
+            _ => 0,
+        }
+    }
+
+    /// Lower runs first: what the user selected, then anything without a
+    /// preview, then sharper previews, then files to check, then guesses.
+    fn rank(&self, work: Work) -> Rank {
+        let class = match work {
+            _ if !self.want.visible => 5,
+            Work::Probe if self.source.is_none() => 0,
+            Work::Probe => 4,
+            Work::Decode(_) if self.held.is_empty() => 1,
+            Work::Decode(_) => 3,
+        };
+        let class = match class {
+            1 | 3 if self.want.selected => class - 1,
+            _ => class,
+        };
+        (class, self.attempts, self.want.distance)
+    }
+}
+
+/// Class, failed attempts and distance.
+type Rank = (u8, u8, f64);
+
+fn compare(a: Rank, b: Rank) -> std::cmp::Ordering {
+    let order = (a.0, a.1).cmp(&(b.0, b.1));
+    order.then(a.2.total_cmp(&b.2))
+}
+
+/// The smallest tier with at least this many pixels.
+fn tier_for(pixels: f64) -> usize {
+    let enough = |&side: &u32| f64::from(side) >= pixels;
+    TIERS.iter().position(enough).unwrap_or(TOP)
+}
+
+struct Running {
+    asset: AssetId,
+    work: Work,
+    working_bytes: u64,
+    /// Value of [`Previews::check`] when it began to read.
+    check: u64,
+    started: Instant,
+    cancelled: Arc<AtomicBool>,
+    abandoned: bool,
+}
+
+pub struct Previews<T> {
+    limits: Limits,
+    entries: HashMap<AssetId, Entry<T>>,
+    /// Assets wanted by the current frame.
+    wanted: Vec<AssetId>,
+    /// The most important assets that need work, best last. Assets that were left
+    /// out are found when it runs empty.
+    shortlist: Vec<AssetId>,
+    /// Those that have waited longest, longest last.
+    overdue: Vec<AssetId>,
+    /// Something on screen that comes next, as soon as there is enough memory.
+    blocked: Option<AssetId>,
+    running: HashMap<JobId, Running>,
+    frame: u64,
+    dispatches: u64,
+    /// Incremented to have every file checked again before it is trusted.
+    check: u64,
+    /// Highest tier that lets everything on screen fit into memory.
+    cap: usize,
+    uploaded_bytes: u64,
+    postponed: bool,
+    stats: Stats,
+}
+
+impl<T> Previews<T> {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            entries: HashMap::new(),
+            wanted: Vec::new(),
+            shortlist: Vec::new(),
+            overdue: Vec::new(),
+            blocked: None,
+            running: HashMap::new(),
+            frame: 0,
+            dispatches: 0,
+            check: 0,
+            cap: TOP,
+            uploaded_bytes: 0,
+            postponed: false,
+            stats: Stats::default(),
+        }
+    }
+
+    /// Forgets every asset and releases its previews. Running jobs are cancelled
+    /// and their results will be discarded.
+    pub fn clear(&mut self) {
+        for job in self.running.values_mut() {
+            abandon(job, &mut self.stats);
+        }
+        self.entries.clear();
+        self.wanted.clear();
+        self.shortlist.clear();
+        self.overdue.clear();
+        self.blocked = None;
+        self.cap = TOP;
+        self.postponed = false;
+        (self.stats.held, self.stats.held_bytes) = (0, 0);
+    }
+
+    /// Has every wanted file checked for changes, including those that failed.
+    /// Previews stay visible until something newer replaces them.
+    pub fn recheck(&mut self) {
+        self.check += 1;
+    }
+
+    /// Starts a frame, replacing the demand of the previous one.
+    pub fn want(&mut self, demands: impl IntoIterator<Item = Demand>) {
+        self.park();
+        self.frame += 1;
+        self.uploaded_bytes = 0;
+        self.postponed = false;
+        self.wanted.clear();
+        for demand in demands {
+            let entry = self.entries.entry(demand.asset).or_insert_with(|| {
+                let mut entry = Entry::new();
+                entry.checked = self.check;
+                entry
+            });
+            let want = &mut entry.want;
+            if want.frame == self.frame {
+                self.stats.shared += 1;
+                want.pixels = want.pixels.max(demand.pixels);
+                want.distance = want.distance.min(demand.distance);
+                want.selected |= demand.selected;
+                want.visible |= demand.visible;
+                continue;
+            }
+            *want = Want {
+                frame: self.frame,
+                since: match want.frame + 1 == self.frame {
+                    true => want.since,
+                    false => self.dispatches,
+                },
+                pixels: demand.pixels,
+                distance: demand.distance,
+                selected: demand.selected,
+                visible: demand.visible,
+                tier: None,
+            };
+            self.wanted.push(demand.asset);
+        }
+        self.choose_tiers();
+        self.abandon_obsolete();
+        self.shortlist.clear();
+        self.overdue.clear();
+        let entries = &self.entries;
+        self.blocked = self.blocked.filter(|asset| {
+            let want = &entries[asset].want;
+            want.frame == self.frame && want.visible
+        });
+    }
+
+    /// Ranks everything that needs work and keeps the first few.
+    fn shortlist(&mut self) {
+        let (entries, check) = (&self.entries, self.check);
+        let mut candidates: Vec<_> = self
+            .wanted
+            .iter()
+            .filter_map(|&asset| {
+                let entry = &entries[&asset];
+                let rank = entry.rank(entry.next(check)?);
+                Some((rank, (!entry.want.visible, entry.want.since), asset))
+            })
+            .collect();
+        let by_rank = |a: &(Rank, _, _), b: &(Rank, _, _)| compare(a.0, b.0);
+        let longest = SHORTLIST / FAIR_SHARE as usize;
+        if candidates.len() > longest {
+            candidates.select_nth_unstable_by_key(longest, |candidate| candidate.1);
+        }
+        let mut overdue = candidates[..longest.min(candidates.len())].to_vec();
+        overdue.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.1));
+        self.overdue = overdue.into_iter().map(|(.., asset)| asset).collect();
+        if candidates.len() > SHORTLIST {
+            candidates.select_nth_unstable_by(SHORTLIST, by_rank);
+            candidates.truncate(SHORTLIST);
+        }
+        candidates.sort_unstable_by(|a, b| by_rank(b, a));
+        self.shortlist = candidates.into_iter().map(|(.., asset)| asset).collect();
+    }
+
+    /// Takes the next asset to work on, with what it needs.
+    fn take(&mut self) -> Option<(AssetId, Work)> {
+        if let Some(asset) = self.blocked.take()
+            && let Some(work) = self.entries[&asset].next(self.check)
+        {
+            return Some((asset, work));
+        }
+        let overdue = (self.dispatches + 1).is_multiple_of(FAIR_SHARE);
+        for refilled in [false, true] {
+            if refilled {
+                self.shortlist();
+            }
+            loop {
+                let next = match overdue {
+                    true => self.overdue.pop().or_else(|| self.shortlist.pop()),
+                    false => self.shortlist.pop(),
+                };
+                let Some(asset) = next else { break };
+                // It may have been in the other list as well.
+                if let Some(work) = self.entries[&asset].next(self.check) {
+                    return Some((asset, work));
+                }
+            }
+        }
+        None
+    }
+
+    /// Takes the most important asset that fits beside the running jobs.
+    fn take_fitting(&mut self) -> Option<(AssetId, Work)> {
+        self.shortlist();
+        let next = |asset| Some((asset, self.entries[&asset].next(self.check)?));
+        let mut candidates = self.shortlist.iter().rev().copied().filter_map(next);
+        // Marked as busy once it runs, so it need not leave the list.
+        candidates.find(|&(asset, work)| self.fits(asset, work))
+    }
+
+    fn fits(&self, asset: AssetId, work: Work) -> bool {
+        let busy = self.working_bytes();
+        busy == 0 || busy + self.entries[&asset].working_bytes(work) <= self.limits.working_bytes
+    }
+
+    /// Whether something waits for memory. If so, call [`Self::dispatch`] again
+    /// after [`Limits::patience`], even if no job has returned by then.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.is_some()
+    }
+
+    /// Lists an asset whose next work depends on a job that has just finished.
+    fn relist(&mut self, asset: AssetId) {
+        let entry = &self.entries[&asset];
+        let Some(work) = entry
+            .next(self.check)
+            .filter(|_| entry.want.frame == self.frame)
+        else {
+            return;
+        };
+        let rank = entry.rank(work);
+        let index = self.shortlist.partition_point(|other| {
+            let other = &self.entries[other];
+            let other = other.next(self.check).map(|work| other.rank(work));
+            other.is_some_and(|other| compare(other, rank).is_gt())
+        });
+        // Behind the whole list there may be others that were left out.
+        if index > 0 {
+            self.shortlist.insert(index, asset);
+        }
+    }
+
+    /// Picks what each wanted asset should hold, so that all of it fits.
+    fn choose_tiers(&mut self) {
+        let mut totals = [0; TIERS.len()];
+        for asset in &self.wanted {
+            let entry = &self.entries[asset];
+            if entry.want.visible {
+                let tier = tier_for(entry.want.pixels).min(entry.top());
+                let full = entry.bytes(tier);
+                for (cap, total) in totals.iter_mut().enumerate() {
+                    *total += match cap < tier {
+                        true => entry.bytes(cap),
+                        false => full,
+                    };
+                }
+            }
+        }
+        let budget = self.limits.held_bytes;
+        // Raising the cap needs some room to spare. Otherwise a small movement
+        // back and forth could load and drop the same previews repeatedly.
+        let spare = budget / 4 * 3;
+        while self.cap > 0 && totals[self.cap] > budget {
+            self.cap -= 1;
+        }
+        while self.cap < TOP && totals[self.cap + 1] <= spare {
+            self.cap += 1;
+        }
+
+        let everything = totals[self.cap] <= budget;
+        if !everything {
+            // Even the smallest previews do not fit. The most important ones win.
+            let entries = &self.entries;
+            self.wanted.sort_by(|a, b| {
+                let key = |asset| {
+                    let want = &entries[asset].want;
+                    (!want.visible, !want.selected, want.distance)
+                };
+                key(a).partial_cmp(&key(b)).expect("distances are numbers")
+            });
+        }
+        let mut used = if everything { totals[self.cap] } else { 0 };
+        for asset in &self.wanted {
+            let entry = self.entries.get_mut(asset).expect("wanted");
+            let tier = tier_for(entry.want.pixels).min(entry.top()).min(self.cap);
+            let bytes = entry.bytes(tier);
+            let fits = match entry.want.visible {
+                true if everything => true,
+                true => used + bytes <= budget,
+                false => used + bytes <= spare,
+            };
+            if fits {
+                entry.want.tier = Some(tier);
+                if !(everything && entry.want.visible) {
+                    used += bytes;
+                }
+            }
+            if entry.want.visible {
+                self.stats.lookups += 1;
+                self.stats.hits += u64::from(fits && entry.has(tier));
+            }
+        }
+    }
+
+    fn abandon_obsolete(&mut self) {
+        for job in self.running.values_mut().filter(|job| !job.abandoned) {
+            let Some(entry) = self.entries.get_mut(&job.asset) else {
+                continue;
+            };
+            let useful = entry.want.frame == self.frame
+                && match (job.work, entry.want.tier) {
+                    (_, None) => false,
+                    (Work::Probe, _) => true,
+                    // Any preview is better than none.
+                    (Work::Decode(side), Some(tier)) => {
+                        side == TIERS[tier] || entry.held.is_empty()
+                    }
+                };
+            if !useful {
+                entry.job = None;
+                abandon(job, &mut self.stats);
+            }
+        }
+    }
+
+    /// The next job to run now, if the limits allow one.
+    pub fn dispatch(&mut self) -> Option<Job> {
+        let active = self.running.values().filter(|job| !job.abandoned).count();
+        if active >= self.limits.jobs || self.running.len() >= self.limits.threads {
+            return None;
+        }
+        let (mut asset, mut work) = self.take()?;
+        if !self.fits(asset, work) {
+            // Wait rather than let smaller jobs pass, or it might never run.
+            match self.entries[&asset].want.visible {
+                true => self.blocked = Some(asset),
+                false => self.shortlist.push(asset),
+            }
+            let patience = self.limits.patience;
+            let mut running = self.running.values();
+            if running.all(|job| job.started.elapsed() < patience) {
+                return None;
+            }
+            (asset, work) = self.take_fitting()?;
+        }
+        let working_bytes = self.entries[&asset].working_bytes(work);
+
+        self.dispatches += 1;
+        let id = JobId(self.dispatches);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.entries.get_mut(&asset).expect("wanted").job = Some(id);
+        self.running.insert(
+            id,
+            Running {
+                asset,
+                work,
+                working_bytes,
+                check: self.check,
+                started: Instant::now(),
+                cancelled: cancelled.clone(),
+                abandoned: false,
+            },
+        );
+        match work {
+            Work::Probe => self.stats.probes += 1,
+            Work::Decode(_) => self.stats.decodes += 1,
+        }
+        Some(Job {
+            id,
+            asset,
+            work,
+            cancelled,
+        })
+    }
+
+    /// Takes the result of a job. Returns whether something wanted changed.
+    pub fn complete(&mut self, id: JobId, outcome: Outcome<T>) -> bool {
+        let Some(job) = self.running.remove(&id) else {
+            return false;
+        };
+        let Some(entry) = self.entries.get_mut(&job.asset) else {
+            self.stats.stale += u64::from(!matches!(outcome, Outcome::Cancelled));
+            return false;
+        };
+        if job.abandoned {
+            // It may have read the file before a job that has already returned.
+            // Only a preview that is certainly current is worth keeping.
+            let current = match (&outcome, &entry.source) {
+                (Outcome::Decoded { fingerprint, .. }, Some(source)) => {
+                    source.fingerprint == *fingerprint
+                }
+                _ => false,
+            };
+            if !current {
+                self.stats.stale += u64::from(!matches!(outcome, Outcome::Cancelled));
+                return false;
+            }
+        } else {
+            entry.job = None;
+        }
+        match outcome {
+            Outcome::Cancelled => return false,
+            Outcome::Probed(source) => {
+                if entry.checked < job.check {
+                    // Attempts otherwise include those to decode, which would
+                    // never end if each successful probe reset them.
+                    entry.attempts = 0;
+                }
+                entry.checked = job.check;
+                entry.failure = None;
+                if entry.source.replace(source) == Some(source) {
+                    // The last check of the screen makes room for reading ahead.
+                    let visible = entry.want.visible;
+                    return visible && self.is_settled();
+                }
+            }
+            Outcome::Decoded {
+                fingerprint,
+                bytes,
+                preview,
+            } => {
+                let Work::Decode(side) = job.work else {
+                    return false;
+                };
+                entry.attempts = 0;
+                if entry.source.is_some_and(|s| s.fingerprint != fingerprint) {
+                    // The file changed since it was probed, and so may its size.
+                    entry.source = None;
+                }
+                let tier = tier_for(side.into());
+                let (held, stats) = (&mut entry.held, &mut self.stats);
+                held.retain(|held| {
+                    let keep = held.fingerprint == fingerprint && held.tier != tier;
+                    if !keep {
+                        stats.held -= 1;
+                        stats.held_bytes -= held.bytes;
+                    }
+                    keep
+                });
+                held.push(Held {
+                    tier,
+                    fingerprint,
+                    bytes,
+                    preview,
+                    painted: self.frame,
+                    uploaded: false,
+                });
+                held.sort_unstable_by_key(|held| held.tier);
+                stats.held += 1;
+                stats.held_bytes += bytes;
+                self.evict();
+            }
+            Outcome::Failed(failure) => {
+                entry.attempts += 1;
+                let temporary = matches!(failure, Failure::Unavailable | Failure::Changing);
+                if temporary && entry.attempts < ATTEMPTS {
+                    entry.source = None;
+                    self.relist(job.asset);
+                    return false;
+                }
+                entry.checked = job.check;
+                entry.failure = Some(failure);
+                entry.attempts = 0;
+                self.stats.failed += 1;
+                if !temporary {
+                    // What is held shows a file that no longer exists.
+                    if job.work == Work::Probe {
+                        entry.source = None;
+                    }
+                    let source = entry.source;
+                    let (held, stats) = (&mut entry.held, &mut self.stats);
+                    held.retain(|held| {
+                        let keep = source.is_some_and(|s| s.fingerprint == held.fingerprint);
+                        if !keep {
+                            stats.held -= 1;
+                            stats.held_bytes -= held.bytes;
+                        }
+                        keep
+                    });
+                }
+            }
+        }
+        self.relist(job.asset);
+        self.entries[&job.asset].want.frame == self.frame
+    }
+
+    /// Releases previews until the budget holds, least useful first.
+    fn evict(&mut self) {
+        let budget = self.limits.held_bytes;
+        if self.stats.held_bytes > budget {
+            let mut candidates = Vec::with_capacity(self.stats.held);
+            for (&asset, entry) in &self.entries {
+                let wanted = entry.want.tier.filter(|_| entry.want.frame == self.frame);
+                for held in &entry.held {
+                    let importance = match wanted {
+                        None => 0,
+                        Some(tier) if tier == held.tier => 3,
+                        // Shown only until the wanted tier arrives.
+                        Some(tier) if !entry.has(tier) && entry.held.len() == 1 => 2,
+                        Some(_) => 1,
+                    };
+                    candidates.push((importance, held.painted, asset, held.tier));
+                }
+            }
+            candidates.sort_unstable();
+            for (importance, _, asset, tier) in candidates {
+                // Some room to spare avoids doing this for every preview.
+                let enough = if importance <= 1 {
+                    budget / 8 * 7
+                } else {
+                    budget
+                };
+                if self.stats.held_bytes <= enough {
+                    break;
+                }
+                let held = &mut self.entries.get_mut(&asset).expect("listed").held;
+                let index = held.iter().position(|held| held.tier == tier);
+                self.stats.held_bytes -= held.remove(index.expect("listed")).bytes;
+                self.stats.held -= 1;
+                self.stats.evicted += 1;
+            }
+        }
+        self.stats.peak_bytes = self.stats.peak_bytes.max(self.stats.held_bytes);
+    }
+
+    /// Marks previews that the UI toolkit is likely to have removed from the GPU
+    /// after they left the screen, so that showing them counts as an upload.
+    fn park(&mut self) {
+        let frame = self.frame;
+        let mut parked: Vec<_> = self
+            .entries
+            .values_mut()
+            .flat_map(|entry| &mut entry.held)
+            .filter(|held| held.uploaded && held.painted < frame)
+            .collect();
+        if parked.iter().map(|held| held.bytes).sum::<u64>() <= self.limits.parked_bytes {
+            return;
+        }
+        parked.sort_unstable_by_key(|held| std::cmp::Reverse(held.painted));
+        let mut bytes = 0;
+        for held in parked {
+            bytes += held.bytes;
+            held.uploaded = bytes <= self.limits.parked_bytes;
+        }
+    }
+
+    /// The best preview to paint in this frame for an asset shown at this size:
+    /// the smallest that is large enough, or else the largest. Falls back to one
+    /// that the GPU already has once the frame has uploaded its share.
+    pub fn paint(&mut self, asset: AssetId, pixels: f64) -> Option<&T> {
+        let entry = self.entries.get_mut(&asset)?;
+        let ideal = entry
+            .held
+            .iter()
+            .position(|held| f64::from(TIERS[held.tier]) >= pixels)
+            .unwrap_or(entry.held.len().checked_sub(1)?);
+        let held = &entry.held[ideal];
+        let room = self.uploaded_bytes == 0
+            || self.uploaded_bytes + held.bytes <= self.limits.upload_bytes;
+        let index = if held.uploaded || room {
+            ideal
+        } else {
+            self.postponed = true;
+            let ready = |&index: &usize| entry.held[index].uploaded;
+            // Nearest in resolution, preferring sharper.
+            let sharper = (ideal + 1..entry.held.len()).find(ready);
+            sharper.or_else(|| (0..ideal).rev().find(ready))?
+        };
+        let held = &mut entry.held[index];
+        if !held.uploaded {
+            held.uploaded = true;
+            self.uploaded_bytes += held.bytes;
+        }
+        held.painted = self.frame;
+        Some(&held.preview)
+    }
+
+    /// Whether the frame left an upload for the next one.
+    pub fn postponed(&self) -> bool {
+        self.postponed
+    }
+
+    pub fn source(&self, asset: AssetId) -> Option<&Source> {
+        self.entries.get(&asset)?.source.as_ref()
+    }
+
+    /// Why an asset has no preview, or no newer one.
+    pub fn failure(&self, asset: AssetId) -> Option<Failure> {
+        self.entries.get(&asset)?.failure
+    }
+
+    /// Longest sides of the previews held for an asset and of the one wanted.
+    pub fn tiers(&self, asset: AssetId) -> (Vec<u32>, Option<u32>) {
+        self.entries
+            .get(&asset)
+            .map_or_else(Default::default, |entry| {
+                let held = entry.held.iter().map(|held| TIERS[held.tier]).collect();
+                (held, entry.want.tier.map(|tier| TIERS[tier]))
+            })
+    }
+
+    /// What the latest frame showed: each asset with the longest sides of its
+    /// best preview and of the one it wants.
+    pub fn on_screen(&self) -> impl Iterator<Item = (AssetId, Option<u32>, Option<u32>)> {
+        let shown = self
+            .wanted
+            .iter()
+            .map(|asset| (asset, &self.entries[asset]));
+        shown
+            .filter(|(_, entry)| entry.want.visible)
+            .map(|(&asset, entry)| {
+                let best = entry.held.last().map(|held| TIERS[held.tier]);
+                (asset, best, entry.want.tier.map(|tier| TIERS[tier]))
+            })
+    }
+
+    /// Whether everything on screen is loaded or has failed.
+    pub fn is_settled(&self) -> bool {
+        self.wanted.iter().all(|asset| !self.is_waiting(asset))
+    }
+
+    fn is_waiting(&self, asset: &AssetId) -> bool {
+        let entry = &self.entries[asset];
+        entry.want.visible && (entry.job.is_some() || entry.next(self.check).is_some())
+    }
+
+    fn working_bytes(&self) -> u64 {
+        self.running.values().map(|job| job.working_bytes).sum()
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            working_bytes: self.working_bytes(),
+            running: self.running.len(),
+            abandoned: self.running.values().filter(|job| job.abandoned).count(),
+            waiting: self.wanted.iter().filter(|a| self.is_waiting(a)).count(),
+            ..self.stats
+        }
+    }
+}
+
+impl<T> Drop for Previews<T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn abandon(job: &mut Running, stats: &mut Stats) {
+    if !std::mem::replace(&mut job.abandoned, true) {
+        job.cancelled.store(true, Ordering::Relaxed);
+        stats.cancelled += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{Catalog, Locator, Observation, Reconciled};
+
+    const MIB: u64 = 1 << 20;
+    const LIMITS: Limits = Limits {
+        held_bytes: 16 * MIB,
+        working_bytes: 64 * MIB,
+        jobs: 2,
+        threads: 4,
+        upload_bytes: MIB,
+        parked_bytes: 4 * MIB,
+        patience: Duration::from_secs(600),
+    };
+
+    /// A preview that remembers which revision and size it was decoded from.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Image {
+        revision: u64,
+        side: u32,
+    }
+
+    fn assets(count: usize) -> Vec<AssetId> {
+        let mut catalog = Catalog::default();
+        let mut add = |index| {
+            let locator = Locator::new(format!("/{index}").into());
+            match catalog.observe(Observation {
+                locator,
+                file_key: None,
+            }) {
+                Reconciled::New { id, .. } => id,
+                other => panic!("{other:?}"),
+            }
+        };
+        (0..count).map(&mut add).collect()
+    }
+
+    fn fingerprint(revision: u64) -> Fingerprint {
+        Fingerprint {
+            volume: 1,
+            file: 1,
+            size: 1,
+            modified_ns: revision.into(),
+            changed_ns: 0,
+        }
+    }
+
+    fn source(revision: u64) -> Source {
+        Source {
+            width: 3000,
+            height: 2000,
+            fingerprint: fingerprint(revision),
+            decode_mib: [1, 1, 1, 2, 8, 32, 96],
+        }
+    }
+
+    fn visible(asset: AssetId, pixels: f64) -> Demand {
+        Demand {
+            asset,
+            pixels,
+            distance: 0.0,
+            selected: false,
+            visible: true,
+        }
+    }
+
+    /// What reading revision `revision` of the file reports.
+    fn read(job: &Job, revision: u64) -> Outcome<Image> {
+        match job.work {
+            Work::Probe => Outcome::Probed(source(revision)),
+            Work::Decode(side) => Outcome::Decoded {
+                fingerprint: fingerprint(revision),
+                bytes: u64::from(side) * u64::from(side) * 2 / 3 * 4,
+                preview: Image { revision, side },
+            },
+        }
+    }
+
+    /// Runs jobs one after another until there are none and returns their work.
+    fn settle(previews: &mut Previews<Image>, revision: u64) -> Vec<(AssetId, Work)> {
+        let mut done = Vec::new();
+        while let Some(job) = previews.dispatch() {
+            done.push((job.asset, job.work));
+            let outcome = read(&job, revision);
+            previews.complete(job.id, outcome);
+            assert!(done.len() < 10_000, "never settles");
+        }
+        done
+    }
+
+    #[test]
+    fn a_visible_asset_is_probed_then_decoded_at_the_size_it_is_shown() {
+        let ids = assets(2);
+        let mut previews = Previews::new(LIMITS);
+        // Two objects show the first asset, and the larger one decides.
+        let demands = [visible(ids[0], 100.0), visible(ids[0], 300.0)];
+        previews.want(demands);
+        assert!(!previews.is_settled());
+        let work = settle(&mut previews, 1);
+        assert_eq!(work, [(ids[0], Work::Probe), (ids[0], Work::Decode(512))]);
+        previews.want(demands);
+        assert!(previews.is_settled());
+        let image = Image {
+            revision: 1,
+            side: 512,
+        };
+        assert_eq!(previews.paint(ids[0], 300.0), Some(&image));
+        assert_eq!(previews.paint(ids[1], 300.0), None);
+        let stats = previews.stats();
+        assert_eq!((stats.probes, stats.decodes, stats.shared), (1, 1, 2));
+        assert_eq!((stats.hits, stats.lookups), (1, 2));
+    }
+
+    #[test]
+    fn zooming_keeps_the_previous_preview_until_the_sharper_one_arrives() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 100.0)]);
+        settle(&mut previews, 1);
+        previews.want([visible(id, 700.0)]);
+        assert_eq!(previews.paint(id, 700.0).unwrap().side, 128);
+        let job = previews.dispatch().unwrap();
+        assert_eq!(job.work, Work::Decode(1024));
+        assert_eq!(previews.paint(id, 700.0).unwrap().side, 128);
+        previews.complete(job.id, read(&job, 1));
+        previews.want([visible(id, 700.0)]);
+        assert_eq!(previews.paint(id, 700.0).unwrap().side, 1024);
+        // Crossing back and forth costs nothing while both are in memory.
+        for pixels in [120.0, 700.0, 120.0] {
+            previews.want([visible(id, pixels)]);
+            assert!(previews.dispatch().is_none());
+        }
+        assert_eq!(previews.paint(id, 120.0).unwrap().side, 128);
+        // No tier exceeds the source: 3000 pixels need the last one at most.
+        previews.want([visible(id, 90_000.0)]);
+        assert_eq!(previews.tiers(id).1, Some(2048), "limited by the budget");
+    }
+
+    #[test]
+    fn work_is_ordered_by_what_the_user_is_looking_at() {
+        let ids = assets(5);
+        let mut previews = Previews::new(LIMITS);
+        let near = |asset, distance| Demand {
+            distance,
+            ..visible(asset, 100.0)
+        };
+        // The last asset has a small preview already.
+        previews.want([visible(ids[4], 60.0)]);
+        settle(&mut previews, 1);
+        previews.want([
+            Demand {
+                visible: false,
+                ..near(ids[0], 0.0)
+            },
+            near(ids[1], 9.0),
+            near(ids[2], 1.0),
+            Demand {
+                selected: true,
+                ..near(ids[3], 50.0)
+            },
+            near(ids[4], 0.0),
+        ]);
+        previews.dispatches = 0; // Keeps the fair share out of the way.
+        let mut order = settle(&mut previews, 1);
+        order.retain(|(_, work)| *work != Work::Probe);
+        let order: Vec<_> = order.into_iter().map(|(asset, _)| asset).collect();
+        let expected = [ids[3], ids[2], ids[1], ids[4], ids[0]];
+        assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn nothing_on_screen_waits_forever_behind_more_important_work() {
+        let ids = assets(200);
+        let mut previews = Previews::new(LIMITS);
+        let distant = Demand {
+            distance: 1e9,
+            ..visible(ids[0], 100.0)
+        };
+        // Every frame brings a new, nearer asset into view.
+        for (frame, &id) in ids[1..].iter().enumerate() {
+            previews.want([distant, visible(id, 100.0), visible(ids[frame], 100.0)]);
+            let job = previews.dispatch().unwrap();
+            previews.complete(job.id, read(&job, 1));
+        }
+        assert!(previews.paint(ids[0], 100.0).is_some());
+    }
+
+    #[test]
+    fn leaving_the_screen_cancels_and_frees_the_slot() {
+        let ids = assets(3);
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(ids[0], 100.0), visible(ids[1], 100.0)]);
+        let (a, b) = (previews.dispatch().unwrap(), previews.dispatch().unwrap());
+        assert!(previews.dispatch().is_none(), "two at a time");
+        previews.want([visible(ids[2], 100.0)]);
+        assert!(a.cancelled.load(Ordering::Relaxed) && b.cancelled.load(Ordering::Relaxed));
+        // The cancelled ones may be stuck, so they do not hold the slots.
+        let c = previews.dispatch().unwrap();
+        assert_eq!(c.asset, ids[2]);
+        assert_eq!(previews.stats().abandoned, 2);
+        assert!(!previews.complete(a.id, Outcome::Cancelled));
+        previews.complete(b.id, read(&b, 1));
+        assert_eq!(previews.stats().abandoned, 0);
+        assert!(previews.source(ids[1]).is_none(), "an obsolete probe");
+
+        // Threads have their own limit, however many jobs were cancelled.
+        let ids = assets(20);
+        for &id in &ids {
+            previews.want([visible(id, 100.0)]);
+            let _ = previews.dispatch();
+            assert!(previews.stats().running <= LIMITS.threads);
+        }
+    }
+
+    #[test]
+    fn results_for_a_closed_folder_are_discarded() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 100.0)]);
+        settle(&mut previews, 1);
+        previews.want([visible(id, 500.0)]);
+        let job = previews.dispatch().unwrap();
+        previews.clear();
+        assert!(job.cancelled.load(Ordering::Relaxed));
+        assert!(!previews.complete(job.id, read(&job, 1)));
+        assert!(!previews.complete(job.id, read(&job, 1)), "reported twice");
+        let stats = previews.stats();
+        assert_eq!((stats.held, stats.held_bytes, stats.running), (0, 0, 0));
+        assert_eq!(stats.stale, 1);
+        assert!(previews.paint(id, 100.0).is_none());
+    }
+
+    #[test]
+    fn a_changed_file_is_shown_until_its_new_revision_is_ready() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        let demand = [visible(id, 100.0)];
+        previews.want(demand);
+        settle(&mut previews, 1);
+
+        // Found by checking again.
+        previews.recheck();
+        previews.want(demand);
+        let probe = previews.dispatch().unwrap();
+        assert_eq!(probe.work, Work::Probe);
+        previews.complete(probe.id, read(&probe, 2));
+        previews.want(demand);
+        assert_eq!(previews.paint(id, 100.0).unwrap().revision, 1);
+        assert_eq!(settle(&mut previews, 2), [(id, Work::Decode(128))]);
+        assert_eq!(previews.paint(id, 100.0).unwrap().revision, 2);
+        assert_eq!(previews.stats().held, 1);
+
+        // Found while decoding another size, which must not mix revisions.
+        previews.want([visible(id, 500.0)]);
+        assert_eq!(
+            settle(&mut previews, 3),
+            [(id, Work::Decode(512)), (id, Work::Probe)]
+        );
+        assert_eq!(previews.tiers(id).0, [512]);
+
+        // An unchanged file is not decoded again.
+        previews.recheck();
+        previews.want([visible(id, 500.0)]);
+        assert_eq!(settle(&mut previews, 3), [(id, Work::Probe)]);
+    }
+
+    #[test]
+    fn a_cancelled_result_cannot_bring_back_an_older_revision() {
+        let ids = assets(2);
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(ids[0], 100.0)]);
+        settle(&mut previews, 1);
+        previews.want([visible(ids[0], 500.0)]);
+        let old = previews.dispatch().unwrap();
+        previews.want([visible(ids[1], 100.0)]);
+        previews.recheck();
+        previews.want([visible(ids[0], 500.0)]);
+        settle(&mut previews, 2);
+        previews.complete(old.id, read(&old, 1));
+        assert_eq!(previews.paint(ids[0], 500.0).unwrap().revision, 2);
+        assert_eq!(previews.stats().stale, 1);
+    }
+
+    #[test]
+    fn failures_are_reported_and_retried_only_with_reason() {
+        let id = assets(1)[0];
+        let mut previews = Previews::<Image>::new(LIMITS);
+        let attempts = |failure, previews: &mut Previews<Image>| {
+            let mut attempts = 0;
+            previews.want([visible(id, 100.0)]);
+            while let Some(job) = previews.dispatch() {
+                previews.complete(job.id, Outcome::Failed(failure));
+                attempts += 1;
+            }
+            assert_eq!(previews.failure(id), Some(failure));
+            assert!(previews.is_settled());
+            attempts
+        };
+        assert_eq!(attempts(Failure::Corrupt, &mut previews), 1);
+        assert_eq!(attempts(Failure::Corrupt, &mut previews), 0);
+        previews.recheck();
+        assert_eq!(attempts(Failure::Unavailable, &mut previews), 3);
+        previews.recheck();
+        previews.want([visible(id, 100.0)]);
+        settle(&mut previews, 1);
+        assert_eq!(previews.failure(id), None);
+        assert!(previews.paint(id, 100.0).is_some());
+
+        // A file that became unreadable keeps its last preview. One that became
+        // corrupt does not, because it no longer shows what the file contains.
+        previews.recheck();
+        attempts(Failure::Unavailable, &mut previews);
+        assert!(previews.paint(id, 100.0).is_some());
+        previews.recheck();
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        previews.complete(probe.id, read(&probe, 2));
+        let decode = previews.dispatch().unwrap();
+        previews.complete(decode.id, Outcome::Failed(Failure::Corrupt));
+        assert!(previews.paint(id, 100.0).is_none());
+        assert_eq!(previews.stats().held_bytes, 0);
+    }
+
+    #[test]
+    fn many_large_previews_share_the_budget_at_a_lower_resolution() {
+        let ids = assets(40);
+        let mut previews = Previews::new(LIMITS);
+        // At 1024 pixels these would need 107 MiB.
+        let demands: Vec<_> = ids.iter().map(|&id| visible(id, 1000.0)).collect();
+        previews.want(demands.clone());
+        settle(&mut previews, 1);
+        previews.want(demands.clone());
+        settle(&mut previews, 1);
+        previews.want(demands);
+        assert!(previews.is_settled());
+        for &id in &ids {
+            let (held, wanted) = previews.tiers(id);
+            assert_eq!((held.last(), wanted), (Some(&256), Some(256)));
+        }
+        assert!(previews.stats().peak_bytes <= LIMITS.held_bytes);
+        // With fewer on screen the rest of the budget goes to them.
+        previews.want([visible(ids[0], 1000.0)]);
+        settle(&mut previews, 1);
+        previews.want([visible(ids[0], 1000.0)]);
+        assert_eq!(previews.tiers(ids[0]).1, Some(1024));
+    }
+
+    #[test]
+    fn a_large_decode_waits_for_room_and_is_not_overtaken() {
+        let ids = assets(3);
+        let limits = Limits {
+            held_bytes: 1 << 30,
+            jobs: 3,
+            ..LIMITS
+        };
+        let mut previews = Previews::new(limits);
+        let demands = [
+            Demand {
+                distance: 1.0,
+                ..visible(ids[0], 2000.0)
+            },
+            Demand {
+                distance: 2.0,
+                ..visible(ids[1], 4000.0)
+            },
+            Demand {
+                distance: 3.0,
+                ..visible(ids[2], 100.0)
+            },
+        ];
+        previews.want(demands);
+        for _ in &ids {
+            let job = previews.dispatch().unwrap();
+            previews.complete(job.id, read(&job, 1));
+        }
+        let first = previews.dispatch().unwrap();
+        assert_eq!(first.work, Work::Decode(2048));
+        assert!(previews.dispatch().is_none(), "96 MiB do not fit now");
+        previews.complete(first.id, read(&first, 1));
+        let second = previews.dispatch().unwrap();
+        assert_eq!(second.work, Work::Decode(4096), "runs alone");
+        assert!(previews.dispatch().is_none());
+        previews.complete(second.id, read(&second, 1));
+        assert_eq!(previews.dispatch().unwrap().asset, ids[2]);
+    }
+
+    #[test]
+    fn a_large_decode_keeps_its_turn_while_new_images_come_into_view() {
+        let ids = assets(400);
+        let limits = Limits {
+            jobs: 6,
+            threads: 12,
+            ..LIMITS
+        };
+        // The last one needs more memory than there is, so it runs alone.
+        let huge = |asset| Source {
+            decode_mib: [if asset == ids[399] { 96 } else { 1 }; 7],
+            ..source(1)
+        };
+        let mut previews = Previews::<Image>::new(limits);
+        previews.want(ids.iter().map(|&id| visible(id, 100.0)));
+        while previews.stats().probes < 400 {
+            let job = previews.dispatch().unwrap();
+            let outcome = match job.work {
+                Work::Probe => Outcome::Probed(huge(job.asset)),
+                Work::Decode(_) => Outcome::Cancelled,
+            };
+            previews.complete(job.id, outcome);
+        }
+        let mut running = Vec::new();
+        for frame in 0..90 {
+            // Four images leave and four others arrive with every frame.
+            let shown = &ids[frame * 4..frame * 4 + 20];
+            let last = Demand {
+                distance: 1.0,
+                ..visible(ids[399], 100.0)
+            };
+            previews.want(shown.iter().map(|&id| visible(id, 100.0)).chain([last]));
+            // The app looks for more work whenever a job returns.
+            for _ in 0..3 {
+                while let Some(job) = previews.dispatch() {
+                    if job.asset == ids[399] {
+                        assert!(frame < 40, "overtaken for {frame} frames");
+                        return;
+                    }
+                    running.push(job);
+                }
+                let job = running.remove(0);
+                previews.complete(job.id, read(&job, 1));
+            }
+        }
+        panic!("never ran");
+    }
+
+    #[test]
+    fn a_job_that_hangs_does_not_stop_smaller_ones() {
+        let ids = assets(3);
+        let limits = Limits {
+            held_bytes: 1 << 30,
+            jobs: 3,
+            patience: Duration::ZERO,
+            ..LIMITS
+        };
+        let mut previews = Previews::new(limits);
+        let demands = [(0, 2000.0), (1, 4000.0), (2, 100.0)].map(|(index, pixels)| Demand {
+            distance: index as f64,
+            ..visible(ids[index], pixels)
+        });
+        previews.want(demands);
+        for _ in &ids {
+            let job = previews.dispatch().unwrap();
+            previews.complete(job.id, read(&job, 1));
+        }
+        let hung = previews.dispatch().unwrap();
+        assert_eq!(hung.asset, ids[0]);
+        let small = previews.dispatch().unwrap();
+        assert_eq!(small.asset, ids[2], "fits beside it");
+        previews.complete(small.id, read(&small, 1));
+        assert!(previews.dispatch().is_none());
+        assert!(previews.is_blocked());
+        // The large one comes next once there is room.
+        previews.want(demands);
+        previews.complete(hung.id, read(&hung, 1));
+        assert_eq!(previews.dispatch().unwrap().asset, ids[1]);
+        assert!(!previews.is_blocked());
+    }
+
+    #[test]
+    fn a_file_that_can_be_probed_but_not_decoded_is_given_up() {
+        for failure in [Failure::Changing, Failure::Unavailable] {
+            let id = assets(1)[0];
+            let mut previews = Previews::<Image>::new(LIMITS);
+            for round in 1..3 {
+                previews.want([visible(id, 100.0)]);
+                while let Some(job) = previews.dispatch() {
+                    let outcome = match job.work {
+                        Work::Probe => read(&job, 1),
+                        Work::Decode(_) => Outcome::Failed(failure),
+                    };
+                    previews.complete(job.id, outcome);
+                    assert!(previews.stats().decodes <= 3 * round, "retried forever");
+                }
+                assert_eq!(previews.failure(id), Some(failure));
+                assert_eq!(previews.stats().decodes, 3 * round);
+                assert!(previews.is_settled());
+                previews.recheck();
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_by_something_unreadable_loses_its_preview() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 100.0)]);
+        settle(&mut previews, 1);
+        previews.recheck();
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        assert_eq!(probe.work, Work::Probe);
+        previews.complete(probe.id, Outcome::Failed(Failure::Unsupported));
+        assert_eq!(previews.paint(id, 100.0), None);
+        assert_eq!(previews.stats().held_bytes, 0);
+    }
+
+    #[test]
+    fn a_recheck_also_covers_jobs_that_are_already_running() {
+        let id = assets(1)[0];
+        // A half-written file fails, but is complete when the user returns.
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        previews.complete(probe.id, read(&probe, 1));
+        let decode = previews.dispatch().unwrap();
+        previews.recheck();
+        previews.complete(decode.id, Outcome::Failed(Failure::Corrupt));
+        settle(&mut previews, 2);
+        assert_eq!(previews.failure(id), None);
+        assert_eq!(previews.paint(id, 100.0).unwrap().revision, 2);
+
+        // A check that began before the latest change does not count for it.
+        previews.recheck();
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        previews.recheck();
+        previews.complete(probe.id, read(&probe, 2));
+        settle(&mut previews, 3);
+        assert_eq!(previews.paint(id, 100.0).unwrap().revision, 3);
+    }
+
+    #[test]
+    fn uploads_are_spread_over_frames_without_hiding_what_is_ready() {
+        let ids = assets(8);
+        let mut previews = Previews::new(LIMITS);
+        let small: Vec<_> = ids.iter().map(|&id| visible(id, 100.0)).collect();
+        let large: Vec<_> = ids.iter().map(|&id| visible(id, 500.0)).collect();
+        previews.want(small.clone());
+        settle(&mut previews, 1);
+        previews.want(small);
+        for &id in &ids {
+            assert_eq!(previews.paint(id, 100.0).unwrap().side, 128);
+        }
+        assert!(!previews.postponed());
+        previews.want(large.clone());
+        settle(&mut previews, 1);
+        // One MiB per frame holds one preview of 683 KiB.
+        for frame in 1..=8 {
+            previews.want(large.clone());
+            let sides = ids
+                .iter()
+                .map(|&id| previews.paint(id, 500.0).unwrap().side);
+            let sharp = sides.filter(|&side| side == 512).count();
+            assert_eq!(sharp, frame);
+            assert_eq!(previews.postponed(), frame < 8);
+        }
+        // Off screen, the GPU keeps 4 MiB. The rest counts as an upload again.
+        previews.want([]);
+        previews.want(large);
+        let sharp = |&&id: &&AssetId| {
+            let image = previews.paint(id, 500.0);
+            image.is_some_and(|image| image.side == 512)
+        };
+        assert_eq!(ids.iter().filter(sharp).count(), 7);
+        assert!(previews.postponed());
+    }
+
+    /// Any sequence of demand, results, failures, file changes and folder changes
+    /// respects every limit, and once input stops everything visible settles on
+    /// the newest revision.
+    #[test]
+    fn random_use_respects_every_limit_and_settles() {
+        for seed in 0..150_u64 {
+            let mut state = seed;
+            let mut random = |limit: u64| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % limit
+            };
+            let ids = assets(60);
+            let mut revisions = vec![1; ids.len()];
+            let index = |id| ids.iter().position(|&other| other == id).unwrap();
+            let limits = Limits {
+                jobs: 3,
+                threads: 5,
+                held_bytes: 6 * MIB,
+                patience: Duration::from_secs(seed % 2 * 600),
+                ..LIMITS
+            };
+            let mut previews = Previews::new(limits);
+            let mut running: Vec<(Job, u64)> = Vec::new();
+            let mut demands = Vec::new();
+            for _ in 0..600 {
+                match random(10) {
+                    0..3 => {
+                        let first = random(60) as usize;
+                        let last = (first + random(30) as usize).min(60);
+                        let pixels = (20 << random(8)) as f64;
+                        demands = ids[first..last]
+                            .iter()
+                            .map(|&asset| Demand {
+                                asset,
+                                pixels,
+                                distance: random(1000) as f64,
+                                selected: random(5) == 0,
+                                visible: random(4) != 0,
+                            })
+                            .collect();
+                        previews.want(demands.iter().copied());
+                    }
+                    3..6 => {
+                        if let Some(job) = previews.dispatch() {
+                            let revision = revisions[index(job.asset)];
+                            running.push((job, revision));
+                        }
+                    }
+                    6..9 if !running.is_empty() => {
+                        let (job, revision) =
+                            running.swap_remove(random(running.len() as u64) as usize);
+                        let outcome = match random(12) {
+                            0 => Outcome::Failed(Failure::Unavailable),
+                            1 => Outcome::Failed(Failure::Changing),
+                            _ if job.cancelled.load(Ordering::Relaxed) && random(2) == 0 => {
+                                Outcome::Cancelled
+                            }
+                            _ => read(&job, revision),
+                        };
+                        previews.complete(job.id, outcome);
+                    }
+                    9 => match random(20) {
+                        0 => {
+                            previews.clear();
+                            demands.clear();
+                        }
+                        1..4 => {
+                            revisions[random(60) as usize] += 1;
+                            previews.recheck();
+                        }
+                        _ => {
+                            for demand in &demands {
+                                previews.paint(demand.asset, demand.pixels);
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+                let stats = previews.stats();
+                assert!(stats.held_bytes <= limits.held_bytes);
+                assert!(stats.running <= limits.threads);
+                assert_eq!(stats.running, running.len());
+                assert!(stats.running - stats.abandoned <= limits.jobs);
+                let alone = stats.running == 1 || stats.working_bytes <= limits.working_bytes;
+                assert!(alone || stats.working_bytes <= 96 * MIB, "{stats:?}");
+                let held = previews.entries.values().flat_map(|entry| &entry.held);
+                assert_eq!(held.map(|held| held.bytes).sum::<u64>(), stats.held_bytes);
+            }
+
+            previews.recheck();
+            for (job, revision) in running.drain(..) {
+                previews.complete(job.id, read(&job, revision));
+            }
+            // Probing reveals sizes, which can leave room for more.
+            for _ in 0..4 {
+                previews.want(demands.iter().copied());
+                while let Some(job) = previews.dispatch() {
+                    let revision = revisions[index(job.asset)];
+                    previews.complete(job.id, read(&job, revision));
+                }
+            }
+            previews.want(demands.iter().copied());
+            assert!(previews.is_settled());
+            for demand in demands.iter().filter(|demand| demand.visible) {
+                previews.uploaded_bytes = 0;
+                let image = previews
+                    .paint(demand.asset, demand.pixels)
+                    .expect("settled");
+                assert_eq!(image.revision, revisions[index(demand.asset)]);
+            }
+        }
+    }
+}

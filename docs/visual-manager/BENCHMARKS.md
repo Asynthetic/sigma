@@ -192,3 +192,268 @@ Run alternately with the baseline, the unchanged linear query took 57.6 µs befo
 | `pnpm bench:check` | Passed with committed thresholds unchanged |
 | `pnpm test:media:smoke` | 24 passed, 0 failed, 4 not run (external corpus and desktop) |
 | `pnpm test:desktop` | Not run. No legacy source changed. |
+
+## VM-02 spatial engine
+
+Measured on 2026-12-24: Apple M5 (10 cores), 16 GB, macOS 27.3.1 (26C91), Rust 1.100.1 release build. Ordinary desktop apps were open. Input was generated inside the process, so hardware and system input delay are excluded.
+
+### Domain queries at 100,000 objects
+
+p50 / p99 in µs for a 1,680 × 945 viewport. `laid out` is the app's own layout. `overlapping` stacks every object in one place.
+
+| Query | Laid out | Overlapping |
+| --- | ---: | ---: |
+| Visible, linear | 67 / 71 | 160 / 341 |
+| Visible, grid | 0.8 | 1,564 / 1,690 |
+| Drawing plan, at 100% | 140 / 149 | 869 / 1,145 |
+| Drawing plan, everything in view | 627 / 659 | |
+| Hit test that finds nothing | 32 / 37 | |
+| Rectangle selection | 206 / 226 | |
+| Moving all objects | 91 / 100 | |
+
+Building the grid takes 2.8 ms. The 1 ms target is missed by the plan for fully overlapping objects, with a maximum of 1.25 ms. One earlier run on a busy machine had single samples of 1.1 ms for the overview plan and 3.2 ms for a linear query.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example baseline
+```
+
+### Frames in the real app
+
+100,000 objects in a 1,200 × 800 window at 2× scale on a 120 Hz display, 240 frames per phase. `Draw` is main-thread time for layout and paint. The interval budget is 8.33 ms.
+
+| Phase, 64 images | Draw p50 | Draw p99 | Draw max | Missed of 240 |
+| --- | ---: | ---: | ---: | ---: |
+| Pan at 100%, 32 objects drawn | 0.7 ms | 1.7 ms | 1.8 ms | 0 |
+| Zoom sweep | 1.1 ms | 5.7 ms | 8.4 ms | 1 |
+| Pan with 11,088 objects drawn | 3.7 ms | 5.7 ms | 7.1 ms | 1 |
+| Pan with everything in view | 2.0 ms | 4.1 ms | 4.2 ms | 1 |
+| Rectangle selection | 2.7 ms | 3.7 ms | 3.9 ms | 1 |
+| Move everything | 2.7 ms | 3.4 ms | 3.5 ms | 0 |
+
+An earlier run with 1,000 different images gave the same results except for the zoom sweep, where uploading them all in one frame took 64 ms.
+
+```sh
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml --features workloads
+VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64 native/target/release/visual-manager-native
+```
+
+**One element per object against direct painting**, two interleaved runs each with 11,088 objects drawn:
+
+| Version | Draw p50 | Missed of 240 |
+| --- | ---: | ---: |
+| GPUI elements | 18.1 ms | 239 |
+| Direct painting | 3.5 ms | 1 |
+
+### Frames on screen
+
+From one Metal System Trace of the 64-image workload, 1,504 frames, recorded before the review fixes.
+
+| Measure | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| Time each frame stayed on screen | 8.33 ms | 8.33 ms | 8.33 ms | 25 ms, at startup |
+| CPU work to display | 32.0 ms | | 32.5 ms | 44 ms |
+| GPU time | 0.42 ms | 4.98 ms | 5.99 ms | 8.16 ms |
+
+After startup, about 0.5% of frames stayed for two intervals. Time from a physical touch to the display was not measured.
+
+```sh
+xcrun xctrace record --template 'Metal System Trace' --time-limit 14s --output app.trace \
+  --env VISUAL_MANAGER_OBJECTS=100000 --env VISUAL_MANAGER_IMAGES=64 \
+  --launch -- native/target/release/visual-manager-native
+native/scripts/display-trace.py app.trace visual-manager-native
+```
+
+### Startup and memory
+
+Same harness as VM-01, no reboot before it. The release binary is 13,361,904 bytes. Launches were timed on the build before the review fixes, which only touch input and text.
+
+| Workload | First launch | Warm launches | RSS after 5 s, six launches |
+| --- | ---: | ---: | ---: |
+| Idle | 714 ms | 187–251 ms | 77–86 MiB |
+| Populated, 24 previews | 195 ms | 191–233 ms | 78–94 MiB |
+
+These ranges overlap with VM-01.
+
+### Gates
+
+| Check | Result |
+| --- | --- |
+| Native core, Rust 1.100.1 and 1.96.1 | 46 unit and 14 ingestion tests passed |
+| GPUI target | 16 tests passed, 13 of them driving the real view headlessly |
+| Native formatting, Clippy with `-D warnings`, locked release build | Passed, also with `workloads` |
+| Biome, Vitest, production build | Passed, 188 tests |
+| Playwright | 29 passed, 7 skipped |
+| Legacy Rust, media smoke and desktop suites | Not run. No legacy source changed. |
+
+## VM-03 image system
+
+Measured on 2026-12-24 at `123710a`: Apple M5 (10 cores), 16 GB, macOS 27.3.1 (26C91), Rust 1.100.1 release build. The window was 1,200 × 800 at 2× scale on a 120 Hz display. Ordinary desktop apps were open, and no build or other measurement ran at the same time. Input was generated inside the process. The runs with 24 and 100 files used a later fix to how the measurement ends a phase; the app was the same.
+
+The folders hold generated JPEG, PNG, TIFF and HEIC files of 12 to 24 megapixels, and one in 50 files of the largest is damaged. The files were in the system's file cache, so these are warm numbers. Photos with more detail decode more slowly than these generated images.
+
+### Browsing
+
+Ranges are the lowest and highest of three alternating runs. A **gap** is the time an image was on screen without any preview, in steps of one frame.
+
+| Phase | 24 files | 100 files | 1,000 files |
+| --- | ---: | ---: | ---: |
+| Open until everything on screen is sharp | 254–279 ms | 289–340 ms | 360–432 ms |
+| Steady scrolling, 1.5 screens per second: images ready in time | 23 of 24 | 51–54 of 59 | 54–56 of 60 |
+| Steady scrolling: longest gap | 25–33 ms | 50–67 ms | 33 ms |
+| Fast scrolling, 15 screens per second: longest gap | 0 | 25–41 ms | 125 ms |
+| All files on screen until sharp | 97–99 ms | 550–557 ms | 5.5–5.6 s |
+| Missed frames in any phase | 0–2 | 0–2 | 0–3 |
+
+- **A full overview is the slow case.** ImageIO has to read each large file once, and a preview on disk would avoid that. The app stays responsive meanwhile, with a longest draw of 3 ms.
+- **Reopening the folder every 100 ms** for two seconds cancelled about 114 jobs per run and missed at most one frame. The last cancelled job returned within 75 ms.
+- **At most four results per run** were discarded because they arrived too late.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --example library -- /tmp/vm-library 1000
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml --features workloads
+native/target/release/visual-manager-native /tmp/vm-library
+```
+
+**Number of jobs**, one run each with 1,000 files before the review fixes:
+
+| Jobs | Open | Overview |
+| ---: | ---: | ---: |
+| 4 | 531 ms | 7.8 s |
+| 6, chosen | 393 ms | 6.9 s |
+| 8 | 369 ms | 5.7 s |
+
+### Memory
+
+| Measure, 1,000 files | Value |
+| --- | ---: |
+| Preview pixels held, highest | 245 MiB of 256 MiB |
+| Footprint after opening | 271–274 MiB |
+| Footprint while scrolling | 377–543 MiB |
+| Footprint with everything on screen, then zoomed in | 564–678 MiB |
+| Footprint after reopening, at rest | 432–485 MiB |
+
+Footprint includes GPU memory, RSS does not. Four rounds of opening, scrolling, overview and reopening ended at 462, 422, 400 and 434 MiB, so nothing accumulates. At rest, the heap held 67 MiB and the GPU 36 MiB. The rest is memory that the system allocator and graphics frameworks keep for reuse. The footprint therefore does not return to its initial value until the app quits.
+
+### Decoders
+
+p50 time and peak memory of one decode, against the `image` crate that the app used before:
+
+| File | Longest side | ImageIO | `image` crate |
+| --- | ---: | ---: | ---: |
+| JPEG, 12 MP | 512 | 26 ms, 11 MB | 64 ms, 47 MB |
+| JPEG, 12 MP | 2,048 | 71 ms, 117 MB | 88 ms, 68 MB |
+| JPEG, 24 MP | 512 | 40 ms, 14 MB | 108 ms, 92 MB |
+| JPEG, 24 MP | 2,048 | 56 ms, 72 MB | 215 ms, 102 MB |
+| PNG, 24 MP | 512 | 197 ms, 44 MB | 150 ms, 106 MB |
+| PNG, 24 MP | 2,048 | 204 ms, 89 MB | 183 ms, 124 MB |
+| HEIC, 24 MP | 2,048 | 41 ms, 65 MB | Not supported |
+| TIFF, 24 MP | 2,048 | 66 ms, 125 MB | Not enabled |
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --example compare
+```
+
+### Scheduler
+
+Main-thread cost, p50 / p99 in µs:
+
+| Operation | 1,000 images on screen | 12,000 images on screen |
+| --- | ---: | ---: |
+| Frame, everything loaded | 54 / 168 | 773 / 838 |
+| Choosing what to paint | 10 / 13 | 146 / 161 |
+| Each job, average | 2.4 | 3.2 |
+
+A frame with 30 images on screen after 100,000 have been seen takes 131 / 310 µs.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example previews
+```
+
+### Regression against VM-02
+
+The [VM-02 frame workload](#frames-in-the-real-app) with 100,000 objects, 240 frames per phase. The p99 columns are draw times.
+
+| Phase | VM-02, 64 images | VM-03, 64 images | VM-03, 1,000 images |
+| --- | ---: | ---: | ---: |
+| Pan at 100% | 1.7 ms | 2.9 ms | 4.6 ms |
+| Zoom sweep | 5.7 ms | 3.7 ms | 4.1 ms |
+| Pan with 11,088 objects drawn | 5.7 ms | 4.4 ms | 4.5 ms |
+| Pan with everything in view | 4.1 ms | 3.7 ms | 4.1 ms |
+| Rectangle selection | 3.7 ms | 3.7 ms | 4.4 ms |
+| Move everything | 3.4 ms | 3.5 ms | 3.3 ms |
+
+The longest draw was 8.0 ms, and 0 to 2 of 240 frames were missed. The zoom sweep with 1,000 different images took up to 64 ms for one frame in VM-02 and now takes at most 6.9 ms, because uploads are spread over frames.
+
+Startup, both builds measured one after the other:
+
+| Build | Release binary | Warm launch, idle | RSS, idle | RSS, 24 previews |
+| --- | ---: | ---: | ---: | ---: |
+| VM-02 | 13,361,904 bytes | 170–197 ms | 87 MiB | 99–100 MiB |
+| VM-03 | 11,486,336 bytes | 174–196 ms | 87 MiB | 132–133 MiB |
+
+The additional 33 MiB with previews come with sharper previews and Apple's image frameworks. How much each contributes was not measured.
+
+### Gates
+
+| Check | Result |
+| --- | --- |
+| Native core, Rust 1.100.1 and 1.96.1 | 64 unit and 14 ingestion tests passed |
+| Media crate | 28 tests passed |
+| GPUI target | 14 tests passed |
+| Native formatting, Clippy with `-D warnings`, locked release build | Passed, also with `workloads` |
+| Biome, Vitest, production build | Passed, 188 tests |
+| Playwright | 29 passed, 7 skipped |
+
+## Qualification of the native stack
+
+Measured on 2026-12-24 with the consolidated build, on the machine and with the generated folders of [VM-03](#vm-03-image-system). The sections above are unchanged.
+
+### Memory of concurrent probes
+
+Finding the size of some files means reading them whole. `native/media/tests/probing.rs` measures how much the process grows, with 12 threads, the limit for running jobs. Six runs:
+
+| Probes | Growth |
+| --- | ---: |
+| 12 small files | 42–43 MB |
+| 1 file of 96 MiB | 143–144 MB, including what the previous step retained |
+| 12 files of 96 MiB | 144–146 MB |
+| Small and large mixed | 145–146 MB |
+
+Without taking turns, 12 large files reached 1,214 MB and the test fails. Files had to take turns only above 16 MiB before, which let 12 smaller ones add up to 192 MiB. The threshold is now 4 MiB.
+
+### Browsing
+
+Five runs per folder. A phase counts only while the window was active, which left 3 to 5 runs per phase. Synthetic input.
+
+| | 100 files | 1,000 files |
+| --- | ---: | ---: |
+| Folder opened until everything on screen is sharp | 346–450 ms | 323–424 ms |
+| Steady scrolling: longest time without a preview | 67–75 ms | 25–42 ms |
+| Fast scrolling: longest time without a preview | 25–33 ms | 100–125 ms |
+| All files on screen at once | 557–585 ms | 5.6–6.2 s |
+| Missed frames per phase | 0–2 | 0–5 |
+| Preview pixels held, highest | 160 MiB | 247 MiB |
+| Process footprint, highest | 507 MiB | 681 MiB |
+
+The longest draw was 17.1 ms, in one phase that opened a folder.
+
+The [100,000-object frame workload](#regression-against-vm-02), one run per number of images: draw times at p99 were 2.7 to 4.2 ms with 64 images, with 0 to 2 frames missed. With 1,000 images they were 4.1 to 7.1 ms, with 1 to 4 missed. The longest draw was 13.7 ms, in the zoom sweep with 1,000 images, against 6.9 ms in VM-03. One run does not show whether that is a change. Another app came to the front during rectangle selection and moving everything with 1,000 images, so those two are left out.
+
+**Runs with another app in front.** Some runs missed 100 to 360 frames in a phase. The build before these changes did the same when the two were run alternately. Each time, another app had become active. macOS then draws the covered window less often. The workload now prints an `active` column, and phases with `false` say nothing about speed.
+
+### Gates
+
+| Check | Result |
+| --- | --- |
+| Native core, Rust 1.100.1 and 1.96.1 | 65 unit and 14 ingestion tests passed |
+| Media crate | 29 tests passed |
+| GPUI target | 17 tests passed, five times in a row, and with `workloads` |
+| Native formatting, Clippy with `-D warnings`, locked release build | Passed, 11,462,864 bytes |
+| Biome, Vitest, production build | Passed, 188 tests |
+| Playwright | 29 passed, 7 skipped |
+| Tauri Rust 1.96.1 | 39 tests, formatting and Clippy passed |
+| `pnpm bench:check` | No stable benchmark regressed by more than 15% |
+| `pnpm test:media:smoke` | 24 passed, 0 failed, 4 not run (external corpus and desktop) |
+| `pnpm test:desktop` | Passed |
+
+Not run: a real photo library, a network volume, and a physical trackpad and keyboard. They are part of the [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library).

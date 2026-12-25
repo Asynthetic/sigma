@@ -1,21 +1,11 @@
 //! Applies discovery batches to the canvas without disturbing what is on it.
 
-use std::borrow::Cow;
-
 use crate::{
     discovery::{Batch, Generation, Progress, ScanEnd},
     identity::{AssetId, Catalog, Reconciled},
-    spatial::{ObjectId, Point, Rect, Scene},
+    layout,
+    scene::{ObjectId, Scene},
 };
-
-const SAMPLES: usize = 6;
-const COLUMNS: usize = 5;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tile {
-    Sample(usize),
-    Asset(AssetId),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ingestion {
@@ -27,7 +17,7 @@ pub enum Ingestion {
 
 /// The scene, the assets placed in it and the discovery that feeds them.
 pub struct Workspace {
-    scene: Scene<Tile>,
+    scene: Scene<AssetId>,
     catalog: Catalog,
     generation: Option<Generation>,
     ingestion: Ingestion,
@@ -35,27 +25,31 @@ pub struct Workspace {
 
 impl Default for Workspace {
     fn default() -> Self {
-        let mut workspace = Self {
+        Self {
             scene: Scene::default(),
             catalog: Catalog::default(),
             generation: None,
             ingestion: Ingestion::None,
-        };
-        workspace.place_samples();
-        workspace
+        }
     }
 }
 
 impl Workspace {
-    /// Replaces the contents for a newly opened directory. Object, asset and
-    /// resource IDs from before stay invalid, and only batches from
+    /// Replaces the contents for a newly opened directory. Object and asset IDs
+    /// from before stay invalid, and only batches from
     /// `generation` are accepted from here on.
     pub fn begin(&mut self, generation: Generation) {
-        self.scene.clear();
-        self.catalog.clear();
-        self.place_samples();
+        self.close();
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
+    }
+
+    /// Empties the workspace. IDs stay invalid, and every batch is ignored.
+    pub fn close(&mut self) {
+        self.scene.clear();
+        self.catalog.clear();
+        self.generation = None;
+        self.ingestion = Ingestion::None;
     }
 
     /// Appends one object per newly observed locator and returns the new assets.
@@ -70,7 +64,8 @@ impl Workspace {
         let mut added = Vec::with_capacity(batch.observations.len());
         for observation in batch.observations {
             if let Reconciled::New { id, .. } = self.catalog.observe(observation) {
-                self.place(Tile::Asset(id));
+                self.scene
+                    .insert(layout::slot(self.scene.objects().len()), id);
                 added.push(id);
             }
         }
@@ -85,7 +80,7 @@ impl Workspace {
         Some(added)
     }
 
-    pub fn scene(&self) -> &Scene<Tile> {
+    pub fn scene(&self) -> &Scene<AssetId> {
         &self.scene
     }
 
@@ -97,39 +92,16 @@ impl Workspace {
         &self.ingestion
     }
 
-    pub fn move_object(&mut self, id: ObjectId, delta: Point) {
-        self.scene.translate(id, delta);
+    /// For moving and resizing objects. Only discovery adds or removes them.
+    pub fn scene_mut(&mut self) -> &mut Scene<AssetId> {
+        &mut self.scene
     }
 
-    pub fn label(&self, tile: Tile) -> Cow<'_, str> {
-        match tile {
-            Tile::Sample(index) => format!("Sample {index}").into(),
-            Tile::Asset(id) => self
-                .catalog
-                .get(id)
-                .map(|asset| asset.locator.display_name())
-                .unwrap_or_default(),
-        }
-    }
-
-    fn place_samples(&mut self) {
-        for index in 1..=SAMPLES {
-            self.place(Tile::Sample(index));
-        }
-    }
-
-    fn place(&mut self, tile: Tile) {
-        let index = self.scene.len();
-        self.scene.insert(
-            Rect {
-                origin: Point {
-                    x: 32.0 + (index % COLUMNS) as f32 * 172.0,
-                    y: 32.0 + (index / COLUMNS) as f32 * 106.0,
-                },
-                width: 152.0,
-                height: 88.0,
-            },
-            tile,
-        );
+    /// The object that shows an asset. Assets are placed in the order that the
+    /// catalog issues their IDs, so the scene is sorted by both.
+    pub fn object_of(&self, asset: AssetId) -> Option<ObjectId> {
+        let objects = self.scene.objects();
+        let index = objects.binary_search_by_key(&asset, |object| object.payload);
+        Some(objects[index.ok()?].id)
     }
 }

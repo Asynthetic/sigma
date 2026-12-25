@@ -29,4 +29,4 @@
 
 Before merge, close the draft or check out the original branch to use the baseline. After merge, revert Phase 0 commits on a branch and rebuild Tauri from the restored configuration. The phase introduces no data migration and leaves existing workspace and settings formats readable by the previous desktop build. Keep the earlier installers and original workspaces during later replacement trials. Archive copies of both build outputs and pin the installer identities before testing any rename.
 
-VM-01 changes only `native/` and documentation. To roll it back, revert its merge commit and rebuild the native binary. The app writes no files, so there is no data to restore, and the Tauri app is unaffected.
+VM-01 changes only `native/` and documentation. To roll it back, revert its merge commit and rebuild the native binary. The app writes no files, so there is no data to restore, and the Tauri app is unaffected. The same applies to VM-02 and VM-03. VM-02 also lets the native CI workflow run for pull requests that target `feat/**` branches.
