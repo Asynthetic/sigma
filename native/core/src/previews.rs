@@ -43,6 +43,9 @@ const FAIR_SHARE: u64 = 8;
 /// How many of the next jobs are ranked at a time. Ranking looks at everything
 /// that is wanted, which would be too slow for every single job.
 const SHORTLIST: usize = 64;
+/// What an upload costs beyond its pixels, as if it had this many more bytes.
+/// Without it, thousands of tiny images would all go to the GPU in one frame.
+const UPLOAD_OVERHEAD: u64 = 16 << 10;
 /// The most files that one thread probes or loads in a row. Their results reach
 /// the main thread together. While it draws every frame it may look at results
 /// only once per frame, and one per thread would then take seconds for thousands
@@ -994,8 +997,9 @@ impl<T> Previews<T> {
             .position(|held| f64::from(TIERS[held.tier]) >= pixels)
             .unwrap_or(entry.held.len().checked_sub(1)?);
         let held = &entry.held[ideal];
+        let cost = |held: &Held<T>| held.bytes + UPLOAD_OVERHEAD;
         let room = self.uploaded_bytes == 0
-            || self.uploaded_bytes + held.bytes <= self.limits.upload_bytes;
+            || self.uploaded_bytes + cost(held) <= self.limits.upload_bytes;
         let index = if held.uploaded || room {
             ideal
         } else {
@@ -1008,7 +1012,7 @@ impl<T> Previews<T> {
         let held = &mut entry.held[index];
         if !held.uploaded {
             held.uploaded = true;
-            self.uploaded_bytes += held.bytes;
+            self.uploaded_bytes += cost(held);
         }
         held.painted = self.frame;
         Some(&held.preview)
@@ -1843,6 +1847,23 @@ mod tests {
         };
         assert_eq!(ids.iter().filter(sharp).count(), 7);
         assert!(previews.postponed());
+    }
+
+    #[test]
+    fn thousands_of_tiny_previews_are_not_uploaded_in_one_frame() {
+        let ids = assets(200);
+        let mut previews = Previews::new(LIMITS);
+        let demands: Vec<_> = ids.iter().map(|&id| visible(id, 10.0)).collect();
+        previews.want(demands.clone());
+        settle(&mut previews, 1);
+        for frame in 1..=4 {
+            previews.want(demands.clone());
+            let shown = |&&id: &&AssetId| previews.paint(id, 10.0).is_some();
+            let shown = ids.iter().filter(shown).count();
+            // One MiB at 16 KiB and some pixels each.
+            assert_eq!(shown, (frame * 61).min(200));
+            assert_eq!(previews.postponed(), frame < 4);
+        }
     }
 
     /// Any sequence of demand, results, failures, file changes and folder changes
