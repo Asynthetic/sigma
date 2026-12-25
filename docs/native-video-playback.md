@@ -1,6 +1,6 @@
 # Native Video Playback Architecture
 
-This document defines the base-case-first native playback stack for Sigma's infinite media canvas. The implementation is intentionally gated: one high-priority stream is allowed before calibration, and multi-stream scaling is enabled only after the local machine profile validates the 4K base case.
+This document defines the base-case-first native playback stack for the Visual Manager Tauri canvas. The implementation is intentionally gated: one high-priority stream is allowed before calibration, and multi-stream scaling is enabled only after the local machine profile validates the 4K base case.
 
 ## Platform Validation
 

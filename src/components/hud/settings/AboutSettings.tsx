@@ -12,7 +12,7 @@ export function AboutSettings() {
         <FieldTitle>Visual Manager</FieldTitle>
         <FieldDescription>
           <a
-            href="https://github.com/Asynthetic/sigma"
+            href="https://github.com/Asynthetic/visual-manager"
             target="_blank"
             rel="noopener noreferrer"
             className="font-medium text-primary underline underline-offset-4"

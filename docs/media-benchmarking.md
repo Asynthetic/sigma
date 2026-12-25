@@ -1,6 +1,6 @@
 # Media corpus testing and benchmarking
 
-Sigma's media suite turns a real-world clip corpus into deterministic correctness gates, reproducible workloads and baseline-compared performance measurements. It drives the production code paths: real Tauri command handlers (Rust), the real import, store, preview-queue and persistence modules (TypeScript), the real canvas in Chromium, and the real desktop app (WKWebView and FFmpeg decoders).
+Visual Manager’s media suite turns a real-world clip corpus into deterministic correctness gates, reproducible workloads and baseline-compared performance measurements. It drives the production code paths: real Tauri command handlers (Rust), the real import, store, preview-queue and persistence modules (TypeScript), the real canvas in Chromium, and the real desktop app (WKWebView and FFmpeg decoders).
 
 ## Prerequisites
 

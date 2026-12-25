@@ -3,8 +3,8 @@ name = "sigma"
 version = "0.2.0"
 authors = ["David Pham <ph0ne@protonmail.com>"]
 description = "Visual Manager desktop media canvas"
-homepage = "https://github.com/Asynthetic/sigma"
-repository = "https://github.com/Asynthetic/sigma"
+homepage = "https://github.com/Asynthetic/visual-manager"
+repository = "https://github.com/Asynthetic/visual-manager"
 edition = "2021"
 
 [profile.release]
