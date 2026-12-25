@@ -312,6 +312,14 @@ impl Canvas {
             && let Ok(index) = originals.binary_search_by_key(&id, |(id, _)| *id)
         {
             originals[index].1 = originals[index].1.fit_aspect(aspect);
+            // The corner opposite the pointer is that of what is being resized.
+            if let Gesture::Resizing {
+                frame, originals, ..
+            } = &mut self.gesture
+                && let Some(fitted) = originals.iter().map(|(_, rect)| *rect).reduce(Rect::union)
+            {
+                *frame = fitted;
+            }
             self.follow(scene);
         } else if let Some(object) = scene.get(id) {
             scene.set_bounds(id, object.bounds.fit_aspect(aspect));
@@ -743,6 +751,30 @@ mod tests {
             scene.get(a).unwrap().bounds,
             Rect::new(0., -25., 100., 100.)
         );
+    }
+
+    #[test]
+    fn learning_the_proportions_while_resizing_keeps_the_opposite_corner() {
+        let mut scene = Scene::default();
+        let id = scene.insert(Rect::new(0., 0., 160., 160.), ());
+        let mut canvas = Canvas::default();
+        canvas.set_viewport(Size {
+            width: 800.,
+            height: 600.,
+        });
+        click(&mut canvas, &scene, at(80., 80.), ONLY);
+        canvas.press(&scene, at(160., 160.), ONLY);
+        canvas.drag(&mut scene, at(170., 170.));
+        canvas.resolve_aspect(&mut scene, id, 2.0);
+        for to in [180., 320., 200.] {
+            canvas.drag(&mut scene, at(to, to));
+            let bounds = scene.get(id).unwrap().bounds;
+            assert!((bounds.origin.x - 0.).abs() < 1e-9, "{bounds:?}");
+            assert!((bounds.origin.y - 40.).abs() < 1e-9, "{bounds:?}");
+        }
+        canvas.cancel(&mut scene);
+        let fitted = Rect::new(0., 40., 160., 80.);
+        assert_eq!(scene.get(id).unwrap().bounds, fitted);
     }
 
     #[test]

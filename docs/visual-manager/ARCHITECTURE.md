@@ -23,7 +23,7 @@
 | Module | Owns |
 | --- | --- |
 | `core/src/discovery.rs` | Traversal, limits, batching, backpressure, cancellation and reader threads |
-| `core/src/identity.rs` | Locators, file keys, logical assets, resource identity and reconciliation |
+| `core/src/identity.rs` | Locators, file keys, logical assets, file revisions and reconciliation |
 | `core/src/geometry.rs` | Points, rectangles and the camera |
 | `core/src/scene.rs` | Objects, paint order, selection, the linear visibility query and hit testing |
 | `core/src/layout.rs` | The slot each arriving object gets |
@@ -140,7 +140,7 @@ Gestures follow the shipped Tauri app: dragging the background selects, two-fing
 
 ### Layout
 
-Objects fill pages of 8 × 6 slots, and pages fill a square that grows in rings. Existing objects keep their place when more arrive, and 100,000 files form a roughly square field instead of a strip 20,000 rows long. Name order is lost at the scale of pages. Sorting is a view option for a later phase.
+Objects fill pages of 8 × 6 slots, and pages fill a square that grows in rings. Existing objects keep their place when more arrive, and 100,000 files form a roughly square field instead of a strip 20,000 rows long. The order is that of arrival: files are sorted by path within a batch, and a batch ends after 256 files or 50 ms. Two scans of the same folder can therefore place files differently. Sorting is a view option for a later phase.
 
 ### Drawing
 
@@ -180,7 +180,7 @@ First-time images are uploaded inside `paint_image` on the main thread. A thousa
 
 ### Flow
 
-1. Every frame, the view turns the frame plan into demand: each visible image with its size in physical pixels, its distance from the center and whether it is selected. When nothing on screen is missing, up to 256 images around the screen are added.
+1. Every frame, the view turns the frame plan into demand: each visible image with its size in physical pixels, its distance from the center and whether it is selected. When nothing on screen is missing, the 256 nearest images around the screen are added, unless they are too small to show.
 2. `Previews::want` replaces the previous demand, picks a resolution for each image and cancels jobs that no longer matter.
 3. `Previews::dispatch` hands out jobs while the limits allow. A job reads either the size of an image or its pixels.
 4. `Previews::complete` checks a result against the open folder and the file's fingerprint, stores it and releases what no longer fits.

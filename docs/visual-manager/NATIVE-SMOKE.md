@@ -45,6 +45,22 @@ native/target/release/visual-manager-native "$library"
 
 Remove the folder with `rm -rf "$(dirname "$library")"`.
 
+## Evaluation with a real library
+
+Everything so far used generated images. This is the operator's check before VM-04. The app opens files read-only and writes nothing. Results stay on your machine: do not add names or screenshots of private photos to the repository.
+
+1. Open a folder you know with a few hundred photos, then your largest one. Note the number of files and how long the first screen takes.
+2. Scroll and zoom with the trackpad for a few minutes, as you would when choosing photos. Look for stutter, blank images that stay, and pictures that are too soft for their size.
+3. Check portrait photos from a phone, wide-gamut photos, panoramas and screenshots. Compare rotation, proportions and color with Preview. Colors are converted to sRGB, so very saturated ones may look duller.
+4. Look for files labelled **no preview** or **damaged** that other apps open. RAW and video files have no preview yet.
+5. Press **Cmd+1** to see everything. Large folders fill in slowly, about 180 files per second with the generated ones. Decide whether that needs a cache on disk.
+6. Watch **Memory** in Activity Monitor. Up to about 700 MB was measured with generated files. Note anything above 1.5 GB, or growth when you open folders repeatedly.
+7. If you use an external or network volume, open a folder there and disconnect it while images load. The app should stay responsive.
+8. Edit a photo elsewhere and return to the window. It should update.
+9. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
+
+Report what is wrong, slow or missing, with the file type and size.
+
 ## Folder ingestion
 
 Create a mixed folder and a large one, then open the large one.

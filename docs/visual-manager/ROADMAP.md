@@ -20,7 +20,7 @@ Implementation is complete. [Architecture](ARCHITECTURE.md) describes the design
 | --- | --- |
 | Partial results stay usable and stale batches cannot update the workspace | Met. Covered by core and headless GPUI tests. |
 | Permission failures, missing roots, cancellation, link cycles, hard links, case differences | Met on macOS |
-| Non-UTF-8 names | Covered by a Linux-only test that runs in CI |
+| Non-UTF-8 names | Covered by a Linux-only test, which also runs in CI for stacked pull requests |
 | 1K/10K/100K traversal, batch and cancellation latency, peak memory | Measured on one host |
 | Interactive use | Partly verified. See [the smoke record](NATIVE-SMOKE.md#vm-01-record). |
 
@@ -65,33 +65,55 @@ Implementation is complete for still images. [Architecture](ARCHITECTURE.md#imag
 
 Left for later: previews on disk, tiles above 4,096 pixels, decoding in a separate process, and RAW with a test corpus.
 
+### Before VM-04
+
+VM-04 is paused until the operator has evaluated VM-03 with a real photo library. The [checklist](NATIVE-SMOKE.md#evaluation-with-a-real-library) says what to look for. Findings from it come first, and until then only fixes and qualification are in scope. PR #80 stays the primary native branch. Nothing is merged into `main` automatically.
+
 ### VM-04 plan
 
-**Decision.** Save a workspace as one versioned JSON file, replaced atomically, and import Tauri canvases read-only. A database is not justified: 100,000 objects are roughly 15 MB of JSON, and a save rewrites the whole layout anyway. Reconsider it for search and metadata in VM-06.
+Amended on 2026-12-24. The first version stored only objects that had been moved or resized. That does not restore a workspace:
 
-**What the Tauri format holds** (`src/utils/fs.ts`): `items` with `id`, `type`, `filePath`, `x`, `y`, `width`, `height`, and optionally source size, crop, duration, frame rate and preview paths; `viewport` with `x`, `y`, `zoom`; `settings`; `devMode`. It has no version field. Paths are relative to the project folder where possible. Array order is paint order. A point is on screen at `(item + viewport) × zoom`, while the native camera's offset is in screen points.
+- **Positions depend on arrival.** A slot is the number of files that arrived before. The order follows the filesystem's listing and is sorted only within a batch, which ends after 256 files or 50 ms. A pause in reading changes it, and so does every added, removed or renamed file.
+- **Sizes depend on viewing.** An object takes on its image's proportions only when the image was on screen or read ahead. Two identical images can have different bounds.
+- **Paint order** is that of arrival, followed by the objects that were raised by moving them.
 
-**Native format, version 1**
+**Decision.** Save every object of a workspace in one versioned JSON document, replaced atomically. The extension is `.vmanager`, provisionally. Import Tauri canvases read-only. Media files are only ever read. A database is not justified by 100,000 objects. Reconsider it for search and metadata in VM-06.
+
+**Format, version 1**
 
 | Field | Content |
 | --- | --- |
-| `version` | Integer. A newer one opens read-only or is refused with a reason. |
-| `root` | Folder that was opened, and the platform file key as evidence |
-| `objects` | Asset, bounds and paint position. Only objects that were moved or resized, since the layout can be recomputed. |
-| `assets` | Locator relative to the workspace file, plus fingerprint. Paths that are not valid UTF-8 are stored as escaped bytes. |
+| `version` | Integer. A newer one is refused with a reason and never overwritten. |
+| `root` | Folder that was opened, relative to the document where possible, and its file key as evidence |
+| `assets` | Persistent ID, path relative to the document where possible and absolute otherwise, last known fingerprint, and the image size once known. Paths that are not valid UTF-8 are stored as escaped bytes. |
+| `objects` | **Every** object, in paint order from back to front: persistent ID, asset ID, and bounds. Also whether the bounds already follow the image's proportions. |
 | `camera` | World position of the center, and zoom |
-| `unknown` | Fields that this version does not understand, written back unchanged |
+| Unknown fields | Kept and written back unchanged |
+
+**Rules**
+
+- **IDs** in the document are its own and never reused. Today's `ObjectId` and `AssetId` are counters of one session.
+- **Proportions.** The first known size of an image may fit an object only if its bounds do not follow the proportions yet and the user has not resized it. Today the first probe also refits a resized object.
+- **New files** found on opening go to free slots after the restored objects. `layout::slot(objects.len())` can land on a restored one.
+- **Missing files** keep their object and are reported.
+- **Several objects per asset** are allowed. `Workspace::object_of` relies on one object per asset in order of ID and needs a map instead.
+- **Replaced files** (`Reconciled::Replaced`) must have their previews checked again. `Workspace::apply` ignores that result today.
+- **Recovery files** are separate from the document, in `~/Library/Application Support`. Autosave writes only there, and saving the document removes them. The app writes nothing into the media folder unless the user saves a document there.
 
 **Steps.** Each one is a reviewable change.
 
-1. `core/src/document.rs`: types, reading with limits on size and count, writing, and round-trip tests with random scenes. Adds `serde_json`.
+1. `core/src/document.rs`: types, reading with limits on size and count, and writing. Tests save and reopen random scenes, with files arriving in a different order, and require identical bounds, paint order and camera. Adds `serde_json`.
 2. Atomic save: temporary file next to the target, sync, rename, sync the folder. Follow `replace_canvas_file`. Inject failures at each step and require the old file to be intact.
-3. Reconcile on open: match by locator, then by file key and size. Use `Catalog::relocate` only when both match and the old path is gone. Report missing files and keep their objects.
+3. Restore and reconcile, with the rules above: match by path, then by file key and size. Use `Catalog::relocate` only when both match and the old path is gone.
 4. Import of Tauri canvases: open read-only, show what cannot be translated (crop, video settings), and save only to a new file. Require the original to be byte-identical.
-5. App: save, save as, an edited marker, and asking before unsaved changes are lost. Autosave to a recovery file, not to the user's file.
+5. App: open, save, save as, an edited marker, asking before unsaved changes are lost, and recovery files.
 6. Undo, which shares the edit records with step 5.
 
-**Open decision for the owner:** file extension and whether a workspace lives next to the media or in a library folder.
+Measure file size and save time with 100,000 objects in step 1. The estimate is 15 to 25 MB.
+
+**What the Tauri format holds** (`src/utils/fs.ts`): `items` with `id`, `type`, `filePath`, `x`, `y`, `width`, `height`, and optionally source size, crop, duration, frame rate and preview paths; `viewport` with `x`, `y`, `zoom`; `settings`; `devMode`. It has no version field. Paths are relative to the project folder where possible. Array order is paint order. A point is on screen at `(item + viewport) × zoom`, while the native camera's offset is in screen points.
+
+**Open for the operator:** the final extension, and the default folder for new documents.
 
 ### VM-05 constraints from the image work
 

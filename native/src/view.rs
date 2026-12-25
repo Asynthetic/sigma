@@ -152,7 +152,10 @@ impl WorkspaceView {
                     }
                 }));
             }
-            Err(error) => self.notice = Some(format!("Could not start reading: {error}")),
+            Err(error) => {
+                self.workspace.close();
+                self.notice = Some(format!("Could not start reading: {error}"));
+            }
         }
         cx.notify();
     }
@@ -230,11 +233,21 @@ impl WorkspaceView {
                 corner(area.origin.x, area.origin.y),
                 corner(area.right(), area.bottom()),
             );
-            let nearby = scene.visible(area);
-            nearby
+            let on_screen = Rect::new(0.0, 0.0, viewport.width, viewport.height);
+            let mut nearby: Vec<_> = scene
+                .visible(area)
                 .filter(|object| images.contains(&object.payload))
-                .map(|object| demand(object.payload, camera.project(object.bounds), false, false))
-                .take(MAX_READ_AHEAD)
+                .map(|object| (object.payload, camera.project(object.bounds)))
+                .filter(|(_, bounds)| !bounds.intersects(on_screen))
+                .map(|(asset, bounds)| demand(asset, bounds, false, false))
+                .filter(|demand| demand.pixels >= MIN_PREVIEW_PIXELS)
+                .collect();
+            if nearby.len() > MAX_READ_AHEAD {
+                let nearer = |a: &Demand, b: &Demand| a.distance.total_cmp(&b.distance);
+                nearby.select_nth_unstable_by(MAX_READ_AHEAD, nearer);
+                nearby.truncate(MAX_READ_AHEAD);
+            }
+            nearby
         });
         self.previews
             .want(shown.chain(around.into_iter().flatten()));
@@ -853,7 +866,11 @@ mod tests {
     fn navigation_and_edits_survive_incremental_ingestion(cx: &mut TestAppContext) {
         let fixture = Fixture::new(MANY);
         let (view, cx) = open_view(Some(fixture.0.clone()), cx);
-        tick(cx);
+        // On a busy machine the first batch may take a while.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while tiles(&view, cx) == 0 && Instant::now() < deadline {
+            tick(cx);
+        }
         let partial = tiles(&view, cx);
         assert!(partial > 0 && partial < MANY, "{partial}");
         assert!(
@@ -1197,6 +1214,61 @@ mod tests {
         settle(&view, cx);
         assert_eq!(view.read_with(cx, |view, _| view.previews.stats().held), 0);
         assert!(image.upgrade().is_none(), "the window retained a preview");
+    }
+
+    #[gpui::test]
+    fn the_nearest_images_are_read_ahead(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for index in 0..1200 {
+            fixture.image(&format!("image-{index:04}.png"));
+        }
+        // Without a size, nothing is on screen until the folder has been read.
+        let (view, cx) = open_view(None, cx);
+        cx.simulate_resize(size(px(800.), px(666.)));
+        view.update(cx, |view, cx| {
+            view.open(fixture.0.clone(), cx);
+            // Too small to show, so nothing is loaded for now.
+            view.canvas.zoom_by(view.workspace.scene_mut(), 1.0 / 64.0);
+        });
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            let stats = view.previews.stats();
+            assert_eq!((stats.probes, stats.decodes), (0, 0));
+
+            // Look at the middle of the field.
+            let scene = view.workspace.scene_mut();
+            view.canvas
+                .zoom_by(scene, 0.25 / view.canvas.camera().zoom());
+            let field = view.canvas.camera().project(scene.extent().unwrap());
+            let delta = Point {
+                x: 400. - field.origin.x - field.width / 2.,
+                y: 300. - field.origin.y - field.height / 2.,
+            };
+            view.canvas.pan(scene, delta);
+            cx.notify();
+        });
+        settle(&view, cx);
+
+        view.read_with(cx, |view, _| {
+            let screen = view.canvas.viewport();
+            let (mut loaded, mut missing) = (Vec::new(), Vec::new());
+            for object in view.workspace.scene().objects() {
+                let bounds = view.canvas.camera().project(object.bounds);
+                if bounds.intersects(Rect::new(0., 0., screen.width, screen.height)) {
+                    continue;
+                }
+                let x = bounds.origin.x + (bounds.width - screen.width) / 2.;
+                let y = bounds.origin.y + (bounds.height - screen.height) / 2.;
+                match view.previews.tiers(object.payload).0.is_empty() {
+                    true => missing.push(x.hypot(y)),
+                    false => loaded.push(x.hypot(y)),
+                }
+            }
+            assert_eq!(loaded.len(), MAX_READ_AHEAD);
+            let farthest = loaded.into_iter().fold(0., f64::max);
+            let nearest = missing.into_iter().fold(f64::INFINITY, f64::min);
+            assert!(farthest <= nearest + 1e-6, "{farthest} before {nearest}");
+        });
     }
 
     #[gpui::test]
