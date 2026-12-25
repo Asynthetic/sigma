@@ -23,6 +23,8 @@ export default defineConfig({
     include: ["src/**/*.{test,spec}.{ts,tsx}"],
     exclude: ["e2e/**"],
     benchmark: {
+      // The default also finds copies in worktrees below this folder.
+      include: ["src/**/*.bench.ts"],
       includeSamples: true,
     },
   },
