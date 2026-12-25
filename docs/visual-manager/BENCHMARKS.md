@@ -437,6 +437,8 @@ Five runs per folder. A phase counts only while the window was active, which lef
 
 The longest draw was 17.1 ms, in one phase that opened a folder.
 
+The [100,000-object frame workload](#regression-against-vm-02), one run per number of images: draw times at p99 were 2.7 to 4.2 ms with 64 images, with 0 to 2 frames missed. With 1,000 images they were 4.1 to 7.1 ms, with 1 to 4 missed. The longest draw was 13.7 ms, in the zoom sweep with 1,000 images, against 6.9 ms in VM-03. One run does not show whether that is a change. Another app came to the front during rectangle selection and moving everything with 1,000 images, so those two are left out.
+
 **Runs with another app in front.** Some runs missed 100 to 360 frames in a phase. The build before these changes did the same when the two were run alternately. Each time, another app had become active. macOS then draws the covered window less often. The workload now prints an `active` column, and phases with `false` say nothing about speed.
 
 ### Gates
