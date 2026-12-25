@@ -7,7 +7,12 @@ use std::{
     fs, ops::Range, os::unix::fs::FileExt, path::Path, sync::atomic::AtomicBool, time::Duration,
 };
 
-use objc2_core_graphics::kCGColorSpaceDisplayP3;
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFMutableData, CFString, CFType};
+use objc2_core_graphics::{
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+    kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
+};
+use objc2_image_io::{CGImageDestination, kCGImageDestinationEmbedThumbnail};
 use support::{
     Directory, Source, encode,
     raw::{LONG, SHORT, Tiff, arw, dng},
@@ -390,4 +395,76 @@ fn the_scheduler_is_content_with_the_largest_embedded_preview() {
     let heic = directory.file("a.heic", HEIC);
     assert_eq!(load(&heic, 200.), (vec![256], (192, 256)));
     assert_eq!(load(&heic, 9000.), (vec![4096, 2048], (1200, 1600)));
+}
+
+/// As apps on macOS and iOS write one, with a thumbnail and with transparency.
+fn transparent_heic(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let mut pixels = rgba.to_vec();
+    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).unwrap();
+    // SAFETY: the buffer has the given size and outlives the context.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast(),
+            width,
+            height,
+            8,
+            width * 4,
+            Some(&space),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    };
+    let image = CGBitmapContextCreateImage(context.as_deref()).unwrap();
+    let data = CFMutableData::new(None, 0).unwrap();
+    let kind = CFString::from_static_str("public.heic");
+    // SAFETY: the property is a boolean, as documented.
+    unsafe {
+        let properties = CFDictionary::<CFString, CFType>::from_slices(
+            &[kCGImageDestinationEmbedThumbnail],
+            &[CFBoolean::new(true).as_ref()],
+        );
+        let target = CGImageDestination::with_data(&data, &kind, 1, None).unwrap();
+        target.add_image(&image, Some(properties.as_opaque()));
+        assert!(target.finalize());
+    }
+    data.to_vec()
+}
+
+#[test]
+fn a_transparent_heic_is_transparent_at_every_size() {
+    let directory = Directory::new();
+    let half = |index| match index % 1600 < 800 {
+        true => [0, 0, 0, 0],
+        false => [255, 0, 0, 255],
+    };
+    let rgba: Vec<u8> = (0..1600 * 1200).flat_map(half).collect();
+    let bytes = transparent_heic(1600, 1200, &rgba);
+    assert!(bytes.windows(4).any(|kind| kind == b"thmb"));
+    let path = directory.file("cut-out.heic", bytes);
+    assert_eq!(probe(&path).unwrap().embedded, None);
+    for side in [64, 256, 1024] {
+        let pixels = decode(&path, side).unwrap();
+        let row = pixels.width as usize * 4;
+        let middle = &pixels.bgra[row * (pixels.height as usize / 2)..][..row];
+        assert_eq!(middle[row / 4 / 4 * 4 + 3], 0, "{side}");
+        assert_eq!(middle[row / 4 * 3 / 4 * 4 + 3], 255, "{side}");
+    }
+}
+
+/// Some cameras store a small preview of fixed shape, with bars around the image.
+#[test]
+fn a_raw_preview_with_bars_is_not_shown() {
+    let directory = Directory::new();
+    let path = directory.file("bars.arw", arw(1, &jpeg(640, 480), &jpeg(160, 120)));
+    assert_eq!(probe(&path).err(), Some(MediaError::Unsupported));
+    assert_eq!(decode(&path, 640).err(), Some(MediaError::Unsupported));
+}
+
+#[test]
+fn a_damaged_small_raw_preview_does_not_hide_the_large_one() {
+    let directory = Directory::new();
+    let (large, mut small) = (jpeg(1200, 800), jpeg(300, 200));
+    let end = small.len();
+    small[end - 200..].fill(0);
+    let path = directory.file("a.dng", dng(1, &[&large, &small], 2));
+    assert_eq!(size(&decode(&path, 256).unwrap()), (256, 171));
 }
