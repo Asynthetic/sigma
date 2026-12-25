@@ -1133,6 +1133,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_file_that_comes_back_is_shown_when_looking_again(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(0), Fixture::new(0));
+        media.image("a.png");
+        let file = elsewhere.0.join("a.vmanager");
+        {
+            let (_, cx) = open(media.0.clone(), cx);
+            save_to(&file, cx);
+        }
+        let (at, away) = (media.0.join("a.png"), elsewhere.0.join("a.png"));
+        fs::rename(&at, &away).unwrap();
+        let (view, cx) = open(file, cx);
+        let remark = |view: &View, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.remark(view.workspace.scene().objects()[0].id)
+            })
+        };
+        assert_eq!(remark(&view, cx), Some("missing"));
+
+        fs::rename(away, at).unwrap();
+        cx.simulate_keystrokes("cmd-r");
+        finish(&view, cx);
+        settle(&view, cx);
+        assert_eq!(remark(&view, cx), None);
+    }
+
+    #[gpui::test]
     fn changes_during_a_save_still_have_to_be_saved(cx: &mut TestAppContext) {
         let (media, elsewhere) = (Fixture::new(3), Fixture::new(0));
         let file = elsewhere.0.join("a.vmanager");
