@@ -28,6 +28,7 @@ use crate::{
         ToggleDiagnostics, ZoomIn, ZoomOut,
     },
     loader::{self, Image, LIMITS},
+    platform::{OPEN_SHORTCUT, UNANSWERED},
     theme::Theme,
     trace::Trace,
 };
@@ -649,14 +650,11 @@ impl WorkspaceView {
             _ if self.notice.is_some() => ("Something went wrong", self.status()),
             Ingestion::None => (
                 "Open a folder to see its files",
-                "Press ⌘O. Files are only read, never changed.".into(),
+                format!("Press {OPEN_SHORTCUT}. Files are only read, never changed."),
             ),
             Ingestion::Running(_) if self.unanswered => (
                 "Waiting for the disk",
-                format!(
-                    "{} has not answered yet. macOS may be asking for permission to read it.",
-                    self.folder_name
-                ),
+                format!("{} has not answered yet. {UNANSWERED}", self.folder_name),
             ),
             Ingestion::Running(_) => ("Reading…", String::new()),
             Ingestion::Ended(_, ScanEnd::RootUnavailable(_)) => {
@@ -1383,21 +1381,12 @@ mod tests {
         let fixture = Fixture::new(0);
         fixture.image("a.png");
         fixture.image("b.png");
-        // One pixel, which needs less memory than the others.
-        let mut bmp = [0; 58];
-        bmp[..2].copy_from_slice(b"BM");
-        for (at, value) in [
-            (2, 58),
-            (10, 54),
-            (14, 40),
-            (18, 1),
-            (22, 1),
-            (26, 1),
-            (28, 24),
-        ] {
-            bmp[at] = value;
-        }
-        fs::write(fixture.0.join("c.bmp"), bmp).unwrap();
+        // One gray pixel, which needs less memory than the others.
+        let png = b"\x89PNG\r\n\x1a\n\
+            \0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\
+            \0\0\0\nIDATx\xdac`\0\0\0\x02\0\x01\xe5\'\xde\xfc\
+            \0\0\0\0IEND\xaeB`\x82";
+        fs::write(fixture.0.join("c.png"), png).unwrap();
         let (view, cx) = open_view(Some(fixture.0.clone()), cx);
         settle(&view, cx);
         let second = center(&view, 1, cx);
@@ -1474,24 +1463,24 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         let shown =
             |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.show_diagnostics);
-        cx.simulate_keystrokes("cmd-shift-d");
+        cx.simulate_keystrokes("secondary-shift-d");
         assert!(shown(cx));
-        cx.simulate_keystrokes("cmd-shift-d");
+        cx.simulate_keystrokes("secondary-shift-d");
         assert!(!shown(cx));
 
         let zoom =
             |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.canvas.camera().zoom());
-        cx.simulate_keystrokes("cmd-=");
+        cx.simulate_keystrokes("secondary-=");
         assert!(zoom(cx) > 1.0);
-        cx.simulate_keystrokes("cmd-0");
+        cx.simulate_keystrokes("secondary-0");
         assert_eq!(zoom(cx), 1.0);
-        cx.simulate_keystrokes("cmd--");
+        cx.simulate_keystrokes("secondary--");
         assert!(zoom(cx) < 1.0);
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         assert_eq!(selected(&view, cx), 3);
-        cx.simulate_keystrokes("cmd-2");
+        cx.simulate_keystrokes("secondary-2");
         let fitted = zoom(cx);
-        cx.simulate_keystrokes("cmd-0 cmd-1");
+        cx.simulate_keystrokes("secondary-0 secondary-1");
         assert_eq!(zoom(cx), fitted, "everything is selected");
         cx.simulate_keystrokes("escape");
         assert_eq!(selected(&view, cx), 0);

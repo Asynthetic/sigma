@@ -3,12 +3,14 @@
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
 
 use gpui::{
-    Application, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
     WindowOptions, actions, prelude::*, px, size,
 };
-use gpui_platform_macos::MacPlatform;
 
-use crate::view::WorkspaceView;
+use crate::{
+    platform::{self, shortcut},
+    view::WorkspaceView,
+};
 
 actions!(
     visual_manager,
@@ -36,7 +38,7 @@ pub fn run() -> ExitCode {
     }
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
-    Application::with_platform(Rc::new(MacPlatform::new(false))).run(move |cx| {
+    platform::application().run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
@@ -106,17 +108,17 @@ pub fn run() -> ExitCode {
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-o", OpenFolder, None),
-        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new(shortcut!("q"), Quit, None),
+        KeyBinding::new(shortcut!("w"), CloseWindow, None),
+        KeyBinding::new(shortcut!("o"), OpenFolder, None),
+        KeyBinding::new(shortcut!("a"), SelectAll, None),
         KeyBinding::new("escape", Cancel, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd-+", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ActualSize, None),
-        KeyBinding::new("cmd-1", FitAll, None),
-        KeyBinding::new("cmd-2", FitSelection, None),
-        KeyBinding::new("cmd-shift-d", ToggleDiagnostics, None),
+        KeyBinding::new(shortcut!("="), ZoomIn, None),
+        KeyBinding::new(shortcut!("+"), ZoomIn, None),
+        KeyBinding::new(shortcut!("-"), ZoomOut, None),
+        KeyBinding::new(shortcut!("0"), ActualSize, None),
+        KeyBinding::new(shortcut!("1"), FitAll, None),
+        KeyBinding::new(shortcut!("2"), FitSelection, None),
+        KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
     ]
 }
