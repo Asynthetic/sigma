@@ -118,11 +118,19 @@ pub fn open(contents: &Contents) -> Result<Document, LoadError> {
         return Ok(stored.resolve(None));
     }
     let sample: Vec<_> = stored.sample(SAMPLE).collect();
+    // Another folder may well hold other files under the same names, such as
+    // IMG_0001.JPG. Names alone decide only between folders that both have no
+    // file, or equally many, of the right size.
     let found = |root: &PathBuf| {
-        let exists = |path: &&&Path| fs::symlink_metadata(root.join(path)).is_ok();
-        sample.iter().filter(exists).count()
+        let sizes = sample.iter().filter_map(|(path, size)| {
+            let found = fs::symlink_metadata(root.join(path)).ok()?;
+            Some(size.is_none_or(|size| size == found.len()))
+        });
+        sizes.fold((0, 0), |(fits, exists), fit| {
+            (fits + usize::from(fit), exists + 1)
+        })
     };
-    let mut best = (0, None);
+    let mut best = ((0, 0), None);
     for root in &roots {
         let found = found(root);
         if found > best.0 {
@@ -231,20 +239,26 @@ fn save_observed(
         .map_err(|error| SaveError::Io("create a file in this folder", error))?;
     let write = |temporary: &mut Temporary| {
         reached(Step::Write)?;
+        // Before there is anything to read in it.
+        if let Some(permissions) = permissions {
+            temporary.file.set_permissions(permissions)?;
+        }
         let mut output = BufWriter::with_capacity(1 << 20, Bounded(&temporary.file, 0));
         document.write(folder, &mut output)?;
         output.flush()?;
         let bytes = output.get_ref().1;
         drop(output);
-        if let Some(permissions) = permissions {
-            temporary.file.set_permissions(permissions)?;
-        }
         reached(Step::Sync)?;
-        // On macOS this also asks the disk to empty its cache.
-        temporary.file.sync_all()?;
-        Ok(bytes)
+        // On macOS this also asks the disk to empty its cache, which some network
+        // volumes cannot do. Refusing to save there would help nobody.
+        let doubt = match temporary.file.sync_all() {
+            Err(error) if is_unsupported(&error) => Some(error),
+            result => result.map(|()| None)?,
+        };
+        Ok((bytes, doubt))
     };
-    let bytes = write(&mut temporary).map_err(|error| SaveError::Io("write the file", error))?;
+    let (bytes, doubt) =
+        write(&mut temporary).map_err(|error| SaveError::Io("write the file", error))?;
     reached(Step::Check).map_err(|error| SaveError::Io("check the existing file", error))?;
     check_target(path, replace)?;
     reached(Step::Rename)
@@ -257,8 +271,15 @@ fn save_observed(
         // From the open file, since the path may already lead to another.
         revision: revision(&temporary.file).ok().flatten(),
         bytes,
-        doubt: synced.err(),
+        doubt: doubt.or(synced.err()),
     })
+}
+
+fn is_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
 }
 
 #[cfg(unix)]

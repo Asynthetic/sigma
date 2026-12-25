@@ -145,16 +145,30 @@ impl History {
         true
     }
 
-    /// Adjusts an object in every entry once the proportions of its media are
-    /// known. Otherwise, undoing a move from before would bring the square back.
+    /// Adjusts an object in the entries up to the one where the user determined
+    /// its size, once the proportions of its media are known. Otherwise, undoing
+    /// a move from before would bring the square back.
     pub fn refit(&mut self, id: ObjectId, aspect: f64) {
-        for entry in self.done.iter_mut().chain(&mut self.undone) {
+        let mut chosen = false;
+        // In the order in which they were made.
+        for entry in self.done.iter_mut().chain(self.undone.iter_mut().rev()) {
+            let bytes = entry.change.bytes();
             match &mut entry.change {
-                Change::Arrange { bounds, .. } => {
+                Change::Arrange { .. } if chosen => {}
+                Change::Arrange {
+                    bounds, settled, ..
+                } => {
+                    if let Some(index) = settled.iter().position(|settled| *settled == id) {
+                        chosen = true;
+                        // Undoing this now leads to a size that is final, too.
+                        settled.remove(index);
+                    }
                     if let Ok(index) = bounds.binary_search_by_key(&id, |entry| entry.0) {
                         let (_, before, after) = &mut bounds[index];
                         *before = before.fit_aspect(aspect);
-                        *after = after.fit_aspect(aspect);
+                        if !chosen {
+                            *after = after.fit_aspect(aspect);
+                        }
                     }
                 }
                 Change::Presence { absent, .. } => {
@@ -166,6 +180,7 @@ impl History {
                     }
                 }
             }
+            self.bytes -= bytes - entry.change.bytes();
         }
     }
 

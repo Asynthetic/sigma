@@ -24,6 +24,8 @@ use crate::{
 };
 
 const FIELD: &str = "legacy";
+/// The reader accepts 127 levels, and a document adds some of its own.
+const MAX_DEPTH: usize = 100;
 
 #[derive(Deserialize)]
 struct Canvas {
@@ -56,6 +58,16 @@ struct Item {
     source_height: Option<f64>,
     #[serde(flatten)]
     rest: Extra,
+}
+
+/// What the old app hides on each side, in the unit of the canvas. The size of
+/// the item is that of the visible part.
+#[derive(Deserialize)]
+struct Crop {
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -116,6 +128,9 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
         return Err(DocumentError::NotAWorkspace);
     }
     let invalid = |reason: String| DocumentError::Invalid(reason);
+    if depth(&value) > MAX_DEPTH {
+        return Err(invalid("it is nested too deeply".into()));
+    }
     let canvas: Canvas =
         serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
 
@@ -136,11 +151,26 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
         Key(document.next_key - 1)
     };
     for (index, item) in canvas.items.into_iter().enumerate() {
-        let bounds = Rect::new(item.x, item.y, item.width, item.height);
+        let mut bounds = Rect::new(item.x, item.y, item.width, item.height);
         if !bounds.is_valid() || item.id.is_empty() || item.file_path.is_empty() {
             return Err(invalid(format!("item {} is not valid", index + 1)));
         }
-        let locator = Locator::new(resolve(folder, &item.file_path));
+        // The visible part stays where it is, and the rest appears around it.
+        let crop = item.rest.get("crop").filter(|crop| !crop.is_null());
+        if let Some(Ok(crop)) = crop.map(Crop::deserialize) {
+            let whole = Rect::new(
+                bounds.origin.x - crop.left,
+                bounds.origin.y - crop.top,
+                bounds.width + crop.left + crop.right,
+                bounds.height + crop.top + crop.bottom,
+            );
+            if whole.is_valid() {
+                bounds = whole;
+            }
+        }
+        report.cropped += usize::from(crop.is_some());
+        let path = resolve(folder, &item.file_path);
+        let locator = Locator::new(behind_link(&path).unwrap_or(path));
         let asset = *known.entry(locator.clone()).or_insert_with(|| {
             let side = |side: Option<f64>| side.filter(|side| *side >= 1.0 && *side < 1e6);
             let asset = key();
@@ -163,7 +193,6 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
         });
 
         let mut rest = item.rest;
-        report.cropped += usize::from(rest.get("crop").is_some_and(|crop| !crop.is_null()));
         report.videos += usize::from(item.kind == Kind::Video);
         // Paths into the cache of the old app and to the page that showed it.
         for name in [
@@ -193,11 +222,29 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
         }
         None => None,
     };
+    // Whatever is accepted here has to survive being saved.
+    document.check()?;
     Ok(Import {
         document,
         corner,
         report,
     })
+}
+
+fn depth(value: &Value) -> usize {
+    let deepest = match value {
+        Value::Array(values) => values.iter().map(depth).max(),
+        Value::Object(fields) => fields.values().map(depth).max(),
+        _ => return 0,
+    };
+    1 + deepest.unwrap_or(0)
+}
+
+/// The file that a link leads to. The old app follows links and this one does
+/// not, so it has to know the file itself.
+fn behind_link(path: &Path) -> Option<PathBuf> {
+    let metadata = path.symlink_metadata().ok()?;
+    metadata.is_symlink().then(|| path.canonicalize().ok())?
 }
 
 /// Follows the path rules of the old app: relative to the folder of the canvas,
@@ -246,7 +293,7 @@ mod tests {
                  "width": 160, "height": 90, "duration": 12.5, "frameRate": 23.976},
                 {"id": "c", "type": "image", "filePath": "media\\a.jpg", "x": 5, "y": 5,
                  "width": 30, "height": 20,
-                 "crop": {"top": 0.1, "right": 0, "bottom": 0, "left": 0.2}},
+                 "crop": {"top": 4, "right": 0, "bottom": 6, "left": 15}},
                 {"id": "d", "type": "image", "filePath": "/abs/d.png", "x": 1, "y": 2,
                  "width": 3, "height": 4},
             ],
@@ -320,7 +367,9 @@ mod tests {
         let legacy = |index: usize| &saved.record_extra[&saved.objects[index].key][FIELD];
         assert_eq!(legacy(0), &json!({"id": "a", "fileSize": 5}));
         assert_eq!(legacy(1)["frameRate"], 23.976);
-        assert_eq!(legacy(2)["crop"]["left"], 0.2);
+        assert_eq!(legacy(2)["crop"]["left"], 15);
+        // As in `getCropBoxStyle` of the old app.
+        assert_eq!(saved.objects[2].bounds, Rect::new(-10., 1., 45., 30.));
         assert_eq!(saved.extra[FIELD]["devMode"], true);
         assert!(!saved.root.unwrap().scan);
     }

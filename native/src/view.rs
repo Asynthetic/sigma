@@ -129,8 +129,8 @@ impl WorkspaceView {
             _ingesting: None,
             retry: None,
             _subscriptions: [
-                cx.on_app_quit(|view, _| {
-                    view.quit();
+                cx.on_app_quit(|view, cx| {
+                    view.quit(cx);
                     view.stop();
                     std::future::ready(())
                 }),
@@ -191,6 +191,8 @@ impl WorkspaceView {
     /// Replaces the contents with those of a folder. Whoever calls this has
     /// dealt with unsaved work.
     pub fn open(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
+        // A saved workspace has to find it from anywhere.
+        let directory = std::path::absolute(&directory).unwrap_or(directory);
         let locator = Locator::new(directory.clone());
         self.turn_over(locator.display_name().into_owned());
         match self.discovery.start(directory.clone(), DISCOVERY_LIMITS) {
@@ -506,6 +508,9 @@ impl WorkspaceView {
         }
         if self.is_saving() {
             status.push_str(" · Saving…");
+        }
+        if let Some(reason) = self.unprotected() {
+            status.push_str(&format!(" · Changes would not survive a crash: {reason}"));
         }
         status
     }

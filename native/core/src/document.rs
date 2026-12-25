@@ -470,6 +470,10 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         return Err(invalid("it does not say which folder its paths start from"));
     }
     document.check()?;
+    // Everything that is added later still has to fit below the limits.
+    if document.next_key > MAX_COUNT / 2 || document.next_slot > MAX_SLOT / 2 {
+        return Err(invalid("a counter is too high"));
+    }
     Ok(Stored {
         document,
         relative,
@@ -497,11 +501,17 @@ impl Stored {
         roots
     }
 
-    /// Some of the paths below the root, spread over all of them.
-    pub fn sample(&self, count: usize) -> impl Iterator<Item = &Path> {
-        let below = || self.paths.iter().filter(|path| path.is_relative());
+    /// Some of the paths below the root, spread over all of them, with the sizes
+    /// that their files had.
+    pub fn sample(&self, count: usize) -> impl Iterator<Item = (&Path, Option<u64>)> {
+        let below = || {
+            let files = self.paths.iter().zip(&self.document.assets);
+            files.filter(|(path, _)| path.is_relative())
+        };
         let step = below().count().div_ceil(count.max(1)).max(1);
-        below().step_by(step).map(PathBuf::as_path)
+        below()
+            .step_by(step)
+            .map(|(path, asset)| (path.as_path(), asset.revision.map(|r| r.size)))
     }
 
     /// Completes the paths with the folder that they start from. `None` keeps
@@ -560,7 +570,8 @@ impl Document {
 
     /// What both reading and writing insist on, so that a document which was
     /// saved can always be opened.
-    fn check(&self) -> Result<(), DocumentError> {
+    /// Whether this can be written and then read again.
+    pub fn check(&self) -> Result<(), DocumentError> {
         if self.assets.len() > MAX_RECORDS
             || self.objects.len() > MAX_RECORDS
             || self.links.len() > MAX_RECORDS
@@ -582,6 +593,10 @@ impl Document {
         }
         if keys.iter().any(|key| key.0 >= self.next_key) {
             return Err(invalid("an ID is higher than the next one"));
+        }
+        let is_relative = |root: &Root| !root.path.is_absolute();
+        if self.root.as_ref().is_some_and(is_relative) {
+            return Err(invalid("it does not say where its folder is"));
         }
         let near = |value: f64| value.abs() <= MAX_LENGTH;
         for object in &self.objects {

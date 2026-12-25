@@ -16,7 +16,7 @@ use std::{
 
 use crate::{
     discovery,
-    identity::{AssetId, Locator, Observation, Revision},
+    identity::{AssetId, FileKey, Locator, Observation, Revision},
 };
 
 /// A file that a workspace refers to.
@@ -43,10 +43,12 @@ pub enum Absence {
 #[derive(Clone, Debug)]
 pub enum Finding {
     Present(AssetId, Observation),
-    Absent(AssetId, Absence),
-    /// The file is gone, and exactly one new file has its number, size and
-    /// modification time.
-    Renamed(AssetId, Observation),
+    /// The file was not at this place.
+    Absent(AssetId, Locator, Absence),
+    /// The file is not at this place any more. Either exactly one new file has
+    /// its number, size and modification time, or its name is spelled
+    /// differently now.
+    Renamed(AssetId, Locator, Observation),
 }
 
 /// Sorts what a folder contains into known, renamed and new files, and explains
@@ -66,22 +68,40 @@ pub fn compare(
     let mut findings = Vec::with_capacity(known.len());
     let mut missing = Vec::new();
     let mut in_use = HashSet::new();
+    let mut unlisted = Vec::new();
     for asset in known {
-        if is_cancelled() {
-            return None;
-        }
-        let seen = match found.remove(&asset.locator) {
-            Some(observation) => Ok(observation),
-            None => look(asset.locator.as_path()),
-        };
-        match seen {
-            Ok(observation) => {
+        match found.remove(&asset.locator) {
+            Some(observation) => {
                 in_use.extend(mounts.of(asset.locator.as_path()));
                 findings.push(Finding::Present(asset.id, observation));
             }
-            Err(error) => match absence(asset.locator.as_path(), &error, volumes, &mut mounts) {
+            None => unlisted.push(asset),
+        }
+    }
+    let files: HashMap<FileKey, Locator> = found
+        .values()
+        .filter_map(|observation| Some((observation.file_key?, observation.locator.clone())))
+        .collect();
+    for asset in unlisted {
+        if is_cancelled() {
+            return None;
+        }
+        let path = asset.locator.as_path();
+        match look(path) {
+            Ok(observation) => {
+                in_use.extend(mounts.of(path));
+                let listed = observation.file_key.and_then(|key| files.get(&key));
+                let respelled = listed
+                    .filter(|listed| is_same_name(path, listed.as_path()))
+                    .and_then(|listed| found.remove(listed));
+                findings.push(match respelled {
+                    Some(listed) => Finding::Renamed(asset.id, asset.locator, listed),
+                    None => Finding::Present(asset.id, observation),
+                });
+            }
+            Err(error) => match absence(path, &error, volumes, &mut mounts) {
                 Absence::Missing => missing.push(asset),
-                other => findings.push(Finding::Absent(asset.id, other)),
+                other => findings.push(Finding::Absent(asset.id, asset.locator, other)),
             },
         }
     }
@@ -109,8 +129,8 @@ pub fn compare(
             _ => None,
         };
         findings.push(match renamed {
-            Some(observation) => Finding::Renamed(asset.id, observation),
-            None => Finding::Absent(asset.id, Absence::Missing),
+            Some(observation) => Finding::Renamed(asset.id, asset.locator, observation),
+            None => Finding::Absent(asset.id, asset.locator, Absence::Missing),
         });
     }
 
@@ -121,6 +141,14 @@ pub fn compare(
     volumes.extend(in_use);
     volumes.sort_unstable();
     Some((findings, new))
+}
+
+/// Whether two paths of one file are also one name. A volume may find a name in
+/// other case or another Unicode form than the one that its folder lists. Hard
+/// links are two names, and both are listed.
+fn is_same_name(asked: &Path, listed: &Path) -> bool {
+    let actual = |path: &Path| path.canonicalize().ok();
+    asked.parent() == listed.parent() && actual(asked).is_some_and(|a| Some(a) == actual(listed))
 }
 
 /// The folder that has moved, if a file that was at `from` is now at `to`: where

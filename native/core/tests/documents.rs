@@ -475,7 +475,10 @@ fn a_document_finds_its_files_after_either_of_them_moved() {
         stored().roots(copied),
         [copied.join("media"), project.join("media")]
     );
-    let paths: Vec<_> = stored().sample(9).map(Path::to_path_buf).collect();
+    let paths: Vec<_> = stored()
+        .sample(9)
+        .map(|(path, _)| path.to_path_buf())
+        .collect();
     assert_eq!(paths, [Path::new("a.jpg"), Path::new("sub/b.jpg")]);
     assert_eq!(stored().sample(1).count(), 1);
 
