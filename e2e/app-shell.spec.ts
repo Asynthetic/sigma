@@ -21,7 +21,7 @@ test("opens the settings dialog from the HUD and closes it with Escape", async (
   await expect(page.getByText("Visual Manager", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Source code" })).toHaveAttribute(
     "href",
-    "https://github.com/Asynthetic/sigma",
+    "https://github.com/Asynthetic/visual-manager",
   );
 
   await page.keyboard.press("Escape");
