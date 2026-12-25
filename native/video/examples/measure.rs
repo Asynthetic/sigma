@@ -112,9 +112,7 @@ fn usage() -> Usage {
     assert_eq!(status, 0);
     let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
     // SAFETY: the output is writable.
-    unsafe {
-        libc::mach_timebase_info(&mut base)
-    };
+    unsafe { libc::mach_timebase_info(&mut base) };
     Usage {
         cpu_ns: (info.ri_user_time + info.ri_system_time) * u64::from(base.numer)
             / u64::from(base.denom),

@@ -28,6 +28,10 @@ pub struct Movie {
     pub rotation: u16,
     pub duration: Option<Duration>,
     pub frame_rate: Option<f64>,
+    /// Frames from here on are cut off by an edit.
+    pub end_ns: Option<i64>,
+    /// Added to the time of a sample to get the time at which it is shown.
+    offset_ns: i64,
     track: Retained<AVAssetTrack>,
     generator: Retained<AVSampleBufferGenerator>,
     cursor: Option<Retained<AVSampleCursor>>,
@@ -73,6 +77,7 @@ impl Movie {
                 None,
             );
             let duration = track.timeRange().duration;
+            let (offset_ns, end_ns) = edit(&track);
             let rate = f64::from(track.nominalFrameRate());
             Ok(Self {
                 format,
@@ -83,6 +88,8 @@ impl Movie {
                     .filter(|ns| *ns > 0)
                     .map(Duration::from_nanos),
                 frame_rate: (rate.is_finite() && rate > 0.0).then_some(rate),
+                end_ns,
+                offset_ns,
                 cursor: track.makeSampleCursorAtFirstSampleInDecodeOrder(),
                 track,
                 generator,
@@ -95,6 +102,7 @@ impl Movie {
         // SAFETY: cursors stay within their track, and a step tells how far it
         // went.
         unsafe {
+            let pts_ns = pts_ns.saturating_sub(self.offset_ns);
             let time = CMTime::new(pts_ns, 1_000_000_000);
             self.cursor = self.track.makeSampleCursorWithPresentationTimeStamp(time);
             let Some(cursor) = &self.cursor else {
@@ -135,7 +143,9 @@ impl Movie {
                 .map_err(|_| MediaError::Corrupt)?;
             let sample = Sample {
                 buffer: buffer.into(),
-                pts_ns: nanoseconds(cursor.presentationTimeStamp()).ok_or(MediaError::Corrupt)?,
+                pts_ns: nanoseconds(cursor.presentationTimeStamp())
+                    .and_then(|pts_ns| pts_ns.checked_add(self.offset_ns))
+                    .ok_or(MediaError::Corrupt)?,
                 key: is_key(cursor),
             };
             if cursor.stepInDecodeOrderByCount(1) != 1 {
@@ -143,6 +153,35 @@ impl Movie {
             }
             Ok(Some(sample))
         }
+    }
+}
+
+/// The shift from sample times to playback times and the end of the first edit.
+///
+/// Nearly every file has one: encoders that reorder frames start at a later time
+/// and shift it back, and trimming a clip only moves its edges. Further edits,
+/// as in a slow-motion clip, are not followed.
+unsafe fn edit(track: &AVAssetTrack) -> (i64, Option<i64>) {
+    // SAFETY: the track is valid.
+    unsafe {
+        #[expect(deprecated, reason = "its replacement is asynchronous")]
+        let segments = track.segments();
+        let segment = segments
+            .to_vec()
+            .into_iter()
+            .find(|segment| !segment.isEmpty());
+        let Some(mapping) = segment.map(|segment| segment.timeMapping()) else {
+            return (0, None);
+        };
+        let (media, shown) = (nanoseconds(mapping.source.start), mapping.target);
+        let start = nanoseconds(shown.start);
+        let offset = start
+            .zip(media)
+            .and_then(|(start, media)| start.checked_sub(media));
+        let end = start
+            .zip(nanoseconds(shown.duration))
+            .and_then(|(start, length)| start.checked_add(length));
+        (offset.unwrap_or(0), end)
     }
 }
 

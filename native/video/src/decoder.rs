@@ -4,7 +4,7 @@ use std::{
     ffi::c_void,
     mem,
     ptr::{self, NonNull},
-    sync::{Mutex, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
 };
 
 use objc2_core_foundation::{
@@ -21,7 +21,7 @@ use objc2_core_video::{
 };
 use objc2_video_toolbox::*;
 
-use crate::{MediaError, movie::nanoseconds, source::Sample};
+use crate::{MediaError, source::Sample};
 
 /// A decoded frame. Its surface belongs to the decoder's pool and returns there
 /// when the last reference is dropped.
@@ -34,23 +34,48 @@ pub struct Frame {
 // decoder does not write to a buffer that is still referenced.
 unsafe impl Send for Frame {}
 
+/// Samples that VideoToolbox works on at once. More of them do not make the media
+/// engine faster and each holds a surface.
+pub const IN_FLIGHT: usize = 4;
+
 #[derive(Default)]
-struct Output {
+struct State {
     frames: Vec<Frame>,
     error: Option<i32>,
+    /// Samples without a callback yet.
+    pending: usize,
+}
+
+#[derive(Default)]
+struct Output {
+    state: Mutex<State>,
+    finished: Condvar,
+}
+
+/// The layout of decoded frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// What the decoder produces: 4:2:0 in two planes, with 8 or 10 bits, in the
+    /// range of the source.
+    Native,
+    /// 8 bits in full range, the only layout that GPUI draws. The matrix stays that
+    /// of the source, which GPUI does not know.
+    FullRange,
 }
 
 pub struct Decoder {
     session: CFRetained<VTDecompressionSession>,
     // The callback holds a pointer to it, so it stays in place.
-    output: Box<Mutex<Output>>,
+    output: Box<Output>,
 }
 
 impl Decoder {
-    /// Frames keep the layout that the decoder produces: 4:2:0 in two planes, with
-    /// 8 or 10 bits, in the range of the source.
-    pub fn new(format: &CMFormatDescription, full_range: bool) -> Result<Self, MediaError> {
-        let output = Box::<Mutex<Output>>::default();
+    pub fn new(
+        format: &CMFormatDescription,
+        full_range: bool,
+        layout: Layout,
+    ) -> Result<Self, MediaError> {
+        let output = Box::<Output>::default();
         let callback = VTDecompressionOutputCallbackRecord {
             decompressionOutputCallback: Some(decoded),
             decompressionOutputRefCon: (&raw const *output).cast_mut().cast(),
@@ -64,7 +89,14 @@ impl Decoder {
         if full_range {
             formats.rotate_left(2);
         }
-        let formats = formats.map(|format| CFNumber::new_i64(format.into()));
+        let formats = match layout {
+            Layout::Native => &formats[..],
+            Layout::FullRange => &[kCVPixelFormatType_420YpCbCr8BiPlanarFullRange],
+        };
+        let formats: Vec<_> = formats
+            .iter()
+            .map(|format| CFNumber::new_i64((*format).into()))
+            .collect();
         let formats = CFArray::from_retained_objects(&formats);
         let surface = CFDictionary::<CFString, CFType>::empty();
         let mut session = ptr::null_mut();
@@ -101,21 +133,39 @@ impl Decoder {
         })
     }
 
-    /// Queues a sample. With `skip`, it is decoded for the frames that refer to it
+    /// Queues a sample, after waiting while [`IN_FLIGHT`] others are not finished. With `skip`, it is decoded for the frames that refer to it
     /// but no picture comes out.
     pub fn decode(&self, sample: &Sample, skip: bool) -> Result<(), MediaError> {
+        let mut state = self.lock();
+        while state.pending >= IN_FLIGHT {
+            state = self
+                .output
+                .finished
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.pending += 1;
+        drop(state);
         let mut flags = VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression;
         if skip {
             flags |= VTDecodeFrameFlags::Frame_DoNotOutputFrame;
         }
-        // SAFETY: the sample is complete, and no per-frame context is passed.
+        // The time inside the sample does not know about edits.
+        let context = ptr::without_provenance_mut(sample.pts_ns as usize);
+        // SAFETY: the sample is complete, and the context is a number and no
+        // pointer.
         let status = unsafe {
             self.session
-                .decode_frame(&sample.buffer, flags, ptr::null_mut(), ptr::null_mut())
+                .decode_frame(&sample.buffer, flags, context, ptr::null_mut())
         };
         match status {
             0 => Ok(()),
-            _ => Err(failure(status)),
+            _ => {
+                // No callback follows.
+                let mut state = self.lock();
+                state.pending = state.pending.saturating_sub(1);
+                Err(failure(status))
+            }
         }
     }
 
@@ -161,8 +211,9 @@ impl Decoder {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Output> {
-        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, State> {
+        let state = self.output.state.lock();
+        state.unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -190,21 +241,25 @@ fn failure(status: i32) -> MediaError {
 /// Called on a thread of VideoToolbox, once for each sample.
 unsafe extern "C-unwind" fn decoded(
     output: *mut c_void,
-    _: *mut c_void,
+    pts_ns: *mut c_void,
     status: i32,
     _: VTDecodeInfoFlags,
     image: *mut CVImageBuffer,
-    pts: CMTime,
+    _: CMTime,
     _: CMTime,
 ) {
     // SAFETY: `Decoder` keeps the output alive until callbacks have ended.
-    let output = unsafe { &*output.cast::<Mutex<Output>>() };
-    let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+    let output = unsafe { &*output.cast::<Output>() };
+    let mut state = output.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.pending = state.pending.saturating_sub(1);
     if status != 0 {
-        output.error.get_or_insert(status);
-    } else if let (Some(image), Some(pts_ns)) = (NonNull::new(image), nanoseconds(pts)) {
+        state.error.get_or_insert(status);
+    } else if let Some(image) = NonNull::new(image) {
         // SAFETY: the image is valid during the call and retained beyond it.
         let buffer = unsafe { CFRetained::retain(image) };
-        output.frames.push(Frame { pts_ns, buffer });
+        let pts_ns = pts_ns.addr() as i64;
+        state.frames.push(Frame { pts_ns, buffer });
     }
+    // Under the lock, so that the decoder is still there.
+    output.finished.notify_one();
 }

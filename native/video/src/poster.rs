@@ -11,7 +11,7 @@ use objc2_core_video::{
 use crate::{
     MediaError, Pixels, Probe,
     convert::{self, Converter},
-    decoder::Decoder,
+    decoder::{Decoder, Layout},
     proceed,
     source::{Source, turned},
 };
@@ -43,17 +43,17 @@ pub fn choose(
     cancelled: &AtomicBool,
 ) -> Result<Pixels, MediaError> {
     let stop = || proceed(cancelled).is_err();
-    let decoder = Decoder::new(&source.format, probe.color.full_range)?;
+    let decoder = Decoder::new(&source.format, probe.color.full_range, Layout::Native)?;
     let converter = Converter::new(probe.color)?;
     let upright = fit(probe.width, probe.height, max_pixel);
     let (width, height) = turned(upright, probe.rotation);
     let target = convert::buffer(width, height, kCVPixelFormatType_32BGRA)?;
 
     let mut best: Option<(u32, Vec<u8>)> = None;
-    let mut consider = |frame: &CVPixelBuffer| {
+    let mut consider = |frame: &CVPixelBuffer, shown: bool| {
         converter.run(frame, &target)?;
         let picture = read(&target, probe.rotation)?;
-        let interest = interest(&picture);
+        let interest = if shown { interest(&picture) } else { 0 };
         if best.as_ref().is_none_or(|(most, _)| interest > *most) {
             best = Some((interest, picture));
         }
@@ -79,7 +79,7 @@ pub fn choose(
             decoder.decode(&sample, false)?;
             decoder.wait()?;
             match decoder.take().pop() {
-                Some(frame) => consider(&frame.buffer),
+                Some(frame) => consider(&frame.buffer, source.shows(frame.pts_ns)),
                 None => Ok(false),
             }
         })();
@@ -104,7 +104,7 @@ pub fn choose(
                 decoder.decode(&sample, false)?;
                 decoder.wait()?;
                 for frame in decoder.take() {
-                    if consider(&frame.buffer)? {
+                    if consider(&frame.buffer, source.shows(frame.pts_ns))? {
                         return Ok(());
                     }
                 }

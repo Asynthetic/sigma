@@ -32,6 +32,8 @@ pub type Stop<'a> = &'a dyn Fn() -> bool;
 pub struct Sample {
     pub buffer: CFRetained<CMSampleBuffer>,
     pub pts_ns: i64,
+    /// Decoding can start here.
+    #[cfg_attr(not(test), expect(dead_code, reason = "readers seek to keyframes"))]
     pub key: bool,
 }
 
@@ -44,6 +46,7 @@ pub struct Source {
     coded: (u32, u32),
     pub rotation: u16,
     pub duration: Option<Duration>,
+    end_ns: Option<i64>,
     pub frame_rate: Option<f64>,
 }
 
@@ -80,6 +83,7 @@ impl Source {
                     coded: dimensions(&format)?,
                     rotation: movie.rotation,
                     duration: movie.duration,
+                    end_ns: movie.end_ns,
                     frame_rate: movie.frame_rate,
                     format,
                     reader: Reader::Movie(movie),
@@ -111,6 +115,7 @@ impl Source {
                     coded,
                     rotation: track.rotation,
                     duration: reader.duration_ns.map(Duration::from_nanos),
+                    end_ns: None,
                     frame_rate: track.frame_ns.map(|ns| 1e9 / ns as f64),
                     format,
                     reader: Reader::Matroska(Box::new(reader)),
@@ -160,6 +165,11 @@ impl Source {
                 None => Ok(None),
             },
         }
+    }
+
+    /// Whether a frame is shown at all, or only there for others to refer to.
+    pub fn shows(&self, pts_ns: i64) -> bool {
+        pts_ns >= 0 && self.end_ns.is_none_or(|end| pts_ns < end)
     }
 
     /// Bytes read so far, known only for our own reader.
@@ -403,5 +413,48 @@ fn color(format: &CMFormatDescription, container: [u64; 3]) -> Color {
                 .and_then(|value| value.as_i64())
                 .is_some_and(|value| value != 0),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(name: &str) -> Source {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+        Source::open(format!("{folder}{name}").as_ref()).unwrap()
+    }
+
+    /// Time in milliseconds and whether it is a keyframe, in decoding order.
+    fn samples(source: &mut Source) -> Vec<(i64, bool)> {
+        std::iter::from_fn(|| source.next(&|| false).unwrap())
+            .map(|sample| ((sample.pts_ns + 500_000) / 1_000_000, sample.key))
+            .collect()
+    }
+
+    #[test]
+    fn both_containers_give_the_same_samples_at_the_same_times() {
+        let expected = samples(&mut open("h264.mkv"));
+        assert_eq!(expected.len(), 48);
+        let mut times: Vec<i64> = expected.iter().map(|sample| sample.0).collect();
+        assert!(!times.is_sorted(), "the fixture has frames out of order");
+        times.sort();
+        assert_eq!(times[..3], [0, 42, 83]);
+        for name in ["h264.mp4", "h264.mov"] {
+            assert_eq!(samples(&mut open(name)), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn both_containers_seek_to_the_keyframe_before() {
+        for name in ["h264.mkv", "live.mkv", "h264.mp4", "h264.mov"] {
+            let mut source = open(name);
+            for (target, expected) in [(1_990, 1_500), (499, 0), (500, 500), (0, 0), (9_000, 1_500)]
+            {
+                source.seek(target * 1_000_000, &|| false).unwrap();
+                let first = samples(&mut source)[0];
+                assert_eq!(first, (expected, true), "{name} {target}");
+            }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use std::ptr::{self, NonNull};
 
-use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_video::*;
 use objc2_video_toolbox::*;
 
@@ -120,32 +120,123 @@ fn names(color: Color) -> [Option<&'static CFString>; 3] {
     }
 }
 
+/// Turns frames upright, which GPUI cannot do while it draws them.
+pub struct Turner(CFRetained<VTPixelRotationSession>);
+
+impl Turner {
+    /// `rotation` is clockwise and one of 90, 180 and 270.
+    pub fn new(rotation: u16) -> Result<Self, MediaError> {
+        let mut session = ptr::null_mut();
+        // SAFETY: the output pointer is writable, a successful call hands over one
+        // reference, and the key and values belong together.
+        unsafe {
+            let status = VTPixelRotationSession::create(None, NonNull::from(&mut session));
+            let session = NonNull::new(session)
+                .filter(|_| status == 0)
+                .map(|session| CFRetained::from_raw(session))
+                .ok_or(MediaError::Unsupported)?;
+            let turn = match rotation {
+                90 => kVTRotation_CW90,
+                180 => kVTRotation_180,
+                _ => kVTRotation_CCW90,
+            };
+            let key = kVTPixelRotationPropertyKey_Rotation;
+            VTSessionSetProperty(session.as_ref(), key, Some(turn));
+            Ok(Self(session))
+        }
+    }
+
+    pub fn run(&self, frame: &CVPixelBuffer, target: &CVPixelBuffer) -> Result<(), MediaError> {
+        // SAFETY: both buffers are valid, and nobody else uses the target yet.
+        match unsafe { self.0.rotate_image(frame, target) } {
+            0 => Ok(()),
+            _ => Err(MediaError::Corrupt),
+        }
+    }
+}
+
+impl Drop for Turner {
+    fn drop(&mut self) {
+        // SAFETY: the session is valid and not used afterwards.
+        unsafe { self.0.invalidate() }
+    }
+}
+
 /// A new buffer in shared memory.
 pub fn buffer(
     width: u32,
     height: u32,
     format: u32,
 ) -> Result<CFRetained<CVPixelBuffer>, MediaError> {
-    let surface = CFDictionary::<CFString, CFType>::empty();
-    let mut buffer = ptr::null_mut();
-    // SAFETY: the attribute has the documented type, the output pointer is
-    // writable, and a successful call hands over one reference.
-    unsafe {
-        let attributes = CFDictionary::<CFString, CFType>::from_slices(
-            &[kCVPixelBufferIOSurfacePropertiesKey],
-            &[surface.as_ref()],
-        );
-        let status = CVPixelBufferCreate(
-            None,
-            width as usize,
-            height as usize,
-            format,
-            Some(attributes.as_opaque()),
-            NonNull::from(&mut buffer),
-        );
-        NonNull::new(buffer)
-            .filter(|_| status == 0)
-            .map(|buffer| CFRetained::from_raw(buffer))
-            .ok_or(MediaError::TooLarge)
+    // The pool goes, and the buffer stays.
+    Pool::new(width, height, format)?
+        .take(1)?
+        .ok_or(MediaError::TooLarge)
+}
+
+/// Reuses buffers in shared memory. One returns to the pool when its last
+/// reference is gone, which includes those of the GPU.
+pub struct Pool(CFRetained<CVPixelBufferPool>);
+
+impl Pool {
+    pub fn new(width: u32, height: u32, format: u32) -> Result<Self, MediaError> {
+        let surface = CFDictionary::<CFString, CFType>::empty();
+        let number = |value: u32| CFNumber::new_i64(value.into());
+        let (width, height, format) = (number(width), number(height), number(format));
+        let mut pool = ptr::null_mut();
+        // SAFETY: the attributes have the documented types, the output pointer is
+        // writable, and a successful call hands over one reference.
+        unsafe {
+            let attributes = CFDictionary::<CFString, CFType>::from_slices(
+                &[
+                    kCVPixelBufferWidthKey,
+                    kCVPixelBufferHeightKey,
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    kCVPixelBufferMetalCompatibilityKey,
+                ],
+                &[
+                    width.as_ref(),
+                    height.as_ref(),
+                    format.as_ref(),
+                    surface.as_ref(),
+                    CFBoolean::new(true),
+                ],
+            );
+            let status = CVPixelBufferPool::create(
+                None,
+                None,
+                Some(attributes.as_opaque()),
+                NonNull::from(&mut pool),
+            );
+            NonNull::new(pool)
+                .filter(|_| status == 0)
+                .map(|pool| Self(CFRetained::from_raw(pool)))
+                .ok_or(MediaError::TooLarge)
+        }
+    }
+
+    /// `None` while `limit` buffers are in use.
+    pub fn take(&self, limit: usize) -> Result<Option<CFRetained<CVPixelBuffer>>, MediaError> {
+        let limit = CFNumber::new_i64(limit as i64);
+        let mut buffer = ptr::null_mut();
+        // SAFETY: as in `new`.
+        unsafe {
+            let attributes = CFDictionary::<CFString, CFType>::from_slices(
+                &[kCVPixelBufferPoolAllocationThresholdKey],
+                &[limit.as_ref()],
+            );
+            let status = CVPixelBufferPool::create_pixel_buffer_with_aux_attributes(
+                None,
+                &self.0,
+                Some(attributes.as_opaque()),
+                NonNull::from(&mut buffer),
+            );
+            match (NonNull::new(buffer), status) {
+                (Some(buffer), 0) => Ok(Some(CFRetained::from_raw(buffer))),
+                (_, kCVReturnWouldExceedAllocationThreshold) => Ok(None),
+                _ => Err(MediaError::TooLarge),
+            }
+        }
     }
 }
