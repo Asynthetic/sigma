@@ -81,7 +81,14 @@ pub fn run() -> ExitCode {
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| WorkspaceView::new(directory, window, cx)),
+            move |window, cx| {
+                #[cfg(feature = "workloads")]
+                let (directory, objects) = crate::workload::arguments(directory);
+                let view = cx.new(|cx| WorkspaceView::new(directory, window, cx));
+                #[cfg(feature = "workloads")]
+                crate::workload::start(&view, objects, window, cx);
+                view
+            },
         );
         cx.spawn(async move |cx| match result.await {
             Ok(_) => window_opened.set(true),

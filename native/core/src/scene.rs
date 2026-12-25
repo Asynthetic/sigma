@@ -4,7 +4,7 @@ use crate::geometry::{Point, Rect};
 
 /// A session-local identity for one placement on the canvas. The payload refers
 /// to whatever is placed, so several objects can show the same asset. A
-/// [`Scene`] never reuses an ID, and IDs ascend in paint order.
+/// [`Scene`] never reuses an ID, and IDs ascend in order of insertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(usize);
 
@@ -15,7 +15,8 @@ pub struct Object<T> {
     pub payload: T,
 }
 
-/// Objects in paint order, which is the order they were inserted.
+/// Objects in the order they were inserted, which is also how they are painted,
+/// except that objects raised later come last.
 ///
 /// Every query is a linear scan. `native/core/examples/baseline.rs` compares it
 /// with a grid index; `docs/visual-manager/BENCHMARKS.md` records why it stays.
@@ -24,6 +25,10 @@ pub struct Scene<T> {
     /// ID of `objects[0]`. Advances on `clear` so that IDs are never reused.
     first_id: usize,
     objects: Vec<Object<T>>,
+    /// Objects painted after all others, from back to front.
+    raised: Vec<ObjectId>,
+    /// Whether `objects[index]` is in `raised`. Empty while nothing is.
+    is_raised: Vec<bool>,
 }
 
 impl<T> Default for Scene<T> {
@@ -31,6 +36,8 @@ impl<T> Default for Scene<T> {
         Self {
             first_id: 0,
             objects: Vec::new(),
+            raised: Vec::new(),
+            is_raised: Vec::new(),
         }
     }
 }
@@ -48,20 +55,25 @@ impl<T> Scene<T> {
     }
 
     pub fn get(&self, id: ObjectId) -> Option<&Object<T>> {
-        self.objects.get(id.0.checked_sub(self.first_id)?)
+        self.objects.get(self.index(id)?)
+    }
+
+    /// Position of an object in [`Scene::objects`].
+    pub fn index(&self, id: ObjectId) -> Option<usize> {
+        let index = id.0.checked_sub(self.first_id)?;
+        (index < self.objects.len()).then_some(index)
     }
 
     /// Replaces an object's bounds unless the ID is stale or the bounds invalid.
     pub fn set_bounds(&mut self, id: ObjectId, bounds: Rect) {
-        let index = id.0.checked_sub(self.first_id);
         if bounds.is_valid()
-            && let Some(object) = index.and_then(|index| self.objects.get_mut(index))
+            && let Some(index) = self.index(id)
         {
-            object.bounds = bounds;
+            self.objects[index].bounds = bounds;
         }
     }
 
-    /// All objects in paint order.
+    /// All objects in the order they were inserted.
     pub fn objects(&self) -> &[Object<T>] {
         &self.objects
     }
@@ -70,19 +82,58 @@ impl<T> Scene<T> {
     pub fn clear(&mut self) {
         self.first_id += self.objects.len();
         self.objects = Vec::new();
+        self.set_raised(Vec::new());
+    }
+
+    /// Paints the selected objects in front of all others, in their current order.
+    pub fn raise(&mut self, selection: &Selection) {
+        let raised = self.raised.iter().copied();
+        let (moving, mut order): (Vec<_>, Vec<_>) = raised.partition(|&id| selection.contains(id));
+        let first = selection.ids().iter().copied();
+        order.extend(first.filter(|&id| !self.is_raised(id)));
+        order.extend(moving);
+        self.set_raised(order);
+    }
+
+    /// The objects painted last, from back to front.
+    pub fn raised(&self) -> &[ObjectId] {
+        &self.raised
+    }
+
+    /// Restores an earlier value of [`Scene::raised`].
+    pub fn set_raised(&mut self, mut order: Vec<ObjectId>) {
+        self.is_raised.clear();
+        if !order.is_empty() {
+            self.is_raised.resize(self.objects.len(), false);
+        }
+        order.retain(|&id| {
+            let index = self.index(id);
+            index.is_some_and(|index| !std::mem::replace(&mut self.is_raised[index], true))
+        });
+        self.raised = order;
+    }
+
+    fn is_raised(&self, id: ObjectId) -> bool {
+        self.index(id)
+            .and_then(|index| self.is_raised.get(index))
+            .is_some_and(|&raised| raised)
+    }
+
+    fn paint_order(&self) -> impl DoubleEndedIterator<Item = &Object<T>> {
+        let rest = self.objects.iter();
+        rest.filter(|object| self.raised.is_empty() || !self.is_raised(object.id))
+            .chain(self.raised.iter().filter_map(|&id| self.get(id)))
     }
 
     /// Objects that overlap an area of the world, in paint order.
     pub fn visible(&self, area: Rect) -> impl DoubleEndedIterator<Item = &Object<T>> {
-        self.objects
-            .iter()
+        self.paint_order()
             .filter(move |object| object.bounds.intersects(area))
     }
 
     /// The topmost object at a point.
     pub fn hit_test(&self, point: Point) -> Option<ObjectId> {
-        self.objects
-            .iter()
+        self.paint_order()
             .rev()
             .find(|object| object.bounds.contains(point))
             .map(|object| object.id)
@@ -104,7 +155,7 @@ impl<T> Scene<T> {
     }
 }
 
-/// A set of objects, kept in paint order.
+/// A set of objects, kept in order of insertion.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection(Vec<ObjectId>);
 
@@ -201,6 +252,28 @@ mod tests {
         scene.set_bounds(current, Rect::new(0., 0., 0., 10.));
         assert_eq!(scene.get(current).unwrap().bounds, bounds);
         assert_eq!(scene.bounds_of([stale]), None);
+    }
+
+    #[test]
+    fn raised_objects_are_painted_and_hit_last_first() {
+        let mut scene = Scene::default();
+        let area = Rect::new(0., 0., 10., 10.);
+        let [a, b, c, d] = [(); 4].map(|()| scene.insert(area, ()));
+        let select = |ids: &[ObjectId]| ids.iter().copied().collect::<Selection>();
+        let order = |scene: &Scene<_>| scene.visible(area).map(|o| o.id).collect::<Vec<_>>();
+        scene.raise(&select(&[a]));
+        assert_eq!(order(&scene), [b, c, d, a]);
+        let before = scene.raised().to_vec();
+        scene.raise(&select(&[a, c]));
+        assert_eq!(order(&scene), [b, d, c, a]);
+        assert_eq!(scene.hit_test(Point { x: 5., y: 5. }), Some(a));
+        // Later arrivals go behind what was raised.
+        let e = scene.insert(area, ());
+        assert_eq!(order(&scene), [b, d, e, c, a]);
+        scene.set_raised(before);
+        assert_eq!(order(&scene), [b, c, d, e, a]);
+        scene.clear();
+        assert!(scene.raised().is_empty());
     }
 
     #[test]

@@ -70,10 +70,14 @@ impl Plan {
         plan.drawn.reserve(drawn);
         let mut covered = (drawn < plan.visible).then(|| Coverage::new(camera, viewport));
         let mut selected_covered = None;
-        let mut selected_ids = selection.ids().iter().copied().peekable();
+        let mut is_selected = vec![false; scene.objects().len()];
+        for index in selection.ids().iter().filter_map(|&id| scene.index(id)) {
+            is_selected[index] = true;
+        }
         for object in scene.visible(area) {
-            while selected_ids.next_if(|&id| id < object.id).is_some() {}
-            let selected = selected_ids.next_if_eq(&object.id).is_some();
+            let selected = scene
+                .index(object.id)
+                .is_some_and(|index| is_selected[index]);
             let bounds = camera.project(object.bounds);
             if side(object.bounds) >= detail {
                 if skip == 0 {

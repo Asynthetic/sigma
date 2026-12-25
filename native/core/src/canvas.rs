@@ -120,6 +120,7 @@ enum Gesture {
     Moving {
         from: Point,
         originals: Vec<(ObjectId, Rect)>,
+        raised: Vec<ObjectId>,
         before: Selection,
     },
     Resizing {
@@ -249,10 +250,14 @@ impl Canvas {
                 self.selection = before;
             }
             Gesture::Moving {
-                originals, before, ..
+                originals,
+                raised,
+                before,
+                ..
             } => {
                 self.selection = before;
                 restore(scene, &originals);
+                scene.set_raised(raised);
             }
             Gesture::Resizing { originals, .. } => restore(scene, &originals),
         }
@@ -381,7 +386,7 @@ impl Canvas {
     }
 
     /// Turns a press into the drag that its target calls for.
-    fn begin_drag<T>(&mut self, scene: &Scene<T>) {
+    fn begin_drag<T>(&mut self, scene: &mut Scene<T>) {
         let Gesture::Pressed {
             from,
             target,
@@ -397,7 +402,7 @@ impl Canvas {
         {
             self.selection.toggle(id);
         }
-        let originals = || {
+        let originals = |scene: &Scene<T>| {
             let selected = self.selection.ids().iter();
             selected
                 .filter_map(|&id| Some((id, scene.get(id)?.bounds)))
@@ -413,16 +418,21 @@ impl Canvas {
                 },
                 before,
             },
-            Target::Object(_) => Gesture::Moving {
-                from,
-                originals: originals(),
-                before,
-            },
+            Target::Object(_) => {
+                let raised = scene.raised().to_vec();
+                scene.raise(&self.selection);
+                Gesture::Moving {
+                    from,
+                    originals: originals(scene),
+                    raised,
+                    before,
+                }
+            }
             Target::Corner(corner, frame) => Gesture::Resizing {
                 from,
                 corner,
                 frame,
-                originals: originals(),
+                originals: originals(scene),
             },
         };
     }

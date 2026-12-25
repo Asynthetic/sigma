@@ -7,6 +7,10 @@ publish = false
 license = "Apache-2.0"
 repository = "https://github.com/Asynthetic/visual-manager"
 
+[features]
+# Runs a scripted, measured session instead of the app. Never enable in a release.
+workloads = ["gpui/profiler"]
+
 [dependencies]
 visual-manager-core = { path = "core" }
 

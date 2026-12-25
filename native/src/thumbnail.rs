@@ -21,6 +21,7 @@ const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest side of a preview, for a full slot on a Retina display.
 const PREVIEW_SIDE: u32 = 320;
 
+#[derive(Clone)]
 pub struct Preview {
     pub image: Arc<RenderImage>,
     /// Width divided by height of the source, which the preview only rounds.

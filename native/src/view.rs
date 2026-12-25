@@ -325,6 +325,35 @@ impl WorkspaceView {
         }
     }
 
+    /// Fills the workspace without a filesystem. Every image stands for many objects.
+    #[cfg(feature = "workloads")]
+    pub fn synthesize(&mut self, objects: usize, images: &[Preview]) {
+        use visual_manager_core::{discovery::Batch, identity::Observation};
+        let empty = PathBuf::from("/var/empty");
+        let generation = self.discovery.start(empty, LIMITS).expect("a reader");
+        self.discovery.stop();
+        self.workspace.begin(generation);
+        let observation = |index| Observation {
+            locator: Locator::new(format!("/synthetic/{index:06}.jpg").into()),
+            file_key: None,
+        };
+        let added = self.workspace.apply(Batch {
+            generation,
+            observations: (0..objects).map(observation).collect(),
+            progress: Progress::default(),
+            flushed_at: std::time::Instant::now(),
+            end: Some(ScanEnd::Exhausted),
+        });
+        let added = added.expect("the current generation").into_iter();
+        if !images.is_empty() {
+            let resource = |asset| self.workspace.catalog().resource(asset).expect("added");
+            let previews = added.zip(images.iter().cycle());
+            let previews = previews.map(|(asset, image)| (resource(asset), image.clone()));
+            let previews = previews.collect();
+            self.show(previews);
+        }
+    }
+
     pub fn preview(&self, object: ObjectId) -> Option<&Arc<RenderImage>> {
         let asset = self.workspace.scene().get(object)?.payload;
         let resource = self.workspace.catalog().resource(asset)?;
@@ -574,9 +603,14 @@ impl Render for WorkspaceView {
 }
 
 fn summary(progress: &Progress) -> String {
+    let plural = |count: usize, noun: &str| match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{count} {noun}s"),
+    };
     let mut text = format!(
-        "{} files in {} folders",
-        progress.files, progress.directories
+        "{} in {}",
+        plural(progress.files, "file"),
+        plural(progress.directories, "folder")
     );
     for (count, label) in [
         (progress.skipped_links, "links skipped"),
@@ -773,7 +807,7 @@ mod tests {
         assert_eq!(tiles(&view, cx), MANY);
         let status = view.read_with(cx, |view, _| view.status());
         assert!(
-            status.ends_with(&format!("{MANY} files in 1 folders")),
+            status.ends_with(&format!("{MANY} files in 1 folder")),
             "{status}"
         );
     }

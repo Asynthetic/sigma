@@ -10,6 +10,8 @@ mod thumbnail;
 mod trace;
 #[cfg(target_os = "macos")]
 mod view;
+#[cfg(all(target_os = "macos", feature = "workloads"))]
+mod workload;
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
