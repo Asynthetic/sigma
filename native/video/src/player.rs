@@ -18,8 +18,19 @@
 //!   The converted ones belong to a pool of the player. The queue, the presenter,
 //!   GPUI's scenes and Metal hold references, and the last one gives a surface
 //!   back. Nothing writes to a surface that somebody still holds.
+//! - **Failures** end a generation, after the frames in front of them. The next
+//!   seek clears them and tries again, unless the file could not be opened.
 //! - **Closing** is dropping the player. It never waits. The decoding thread ends
 //!   after the call it is in and releases the session and both pools.
+//!
+//! # Known limits
+//!
+//! - Four frames are held back to sort them by time. A stream that reorders over
+//!   more loses those that come out too late, which [`Stats::unordered`] counts.
+//! - A decompression session that the system has invalidated is not replaced. All
+//!   samples fail then, also after a seek, until the file is opened again.
+//! - VideoToolbox takes the primaries of PAL and NTSC for those of BT.709, and
+//!   only posters correct that. Saturated colors of such videos differ from them.
 
 use std::{
     collections::VecDeque,
@@ -44,7 +55,7 @@ use crate::{
     decoder::{Decoder, Frame, Layout},
     poster::fit,
     reading,
-    source::{Crop, Source, turned},
+    source::{Crop, Sample, Source, turned},
 };
 
 /// Frames decoded ahead: 100 ms at 60 frames per second hides a slow frame.
@@ -54,10 +65,12 @@ pub const QUEUE: usize = 6;
 pub const SURFACES: usize = QUEUE + 4;
 /// Frames held back to sort them by time. Encoders reorder over two or three.
 const REORDER: usize = 4;
+/// Samples read ahead on the way to a target, to see which frames nobody will see.
+const AHEAD: usize = 4;
 /// Behind by more than this, the clock is set back instead of dropping frames
 /// until the decoder has caught up.
 const STALL: Duration = Duration::from_millis(500);
-/// Frames that fail in a row before playback ends.
+/// Frames that fail in a row before a generation ends.
 const MAX_FAILURES: u32 = 60;
 const CLOSED: u64 = u64::MAX;
 
@@ -239,7 +252,11 @@ impl Player {
         state.generation += 1;
         state.target_ns = i64::try_from(to.as_nanos()).unwrap_or(i64::MAX);
         state.queue.clear();
-        state.ended = false;
+        // Without a probe, opening failed, and nothing will change that.
+        if state.failure.is_none() || state.probe.is_some() {
+            state.failure = None;
+            state.ended = false;
+        }
         self.shared
             .generation
             .store(state.generation, Ordering::Relaxed);
@@ -281,11 +298,14 @@ impl Player {
             None
         }?;
         state.stats.shown += 1;
+        // A video can start later than the target, and then the clock does, too.
         if let Clock::Waiting(target) = self.clock {
             self.clock = Clock::Running {
                 from: target.max(next.time),
                 since: now,
             };
+        } else if let Clock::Paused(target) = self.clock {
+            self.clock = Clock::Paused(target.max(next.time));
         } else if self.is_playing() && position.saturating_sub(next.time) > STALL {
             state.stats.stalls += 1;
             self.clock = Clock::Running {
@@ -322,6 +342,8 @@ impl Player {
         self.shared.lock().probe
     }
 
+    /// Why nothing more is shown until the next seek, or at all if the file could
+    /// not be opened. Frames from before the failure may still be queued.
     pub fn failure(&self) -> Option<MediaError> {
         self.shared.lock().failure
     }
@@ -398,18 +420,17 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
         source: &mut source,
         decoder,
         finisher,
-        interval_ns: (1e9 / probe.frame_rate.unwrap_or(24.0).clamp(1.0, 1000.0)) as i64,
         generation: 0,
         target_ns: 0,
     };
     loop {
         let result = run.generation();
-        match result {
-            Ok(()) | Err(MediaError::Cancelled) => {}
-            Err(error) => return Err(error),
+        let mut state = shared.lock();
+        if state.generation == run.generation && result != Err(MediaError::Cancelled) {
+            state.failure = result.err();
+            state.ended = true;
         }
         // Wait for a seek or the end.
-        let mut state = shared.lock();
         while state.generation == run.generation {
             state = shared
                 .wake
@@ -429,70 +450,106 @@ struct Run<'a> {
     source: &'a mut Source,
     decoder: Decoder,
     finisher: Option<Finisher>,
-    interval_ns: i64,
     generation: u64,
     target_ns: i64,
 }
 
 impl Run<'_> {
-    /// Decodes from the target to the end of the file, or until it is outdated.
+    /// Decodes from the target to the end, or until it is outdated.
     fn generation(&mut self) -> Result<(), MediaError> {
+        // The frame that is shown at the target can start before the video does. A
+        // target beyond the end means the last frame.
+        let last = self.source.end_ns.map_or(i64::MAX, |end| end - 1);
+        self.target_ns = self.target_ns.min(last).max(self.source.start_ns);
+        let (mut queued, mut result) = self.pass(true)?;
+        if !queued {
+            // The frame that was to be shown is damaged. An earlier one may do.
+            (queued, result) = self.pass(false)?;
+        }
+        match queued {
+            true => result,
+            false => result.and(Err(MediaError::Corrupt)),
+        }
+    }
+
+    /// Queues the frames from the target on. Returns whether there were any, and
+    /// what ended it before the end. With `hurry`, frames on the way that nobody
+    /// will see give no picture.
+    fn pass(&mut self, hurry: bool) -> Result<(bool, Result<(), MediaError>), MediaError> {
         let shared = self.shared;
         let generation = self.generation;
         let stop = || shared.outdated(generation);
         // Leftovers of the previous generation.
-        let _ = self.decoder.wait();
-        let stale = self.decoder.take().len() as u64;
+        let stale = self.decoder.restart() as u64;
         shared.lock().stats.stale += stale;
 
         self.source.seek(self.target_ns, &stop)?;
         let mut order = Order::default();
         let mut start = None;
+        let mut ahead: VecDeque<Sample> = VecDeque::new();
+        let (mut arrived, mut read_all) = (false, false);
         // The last frame before the target, which is shown if the next one is
         // after it.
         let mut before: Option<Frame> = None;
-        let (mut latest, mut queued) = (0, false);
-        let mut failures = 0;
+        let mut queued = false;
+        let mut result = Ok(());
         loop {
-            if stop() {
-                return Err(MediaError::Cancelled);
+            while !read_all && ahead.len() < if arrived { 1 } else { AHEAD } {
+                if stop() {
+                    return Err(MediaError::Cancelled);
+                }
+                // AVFoundation autoreleases, and a film is a long time to keep that.
+                match autoreleasepool(|_| self.source.next(&stop)) {
+                    Ok(Some(sample)) => {
+                        // Shown before the keyframe but decoded after it. It may
+                        // refer to frames before the keyframe, and nobody asked
+                        // for it.
+                        if sample.pts_ns >= *start.get_or_insert(sample.pts_ns) {
+                            arrived |= sample.pts_ns >= self.target_ns;
+                            ahead.push_back(sample);
+                        }
+                    }
+                    Ok(None) => read_all = true,
+                    Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+                    Err(error) => {
+                        // What was read so far is still good.
+                        result = Err(error);
+                        read_all = true;
+                    }
+                }
             }
-            // AVFoundation autoreleases, and a film is a long time to keep that.
-            let sample = autoreleasepool(|_| self.source.next(&stop))?;
+            let sample = ahead.pop_front();
             let done = sample.is_none();
             if let Some(sample) = sample {
-                let first = *start.get_or_insert(sample.pts_ns);
-                if sample.pts_ns < first {
-                    // Shown before the keyframe but decoded after it. It may refer
-                    // to frames before the keyframe, and nobody asked for it.
-                    continue;
-                }
-                latest = latest.max(sample.pts_ns);
-                let skip = sample.pts_ns.saturating_add(2 * self.interval_ns) < self.target_ns;
-                match self.decoder.decode(&sample, skip) {
-                    Ok(()) => failures = 0,
-                    Err(MediaError::Unsupported) => return Err(MediaError::Unsupported),
-                    Err(_) => failures += 1,
+                let at = sample.pts_ns;
+                // Another one takes its place before the target is reached.
+                let replaced = |later: &Sample| (at + 1..=self.target_ns).contains(&later.pts_ns);
+                let behind = self.source.end_ns.is_some_and(|end| at >= end);
+                let skip = hurry && (behind || ahead.iter().any(replaced));
+                if let Err(MediaError::Unsupported) = self.decoder.decode(&sample, skip) {
+                    return Err(MediaError::Unsupported);
                 }
                 let mut state = shared.lock();
                 state.stats.skipped += u64::from(skip);
                 state.stats.read_bytes = self.source.read_bytes();
                 drop(state);
-                if first == sample.pts_ns && first >= self.target_ns {
+                if start == Some(at) && at >= self.target_ns {
                     // Nothing precedes this one, so it is shown without waiting for
                     // others to compare it with.
                     let _ = self.decoder.wait();
                     order.at_once = true;
                 }
+            } else if let Err(error) = self.decoder.wait()
+                && !queued
+            {
+                result = result.and(Err(error));
             }
-            if done && self.decoder.wait().is_err() {
-                failures += 1;
-            }
-            if failures > 0 {
-                shared.lock().stats.failed += 1;
-                if failures > MAX_FAILURES {
-                    return Err(MediaError::Corrupt);
-                }
+            let failures = self.decoder.failures();
+            shared.lock().stats.failed += failures.count;
+            if failures.in_a_row > MAX_FAILURES {
+                result = Err(MediaError::Corrupt);
+                read_all = true;
+                ahead.clear();
             }
             for frame in self.decoder.take() {
                 shared.lock().stats.decoded += 1;
@@ -501,7 +558,7 @@ impl Run<'_> {
                 }
             }
             while let Some(frame) = order.pop(done) {
-                if !self.source.shows(frame.pts_ns) {
+                if self.source.end_ns.is_some_and(|end| frame.pts_ns >= end) {
                     continue;
                 }
                 if frame.pts_ns < self.target_ns {
@@ -517,18 +574,12 @@ impl Run<'_> {
                 queued = true;
             }
             if done {
-                // A seek beyond the end shows the last frame.
+                // Nothing follows, so the frame before the target stays.
                 if let Some(last) = before.take() {
                     self.show(last)?;
-                } else if !queued && latest < self.target_ns {
-                    self.target_ns = latest;
-                    return self.generation();
+                    queued = true;
                 }
-                let mut state = shared.lock();
-                if state.generation == generation {
-                    state.ended = true;
-                }
-                return Ok(());
+                return Ok((queued, result));
             }
         }
     }
@@ -573,7 +624,8 @@ impl Run<'_> {
         match surface {
             Some(surface) if state.generation == self.generation => {
                 state.queue.push_back(Picture {
-                    time: Duration::from_nanos(frame.pts_ns.max(0) as u64),
+                    // The first one can start before the video does.
+                    time: Duration::from_nanos(frame.pts_ns.max(self.source.start_ns).max(0) as u64),
                     generation: self.generation,
                     surface,
                 });

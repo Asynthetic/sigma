@@ -281,6 +281,158 @@ fn failures_reach_the_presenter() {
     }
 }
 
+/// Plays to the end with a clock that never outruns the decoder, and returns the
+/// times of the frames.
+fn play_through(player: &mut Player, start: Instant) -> Vec<Duration> {
+    player.play(start);
+    let mut times = vec![first(player, start).time];
+    let mut now = start;
+    while !player.has_ended() {
+        settle(player);
+        now += 8 * MS;
+        times.extend(player.advance(now).map(|picture| picture.time));
+        assert!(now < start + 60_000 * MS, "nothing moves after {times:?}");
+    }
+    times
+}
+
+#[test]
+fn a_seek_into_a_long_frame_shows_that_frame() {
+    // The last red frame starts at 0.97 seconds and the next one at 10.
+    for name in ["hold.mp4", "hold.mkv"] {
+        for playing in [false, true] {
+            let mut player = open(name);
+            let now = Instant::now();
+            if playing {
+                player.play(now);
+            }
+            first(&mut player, now);
+            player.seek(5_000 * MS);
+            let time = first(&mut player, now).time;
+            assert!(time.abs_diff(967 * MS) < MS, "{name}: {time:?}");
+            assert_eq!(player.position(now), 5_000 * MS);
+        }
+    }
+}
+
+#[test]
+fn a_clip_cut_inside_a_long_frame_begins_with_that_frame() {
+    let red = [[198, 35, 35]; 4];
+    // The green frames start after five seconds, or not before the end.
+    for (name, frames) in [("hold-part.mp4", 31), ("hold-still.mp4", 1)] {
+        let mut player = open(name);
+        let start = Instant::now();
+        let picture = first(&mut player, start);
+        assert_eq!(picture.time, Duration::ZERO, "{name}");
+        let found = quarters(&picture);
+        let mut levels = found.iter().flatten().zip(red.iter().flatten());
+        assert!(levels.all(|(a, b)| a.abs_diff(*b) <= 5), "{found:?}");
+        player.seek(Duration::ZERO);
+        let times = play_through(&mut player, start);
+        assert_eq!((times.len(), times[0]), (frames, Duration::ZERO), "{name}");
+    }
+}
+
+#[test]
+fn a_seek_beyond_the_end_of_a_cut_clip_shows_its_last_frame() {
+    let mut player = open("cut-end.mp4");
+    let now = Instant::now();
+    first(&mut player, now);
+    for target in [470, 500, 1_100, 60_000] {
+        player.seek(target * MS);
+        let time = first(&mut player, now).time;
+        assert!(time.abs_diff(458 * MS) < MS, "{target}: {time:?}");
+        wait("the end", || player.has_ended());
+        assert_eq!(player.failure(), None);
+    }
+}
+
+#[test]
+fn nothing_is_decoded_after_the_end_of_a_cut_clip() {
+    let mut player = open("cut-end.mp4");
+    let times = play_through(&mut player, Instant::now());
+    assert_eq!(times.len(), 12);
+    assert!(times.is_sorted_by(|a, b| a < b), "{times:?}");
+    let stats = player.stats();
+    assert!(stats.decoded + stats.skipped <= 14, "{stats:?}");
+}
+
+#[test]
+fn a_video_of_which_nothing_can_be_decoded_fails() {
+    let mut player = open("spoiled.mp4");
+    for _ in 0..2 {
+        wait("a failure", || player.failure().is_some());
+        assert_eq!(player.failure(), Some(MediaError::Corrupt));
+        assert!(player.has_ended());
+        assert!(player.advance(Instant::now()).is_none());
+        // Another place is tried, and the same happens there.
+        player.seek(1_000 * MS);
+    }
+}
+
+#[test]
+fn a_file_that_starts_late_moves_as_soon_as_it_is_played() {
+    for (name, begin) in [("late.mkv", 10_000), ("late.mp4", 1_000)] {
+        let mut player = open(name);
+        let start = Instant::now();
+        // The first frame is there before anybody presses play.
+        assert_eq!(first(&mut player, start).time, begin * MS, "{name}");
+        assert_eq!(player.position(start), begin * MS);
+        settle(&player);
+        player.play(start);
+        let next = player.advance(start + 50 * MS).unwrap().time;
+        assert!(next.abs_diff((begin + 42) * MS) < MS, "{name}: {next:?}");
+    }
+}
+
+#[test]
+fn a_recording_that_ends_in_zeros_or_within_a_frame_plays_to_its_end() {
+    let whole = std::fs::read(fixture("live.mkv")).unwrap();
+    let zeros = [&whole[..], &[0; 4096]].concat();
+    for (bytes, frames) in [(&zeros[..], 48), (&whole[..whole.len() - 3], 47)] {
+        let copy = Copy::with("interrupted.mkv", bytes);
+        let mut player = Player::open(copy.0.clone(), Options::default());
+        let start = Instant::now();
+        assert_eq!(play_through(&mut player, start).len(), frames);
+        assert_eq!(player.failure(), None);
+        player.seek(200 * MS);
+        let time = first(&mut player, start).time;
+        assert!(time.abs_diff(167 * MS) < MS, "{time:?}");
+        player.seek(60_000 * MS);
+        assert!(first(&mut player, start).time > 1_900 * MS);
+    }
+}
+
+#[test]
+fn damage_in_the_middle_shows_what_is_before_and_a_seek_goes_on() {
+    let mut bytes = std::fs::read(fixture("h264.mkv")).unwrap();
+    // No element starts like this.
+    let blocks: Vec<usize> = (40..bytes.len() - 6)
+        .filter(|at| match bytes[*at..at + 4] {
+            // Sizes of one and of two bytes, and then the track.
+            [0xA3, 0x80..=0xFF, 0x81, _] | [0xA3, 0x40..0x80, _, 0x81] => true,
+            _ => false,
+        })
+        .collect();
+    assert_eq!(blocks.len(), 48);
+    bytes[blocks[30]] = 0;
+    let copy = Copy::with("damaged.mkv", &bytes);
+    let mut player = Player::open(copy.0.clone(), Options::default());
+    let start = Instant::now();
+    player.play(start);
+    let (mut shown, mut now) = (0, start);
+    wait("the end", || {
+        now += MS;
+        shown += usize::from(player.advance(now).is_some());
+        player.has_ended()
+    });
+    assert_eq!(shown, 30);
+    assert_eq!(player.failure(), Some(MediaError::Corrupt));
+    player.seek(500 * MS);
+    assert_eq!(player.failure(), None);
+    assert_eq!(first(&mut player, now).time, 500 * MS);
+}
+
 #[test]
 fn closing_ends_the_thread_whatever_it_is_doing() {
     for delay in [0, 1, 3, 10, 40, 100] {
