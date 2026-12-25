@@ -40,6 +40,7 @@ pub fn run(job: &Job, path: &Path) -> Outcome<Image> {
         Work::Probe => {
             media::probe(path, &job.cancelled).map(|probe| Outcome::Probed(source(&probe)))
         }
+        Work::Load(_) => Ok(Outcome::Missing),
         Work::Decode(side) => media::decode(path, side, &job.cancelled).map(|pixels| {
             let fingerprint = pixels.fingerprint;
             decoded(pixels.width, pixels.height, pixels.bgra, fingerprint)

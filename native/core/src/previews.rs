@@ -25,12 +25,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::identity::{AssetId, Fingerprint};
+use crate::{
+    cache::{LARGEST_SIDE, OVERVIEW_SIDE},
+    identity::{AssetId, Fingerprint},
+};
 
 /// Longest side in pixels of a preview at each tier. Doubling keeps the decoded
-/// size within twice the size on screen. Images above the last tier are shown
-/// magnified when zoomed in further.
-pub const TIERS: [u32; 7] = [64, 128, 256, 512, 1024, 2048, 4096];
+/// size within twice the size on screen. The first ones are for overviews of
+/// thousands of images. Images above the last tier are shown magnified when
+/// zoomed in further.
+pub const TIERS: [u32; 9] = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096];
 const TOP: usize = TIERS.len() - 1;
 
 /// One dispatch in this many takes whatever has waited longest instead of what
@@ -101,6 +105,19 @@ pub enum Failure {
 #[derive(Debug)]
 pub enum Outcome<T> {
     Probed(Source),
+    /// A probe that found what an earlier session stored about this revision of
+    /// the file, with the stored preview that suits [`Job::side`] best. `side` is
+    /// the tier of that preview.
+    Found {
+        source: Source,
+        side: u32,
+        bytes: u64,
+        preview: T,
+    },
+    /// A probe found the revision named by [`Job::source`].
+    Unchanged,
+    /// Nothing usable was stored, so the file itself has to be decoded.
+    Missing,
     Decoded {
         fingerprint: Fingerprint,
         bytes: u64,
@@ -116,6 +133,8 @@ pub struct JobId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Work {
     Probe,
+    /// Read a stored preview of this tier. Cheap compared to decoding.
+    Load(u32),
     /// Decode with the longest side at most this many pixels.
     Decode(u32),
 }
@@ -125,6 +144,10 @@ pub struct Job {
     pub id: JobId,
     pub asset: AssetId,
     pub work: Work,
+    /// Longest side of the tier that is wanted.
+    pub side: u32,
+    /// What is known about the file so far.
+    pub source: Option<Source>,
     /// Set when the result is no longer wanted.
     pub cancelled: Arc<AtomicBool>,
 }
@@ -133,6 +156,11 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub probes: u64,
+    /// Probes answered by what was stored on disk.
+    pub found: u64,
+    /// Attempts to read a stored preview, and those that had to decode instead.
+    pub loads: u64,
+    pub missing: u64,
     pub decodes: u64,
     pub cancelled: u64,
     /// Results discarded because the file or the folder had changed.
@@ -189,6 +217,8 @@ struct Entry<T> {
     attempts: u8,
     job: Option<JobId>,
     want: Want,
+    /// One bit for each tier that is probably on disk for this revision.
+    stored: u16,
     held: Vec<Held<T>>,
 }
 
@@ -201,6 +231,7 @@ impl<T> Entry<T> {
             attempts: 0,
             job: None,
             want: Want::default(),
+            stored: 0,
             held: Vec::new(),
         }
     }
@@ -245,7 +276,13 @@ impl<T> Entry<T> {
         if self.checked < check || (self.source.is_none() && self.failure.is_none()) {
             return Some(Work::Probe);
         }
-        (self.failure.is_none() && !self.has(tier)).then_some(Work::Decode(TIERS[tier]))
+        if self.failure.is_some() || self.has(tier) {
+            return None;
+        }
+        Some(match self.stored & bit(tier) {
+            0 => Work::Decode(TIERS[tier]),
+            _ => Work::Load(TIERS[tier]),
+        })
     }
 
     fn working_bytes(&self, work: Work) -> u64 {
@@ -253,23 +290,36 @@ impl<T> Entry<T> {
             (Work::Decode(side), Some(source)) => {
                 u64::from(source.decode_mib[tier_for(side.into())]) << 20
             }
+            // The entry as it is on disk, and its pixels.
+            (Work::Load(side), _) => 2 * self.bytes(tier_for(side.into())),
             _ => 0,
         }
     }
 
-    /// Lower runs first: what the user selected, then anything without a
-    /// preview, then sharper previews, then files to check, then guesses.
+    /// Whether nothing is held that comes close to what a tier would show.
+    fn is_blank(&self, side: u32) -> bool {
+        let best = self.held.last().map_or(0, |held| TIERS[held.tier]);
+        best * 4 <= side
+    }
+
+    /// Lower runs first: what the user selected, then anything without a usable
+    /// preview, then sharper previews, then files to check, then guesses. What is
+    /// on disk goes before what has to be decoded.
     fn rank(&self, work: Work) -> Rank {
+        let selected = self.want.selected;
         let class = match work {
-            _ if !self.want.visible => 5,
+            _ if !self.want.visible => 7,
             Work::Probe if self.source.is_none() => 0,
-            Work::Probe => 4,
-            Work::Decode(_) if self.held.is_empty() => 1,
-            Work::Decode(_) => 3,
-        };
-        let class = match class {
-            1 | 3 if self.want.selected => class - 1,
-            _ => class,
+            Work::Probe => 6,
+            Work::Load(side) | Work::Decode(side) => {
+                let decode = u8::from(matches!(work, Work::Decode(_)));
+                match (self.is_blank(side), selected) {
+                    (true, true) => 0,
+                    (true, false) => 1 + decode,
+                    (false, true) => 3,
+                    (false, false) => 4 + decode,
+                }
+            }
         };
         (class, self.attempts, self.want.distance)
     }
@@ -281,6 +331,16 @@ type Rank = (u8, u8, f64);
 fn compare(a: Rank, b: Rank) -> std::cmp::Ordering {
     let order = (a.0, a.1).cmp(&(b.0, b.1));
     order.then(a.2.total_cmp(&b.2))
+}
+
+/// The bit of [`Entry::stored`] for a tier.
+fn bit(tier: usize) -> u16 {
+    1 << tier
+}
+
+/// Bits of all tiers up to this side.
+fn bits_to(side: u32) -> u16 {
+    bit(tier_for(side.into()) + 1) - 1
 }
 
 /// The smallest tier with at least this many pixels.
@@ -581,7 +641,7 @@ impl<T> Previews<T> {
                     (_, None) => false,
                     (Work::Probe, _) => true,
                     // Any preview is better than none.
-                    (Work::Decode(side), Some(tier)) => {
+                    (Work::Load(side) | Work::Decode(side), Some(tier)) => {
                         side == TIERS[tier] || entry.held.is_empty()
                     }
                 };
@@ -612,7 +672,10 @@ impl<T> Previews<T> {
             }
             (asset, work) = self.take_fitting()?;
         }
-        let working_bytes = self.entries[&asset].working_bytes(work);
+        let entry = &self.entries[&asset];
+        let working_bytes = entry.working_bytes(work);
+        let source = entry.source;
+        let side = entry.want.tier.map_or(0, |tier| TIERS[tier]);
 
         self.dispatches += 1;
         let id = JobId(self.dispatches);
@@ -632,12 +695,15 @@ impl<T> Previews<T> {
         );
         match work {
             Work::Probe => self.stats.probes += 1,
+            Work::Load(_) => self.stats.loads += 1,
             Work::Decode(_) => self.stats.decodes += 1,
         }
         Some(Job {
             id,
             asset,
             work,
+            side,
+            source,
             cancelled,
         })
     }
@@ -669,7 +735,31 @@ impl<T> Previews<T> {
         }
         match outcome {
             Outcome::Cancelled => return false,
-            Outcome::Probed(source) => {
+            Outcome::Missing => {
+                if let Work::Load(side) = job.work {
+                    entry.stored &= match side <= OVERVIEW_SIDE {
+                        true => !bits_to(OVERVIEW_SIDE),
+                        false => !bit(tier_for(side.into())),
+                    };
+                }
+                self.stats.missing += 1;
+                self.relist(job.asset);
+                return false;
+            }
+            Outcome::Probed(_) | Outcome::Found { .. } | Outcome::Unchanged => {
+                let (source, preview) = match outcome {
+                    Outcome::Probed(source) => (Some(source), None),
+                    Outcome::Found {
+                        source,
+                        side,
+                        bytes,
+                        preview,
+                    } => (Some(source), Some((side, bytes, preview))),
+                    _ => (entry.source, None),
+                };
+                let Some(source) = source else {
+                    return false;
+                };
                 if entry.checked < job.check {
                     // Attempts otherwise include those to decode, which would
                     // never end if each successful probe reset them.
@@ -677,7 +767,19 @@ impl<T> Previews<T> {
                 }
                 entry.checked = job.check;
                 entry.failure = None;
-                if entry.source.replace(source) == Some(source) {
+                let known = entry.source.replace(source);
+                if known.is_none_or(|known| known.fingerprint != source.fingerprint) {
+                    entry.stored = 0;
+                }
+                if let Some((side, bytes, preview)) = preview {
+                    // Larger ones may be stored as well.
+                    entry.stored = bits_to(LARGEST_SIDE);
+                    let tier = tier_for(side.into()).min(entry.top());
+                    if !entry.has(tier) {
+                        self.hold(job.asset, tier, source.fingerprint, bytes, preview);
+                    }
+                    self.stats.found += 1;
+                } else if known == Some(source) {
                     // The last check of the screen makes room for reading ahead.
                     let visible = entry.want.visible;
                     return visible && self.is_settled();
@@ -688,7 +790,7 @@ impl<T> Previews<T> {
                 bytes,
                 preview,
             } => {
-                let Work::Decode(side) = job.work else {
+                let (Work::Load(side) | Work::Decode(side)) = job.work else {
                     return false;
                 };
                 entry.attempts = 0;
@@ -697,27 +799,14 @@ impl<T> Previews<T> {
                     entry.source = None;
                 }
                 let tier = tier_for(side.into());
-                let (held, stats) = (&mut entry.held, &mut self.stats);
-                held.retain(|held| {
-                    let keep = held.fingerprint == fingerprint && held.tier != tier;
-                    if !keep {
-                        stats.held -= 1;
-                        stats.held_bytes -= held.bytes;
+                if matches!(job.work, Work::Decode(_)) {
+                    // The overview is made from any preview.
+                    entry.stored |= bits_to(OVERVIEW_SIDE);
+                    if side <= LARGEST_SIDE {
+                        entry.stored |= bit(tier);
                     }
-                    keep
-                });
-                held.push(Held {
-                    tier,
-                    fingerprint,
-                    bytes,
-                    preview,
-                    painted: self.frame,
-                    uploaded: false,
-                });
-                held.sort_unstable_by_key(|held| held.tier);
-                stats.held += 1;
-                stats.held_bytes += bytes;
-                self.evict();
+                }
+                self.hold(job.asset, tier, fingerprint, bytes, preview);
             }
             Outcome::Failed(failure) => {
                 entry.attempts += 1;
@@ -751,6 +840,32 @@ impl<T> Previews<T> {
         }
         self.relist(job.asset);
         self.entries[&job.asset].want.frame == self.frame
+    }
+
+    /// Keeps a preview, in place of any of the same tier or another revision.
+    fn hold(&mut self, asset: AssetId, tier: usize, fingerprint: Fingerprint, bytes: u64, new: T) {
+        let held = &mut self.entries.get_mut(&asset).expect("known").held;
+        let stats = &mut self.stats;
+        held.retain(|held| {
+            let keep = held.fingerprint == fingerprint && held.tier != tier;
+            if !keep {
+                stats.held -= 1;
+                stats.held_bytes -= held.bytes;
+            }
+            keep
+        });
+        held.push(Held {
+            tier,
+            fingerprint,
+            bytes,
+            preview: new,
+            painted: self.frame,
+            uploaded: false,
+        });
+        held.sort_unstable_by_key(|held| held.tier);
+        stats.held += 1;
+        stats.held_bytes += bytes;
+        self.evict();
     }
 
     /// Releases previews until the budget holds, least useful first.
@@ -974,7 +1089,7 @@ mod tests {
             width: 3000,
             height: 2000,
             fingerprint: fingerprint(revision),
-            decode_mib: [1, 1, 1, 2, 8, 32, 96],
+            decode_mib: [1, 1, 1, 1, 1, 2, 8, 32, 96],
         }
     }
 
@@ -992,7 +1107,7 @@ mod tests {
     fn read(job: &Job, revision: u64) -> Outcome<Image> {
         match job.work {
             Work::Probe => Outcome::Probed(source(revision)),
-            Work::Decode(side) => Outcome::Decoded {
+            Work::Load(side) | Work::Decode(side) => Outcome::Decoded {
                 fingerprint: fingerprint(revision),
                 bytes: u64::from(side) * u64::from(side) * 2 / 3 * 4,
                 preview: Image { revision, side },
@@ -1318,7 +1433,7 @@ mod tests {
         };
         // The last one needs more memory than there is, so it runs alone.
         let huge = |asset| Source {
-            decode_mib: [if asset == ids[399] { 96 } else { 1 }; 7],
+            decode_mib: [if asset == ids[399] { 96 } else { 1 }; TIERS.len()],
             ..source(1)
         };
         let mut previews = Previews::<Image>::new(limits);
@@ -1327,7 +1442,7 @@ mod tests {
             let job = previews.dispatch().unwrap();
             let outcome = match job.work {
                 Work::Probe => Outcome::Probed(huge(job.asset)),
-                Work::Decode(_) => Outcome::Cancelled,
+                _ => Outcome::Cancelled,
             };
             previews.complete(job.id, outcome);
         }
@@ -1399,7 +1514,7 @@ mod tests {
                 while let Some(job) = previews.dispatch() {
                     let outcome = match job.work {
                         Work::Probe => read(&job, 1),
-                        Work::Decode(_) => Outcome::Failed(failure),
+                        _ => Outcome::Failed(failure),
                     };
                     previews.complete(job.id, outcome);
                     assert!(previews.stats().decodes <= 3 * round, "retried forever");

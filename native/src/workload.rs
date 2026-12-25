@@ -349,7 +349,7 @@ pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
         modified_ns: 0,
         changed_ns: 0,
     };
-    let Work::Decode(side) = job.work else {
+    let (Work::Load(side) | Work::Decode(side)) = job.work else {
         return Outcome::Probed(Source {
             width: 6000,
             height: 4000,

@@ -1,6 +1,7 @@
 //! Read-only filesystem discovery, asset identity and a presentation-independent
 //! spatial workspace.
 
+pub mod cache;
 pub mod canvas;
 pub mod density;
 pub mod discovery;
