@@ -25,6 +25,42 @@ native/target/release/visual-manager-native "$smoke_root/missing"
 native/target/release/visual-manager-native "$smoke_root"
 ```
 
+## Image browsing
+
+Generate a folder of 1,000 mixed images. The copies are APFS clones, so they take about 100 MB.
+
+```sh
+library="$(mktemp -d /tmp/vm-library.XXXXXX)/images"
+cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --example library -- "$library" 1000
+native/target/release/visual-manager-native "$library"
+```
+
+1. Images should appear within half a second, nearest to the center first. Scroll steadily: new images should already be there. Scroll fast: placeholders fill in shortly after you stop.
+2. Press **Cmd+1**. All images should fill in within about seven seconds while panning and zooming stay smooth.
+3. Zoom into one image. It should become sharp in steps, without going blank.
+4. Press **Shift+Cmd+D**, select an image and compare what it has with what it wants.
+5. Files that cannot be shown name the reason, such as `JPG · damaged`.
+6. Edit an image in another app and return. The new version should replace the old one without a gap.
+7. Quit while images are loading. The process should exit at once with status 0.
+
+Remove the folder with `rm -rf "$(dirname "$library")"`.
+
+## Evaluation with a real library
+
+Everything so far used generated images. This is the operator's check before VM-04. The app opens files read-only and writes nothing. Results stay on your machine: do not add names or screenshots of private photos to the repository.
+
+1. Open a folder you know with a few hundred photos, then your largest one. Note the number of files and how long the first screen takes.
+2. Scroll and zoom with the trackpad for a few minutes, as you would when choosing photos. Look for stutter, blank images that stay, and pictures that are too soft for their size.
+3. Check portrait photos from a phone, wide-gamut photos, panoramas and screenshots. Compare rotation, proportions and color with Preview. Colors are converted to sRGB, so very saturated ones may look duller.
+4. Look for files labelled **no preview** or **damaged** that other apps open. RAW and video files have no preview yet.
+5. Press **Cmd+1** to see everything. Large folders fill in slowly, about 180 files per second with the generated ones. Decide whether that needs a cache on disk.
+6. Watch **Memory** in Activity Monitor. Up to about 700 MB was measured with generated files. Note anything above 1.5 GB, or growth when you open folders repeatedly.
+7. If you use an external or network volume, open a folder there and disconnect it while images load. The app should stay responsive.
+8. Edit a photo elsewhere and return to the window. It should update.
+9. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
+
+Report what is wrong, slow or missing, with the file type and size.
+
 ## Folder ingestion
 
 Create a mixed folder and a large one, then open the large one.
@@ -43,7 +79,7 @@ VISUAL_MANAGER_TRACE=1 native/target/release/visual-manager-native "$smoke_root/
 ```
 
 1. During the first two seconds the status bar should count up from `Reading large`. Pan, zoom and drag an object while it does. Nothing should jump, and the object should stay where it was dropped.
-2. Press **Cmd+O**, or use **File → Open Folder…**, and choose `mixed`. The large folder's objects should disappear. The status bar should end at `mixed · 3 files in 3 folders · 1 skipped link · 1 unreadable (locked: permission denied)`, with previews on `inner.png` and `valid.png` only.
+2. Press **Cmd+O**, or use **File → Open Folder…**, and choose `mixed`. The large folder's objects should disappear. The status bar should end at `mixed · 3 files in 3 folders · 1 skipped link · 1 unreadable (locked: permission denied)`, with previews on `inner.png` and `valid.png` only, and `PNG · no preview` on `broken.png`.
 3. Open the picker again and cancel. Nothing should change.
 4. Open `large` and choose another folder before it finishes. No object from `large` may appear afterwards.
 5. Relaunch on `large` and quit within a second. The process should exit at once with status 0.
@@ -61,6 +97,20 @@ native/scripts/measure-discovery.sh 1000
 native/scripts/measure-discovery.sh 10000
 native/scripts/measure-discovery.sh 100000
 ```
+
+## VM-03 record
+
+2026-12-24, same machine, release binary in a temporary app bundle, generated images only. Input was synthetic.
+
+| Step | Result |
+| --- | --- |
+| 1,000 files opened: JPEG, PNG, TIFF, HEIC, one with a rotation tag | Shown with correct proportions |
+| **Fit All** | Everything filled in |
+| Damaged, empty and unsupported files | Placeholders name the reason |
+| Quit about 0.4 s after launch, while loading | Exited with status 0 within 0.3 s |
+| **View > Show Diagnostics** with an image selected | Named the preview it had and the one it wanted. The shortcut did not work: it was **Option+Cmd+D**, which macOS uses to hide the Dock. It is now **Shift+Cmd+D**. |
+| Dark and light appearance | Both readable |
+| Replacing, editing and deleting files | Covered by headless tests with real files |
 
 ## VM-02 record
 

@@ -40,20 +40,7 @@ pub fn run() -> ExitCode {
         cx.on_action(|_: &Quit, cx| cx.quit());
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-w", CloseWindow, None),
-            KeyBinding::new("cmd-o", OpenFolder, None),
-            KeyBinding::new("cmd-a", SelectAll, None),
-            KeyBinding::new("escape", Cancel, None),
-            KeyBinding::new("cmd-=", ZoomIn, None),
-            KeyBinding::new("cmd-+", ZoomIn, None),
-            KeyBinding::new("cmd--", ZoomOut, None),
-            KeyBinding::new("cmd-0", ActualSize, None),
-            KeyBinding::new("cmd-1", FitAll, None),
-            KeyBinding::new("cmd-2", FitSelection, None),
-            KeyBinding::new("cmd-alt-d", ToggleDiagnostics, None),
-        ]);
+        cx.bind_keys(key_bindings());
         cx.set_menus([
             Menu::new("Visual Manager").items([MenuItem::action("Quit Visual Manager", Quit)]),
             Menu::new("File").items([
@@ -113,4 +100,23 @@ pub fn run() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
+/// hides the Dock.
+pub fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-o", OpenFolder, None),
+        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new("escape", Cancel, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ActualSize, None),
+        KeyBinding::new("cmd-1", FitAll, None),
+        KeyBinding::new("cmd-2", FitSelection, None),
+        KeyBinding::new("cmd-shift-d", ToggleDiagnostics, None),
+    ]
 }

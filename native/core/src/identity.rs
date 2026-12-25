@@ -6,7 +6,7 @@
 //! - [`crate::scene::ObjectId`]: one placement on the canvas, which refers to an asset.
 //! - [`Locator`]: where the asset was observed, as a lossless native path.
 //! - [`FileKey`]: the platform's optional identity for the file behind a locator.
-//! - [`MediaResourceId`]: data derived from one revision of an asset's file.
+//! - [`Fingerprint`]: one revision of the file's contents.
 
 use std::{
     borrow::Cow,
@@ -95,26 +95,23 @@ pub struct Observation {
     pub file_key: Option<FileKey>,
 }
 
-/// Identifies data derived from an asset, such as a decoded preview. It is
-/// current only while [`Catalog::resource`] returns it. The owner of the
-/// derived data releases it when the revision or the asset goes away.
+/// Identifies one revision of a file without reading its contents.
+///
+/// A rewrite that keeps the size within the volume's timestamp resolution goes
+/// unnoticed. APFS stores nanoseconds, FAT volumes up to two seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MediaResourceId {
-    asset: AssetId,
-    revision: u32,
-}
-
-impl MediaResourceId {
-    pub fn asset(self) -> AssetId {
-        self.asset
-    }
+pub struct Fingerprint {
+    pub volume: u64,
+    pub file: u64,
+    pub size: u64,
+    pub modified_ns: i128,
+    pub changed_ns: i128,
 }
 
 #[derive(Debug)]
 pub struct Asset {
     pub locator: Locator,
     pub file_key: Option<FileKey>,
-    revision: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +166,6 @@ impl Catalog {
                 return Reconciled::Repeated(id);
             };
             self.by_file.remove(&(previous, id));
-            self.assets[index].revision += 1;
             return Reconciled::Replaced(id);
         }
 
@@ -179,11 +175,7 @@ impl Catalog {
         if let Some(key) = file_key {
             self.by_file.insert((key, id));
         }
-        self.assets.push(Asset {
-            locator,
-            file_key,
-            revision: 0,
-        });
+        self.assets.push(Asset { locator, file_key });
         Reconciled::New { id, same_file_as }
     }
 
@@ -215,14 +207,6 @@ impl Catalog {
 
     pub fn get(&self, id: AssetId) -> Option<&Asset> {
         self.assets.get(self.index(id)?)
-    }
-
-    /// The identity of data derived from the asset's current file.
-    pub fn resource(&self, id: AssetId) -> Option<MediaResourceId> {
-        self.get(id).map(|asset| MediaResourceId {
-            asset: id,
-            revision: asset.revision,
-        })
     }
 
     pub fn len(&self) -> usize {
@@ -269,24 +253,20 @@ mod tests {
     fn repeated_observations_keep_one_asset_even_when_metadata_comes_and_goes() {
         let mut catalog = Catalog::default();
         let id = new_id(catalog.observe(seen("/a", None)));
-        let resource = catalog.resource(id);
         for file in [None, Some(7), Some(7), None, Some(7)] {
             assert_eq!(catalog.observe(seen("/a", file)), Reconciled::Repeated(id));
         }
         assert_eq!(catalog.len(), 1);
-        assert_eq!(catalog.resource(id), resource);
     }
 
     #[test]
-    fn replacing_the_file_behind_a_locator_keeps_the_asset_and_expires_its_resource() {
+    fn replacing_the_file_behind_a_locator_keeps_the_asset() {
         let mut catalog = Catalog::default();
         let id = new_id(catalog.observe(seen("/a", Some(1))));
-        let before = catalog.resource(id);
         assert_eq!(
             catalog.observe(seen("/a", Some(2))),
             Reconciled::Replaced(id)
         );
-        assert_ne!(catalog.resource(id), before);
         let old = FileKey { volume: 1, file: 1 };
         assert_eq!(catalog.assets_for_file(old).count(), 0);
     }
@@ -374,7 +354,7 @@ mod tests {
         let current = new_id(catalog.observe(seen("/a", None)));
         assert_ne!(stale, current);
         assert!(catalog.get(stale).is_none());
-        assert!(catalog.resource(stale).is_none());
+        assert!(catalog.get(stale).is_none());
         assert!(catalog.get(current).is_some());
     }
 

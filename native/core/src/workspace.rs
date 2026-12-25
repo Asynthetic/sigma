@@ -35,14 +35,21 @@ impl Default for Workspace {
 }
 
 impl Workspace {
-    /// Replaces the contents for a newly opened directory. Object, asset and
-    /// resource IDs from before stay invalid, and only batches from
+    /// Replaces the contents for a newly opened directory. Object and asset IDs
+    /// from before stay invalid, and only batches from
     /// `generation` are accepted from here on.
     pub fn begin(&mut self, generation: Generation) {
-        self.scene.clear();
-        self.catalog.clear();
+        self.close();
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
+    }
+
+    /// Empties the workspace. IDs stay invalid, and every batch is ignored.
+    pub fn close(&mut self) {
+        self.scene.clear();
+        self.catalog.clear();
+        self.generation = None;
+        self.ingestion = Ingestion::None;
     }
 
     /// Appends one object per newly observed locator and returns the new assets.

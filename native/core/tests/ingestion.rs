@@ -400,6 +400,10 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     ));
     assert!(workspace.apply(late).is_none(), "after the end");
 
+    workspace.close();
+    assert!(workspace.scene().objects().is_empty());
+    assert!(matches!(workspace.ingestion(), Ingestion::None));
+
     let current = discovery.start(second.0.clone(), LIMITS).unwrap();
     workspace.begin(current);
     assert!(workspace.scene().get(id).is_none());

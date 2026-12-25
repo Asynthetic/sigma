@@ -17,8 +17,8 @@ visual-manager-core = { path = "core" }
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = "=0.3.0"
 gpui_platform_macos = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
-libc = "0.2"
+image = { version = "=0.25.10", default-features = false }
+visual-manager-media = { path = "media" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }
