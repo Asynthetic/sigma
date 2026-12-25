@@ -29,8 +29,8 @@
 //!   more loses those that come out too late, which [`Stats::unordered`] counts.
 //! - A decompression session that the system has invalidated is not replaced. All
 //!   samples fail then, also after a seek, until the file is opened again.
-//! - VideoToolbox takes the primaries of PAL and NTSC for those of BT.709, and
-//!   only posters correct that. Saturated colors of such videos differ from them.
+//! - The primaries of PAL and NTSC are taken for those of BT.709, and only posters
+//!   correct that. Saturated colors of such videos differ from them.
 
 use std::{
     collections::VecDeque,
