@@ -1415,6 +1415,193 @@ mod tests {
         assert_eq!(previews.stats().held_bytes, 0);
     }
 
+    fn found(revision: u64, side: u32) -> Outcome<Image> {
+        Outcome::Found {
+            source: source(revision),
+            side,
+            bytes: 1_000,
+            preview: Image { revision, side },
+        }
+    }
+
+    #[test]
+    fn a_known_file_is_shown_from_disk_and_decoded_only_when_that_fails() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 500.0)]);
+        let probe = previews.dispatch().unwrap();
+        assert_eq!(
+            (probe.work, probe.side, probe.source),
+            (Work::Probe, 512, None)
+        );
+        assert!(previews.complete(probe.id, found(1, 128)));
+        assert_eq!(previews.source(id), Some(&source(1)));
+        assert_eq!(previews.paint(id, 500.0).unwrap().side, 128, "at once");
+
+        let load = previews.dispatch().unwrap();
+        assert_eq!(load.work, Work::Load(512));
+        assert!(!previews.complete(load.id, Outcome::Missing));
+        let decode = previews.dispatch().unwrap();
+        assert_eq!(decode.work, Work::Decode(512));
+        previews.complete(decode.id, read(&decode, 1));
+        assert!(previews.is_settled());
+
+        // What has been decoded is on disk, up to the largest size stored.
+        previews.want([visible(id, 60.0)]);
+        assert_eq!(settle(&mut previews, 1), [(id, Work::Load(64))]);
+        previews.want([visible(id, 1000.0)]);
+        assert_eq!(settle(&mut previews, 1), [(id, Work::Decode(1024))]);
+        let stats = previews.stats();
+        assert_eq!((stats.found, stats.loads, stats.missing), (1, 2, 1));
+
+        // The overview is stored as a whole, so it is also missing as a whole.
+        previews.want([visible(id, 30.0)]);
+        let load = previews.dispatch().unwrap();
+        previews.complete(load.id, Outcome::Missing);
+        previews.want([visible(id, 10.0)]);
+        assert_eq!(settle(&mut previews, 1), [(id, Work::Decode(16))]);
+    }
+
+    #[test]
+    fn a_new_revision_is_not_expected_on_disk() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        let demand = [visible(id, 60.0)];
+        previews.want(demand);
+        let probe = previews.dispatch().unwrap();
+        previews.complete(probe.id, found(1, 64));
+        assert!(previews.is_settled());
+
+        previews.recheck();
+        previews.want(demand);
+        let probe = previews.dispatch().unwrap();
+        assert_eq!(probe.source, Some(source(1)));
+        previews.complete(probe.id, Outcome::Unchanged);
+        assert!(previews.is_settled() && previews.dispatch().is_none());
+
+        previews.recheck();
+        previews.want(demand);
+        let probe = previews.dispatch().unwrap();
+        previews.complete(probe.id, read(&probe, 2));
+        assert_eq!(settle(&mut previews, 2), [(id, Work::Decode(64))]);
+        assert_eq!(previews.paint(id, 60.0).unwrap().revision, 2);
+    }
+
+    #[test]
+    fn what_is_on_disk_goes_first_but_never_before_the_selection() {
+        let ids = assets(5);
+        let mut previews = Previews::new(LIMITS);
+        let small: Vec<_> = ids.iter().map(|&id| visible(id, 100.0)).collect();
+        previews.want(small);
+        while let Some(job) = previews.dispatch() {
+            // The first two are not on disk.
+            let known = !ids[..2].contains(&job.asset);
+            let outcome = match (job.work, known) {
+                (Work::Probe, true) => found(1, 128),
+                _ => read(&job, 1),
+            };
+            previews.complete(job.id, outcome);
+        }
+        for &id in &ids[..2] {
+            previews.entries.get_mut(&id).unwrap().stored = 0;
+        }
+        let at = |index: usize, pixels, selected| Demand {
+            distance: index as f64,
+            selected,
+            ..visible(ids[index], pixels)
+        };
+        previews.want([
+            at(0, 200.0, false),
+            at(1, 200.0, true),
+            at(2, 200.0, false),
+            // So blurred that it counts as not shown at all.
+            at(3, 900.0, false),
+            at(4, 200.0, false),
+        ]);
+        previews.dispatches = 0; // Keeps the fair share out of the way.
+        let order = settle(&mut previews, 1);
+        let expected = [
+            (ids[3], Work::Decode(1024)),
+            (ids[1], Work::Decode(256)),
+            (ids[2], Work::Load(256)),
+            (ids[4], Work::Load(256)),
+            (ids[0], Work::Decode(256)),
+        ];
+        assert_eq!(order, expected);
+    }
+
+    #[test]
+    fn cheap_jobs_share_threads_and_decoders_do_not() {
+        let ids = assets(200);
+        let mut previews = Previews::new(LIMITS);
+        let demands: Vec<_> = ids.iter().map(|&id| visible(id, 10.0)).collect();
+        previews.want(demands.clone());
+        let (a, b) = (previews.dispatch_batch(), previews.dispatch_batch());
+        assert_eq!((a.len(), b.len()), (BATCH, BATCH));
+        assert!(previews.dispatch_batch().is_empty(), "two threads");
+        // A thread that was busy too long returns the rest, which run later.
+        for (index, job) in a.iter().enumerate() {
+            let outcome = match index {
+                0..4 => read(job, 1),
+                _ => Outcome::Skipped,
+            };
+            previews.complete(job.id, outcome);
+        }
+        assert_eq!(previews.stats().probes, 4);
+        for job in &b {
+            previews.complete(job.id, read(job, 1));
+        }
+        while previews.stats().probes < 200 {
+            let batch = previews.dispatch_batch();
+            let decodes = batch.iter().any(|job| matches!(job.work, Work::Decode(_)));
+            assert!(!decodes || batch.len() == 1);
+            for job in batch {
+                previews.complete(job.id, read(&job, 1));
+            }
+        }
+        let decode = previews.dispatch_batch();
+        assert_eq!((decode.len(), decode[0].work), (1, Work::Decode(16)));
+
+        // Cancelled threads count as such only when all their jobs are.
+        let mut previews = Previews::<Image>::new(LIMITS);
+        previews.want(demands.clone());
+        let a = previews.dispatch_batch();
+        let first = demands.iter().find(|demand| demand.asset == a[0].asset);
+        previews.want([*first.unwrap()]);
+        assert_eq!(previews.threads(), (1, 1));
+        previews.want([]);
+        assert_eq!(previews.threads(), (1, 0));
+        assert!(a.iter().all(|job| job.cancelled.load(Ordering::Relaxed)));
+    }
+
+    #[test]
+    fn an_overview_of_thousands_needs_only_the_smallest_previews() {
+        let ids = assets(5_500);
+        let limits = Limits {
+            held_bytes: 256 * MIB,
+            ..LIMITS
+        };
+        let mut previews = Previews::new(limits);
+        let demands: Vec<_> = ids.iter().map(|&id| visible(id, 14.0)).collect();
+        previews.want(demands.clone());
+        let mut jobs = 0;
+        loop {
+            let batch = previews.dispatch_batch();
+            if batch.is_empty() {
+                break;
+            }
+            for job in batch {
+                assert_eq!((job.work, job.side), (Work::Probe, 16));
+                previews.complete(job.id, found(1, job.side));
+                jobs += 1;
+            }
+        }
+        previews.want(demands);
+        assert_eq!(jobs, 5_500);
+        assert!(previews.is_settled());
+        assert_eq!(previews.stats().held_bytes, 5_500_000);
+    }
+
     #[test]
     fn many_large_previews_share_the_budget_at_a_lower_resolution() {
         let ids = assets(40);
@@ -1703,7 +1890,7 @@ mod tests {
                         previews.want(demands.iter().copied());
                     }
                     3..6 => {
-                        if let Some(job) = previews.dispatch() {
+                        for job in previews.dispatch_batch() {
                             let revision = revisions[index(job.asset)];
                             running.push((job, revision));
                         }
@@ -1714,6 +1901,12 @@ mod tests {
                         let outcome = match random(12) {
                             0 => Outcome::Failed(Failure::Unavailable),
                             1 => Outcome::Failed(Failure::Changing),
+                            2 => Outcome::Skipped,
+                            3..6 if matches!(job.work, Work::Load(_)) => Outcome::Missing,
+                            3..8 if job.work == Work::Probe => match job.source {
+                                Some(known) if known == source(revision) => Outcome::Unchanged,
+                                _ => found(revision, job.side.min(OVERVIEW_SIDE)),
+                            },
                             _ if job.cancelled.load(Ordering::Relaxed) && random(2) == 0 => {
                                 Outcome::Cancelled
                             }
@@ -1740,9 +1933,9 @@ mod tests {
                 }
                 let stats = previews.stats();
                 assert!(stats.held_bytes <= limits.held_bytes);
-                assert!(stats.running <= limits.threads);
+                let (threads, active) = previews.threads();
+                assert!(threads <= limits.threads && active <= limits.jobs);
                 assert_eq!(stats.running, running.len());
-                assert!(stats.running - stats.abandoned <= limits.jobs);
                 let alone = stats.running == 1 || stats.working_bytes <= limits.working_bytes;
                 assert!(alone || stats.working_bytes <= 96 * MIB, "{stats:?}");
                 let held = previews.entries.values().flat_map(|entry| &entry.held);

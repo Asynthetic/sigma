@@ -202,3 +202,127 @@ pub fn describe(failure: Failure) -> &'static str {
         Failure::TooLarge => "too large",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf, sync::atomic::AtomicBool, thread};
+    use visual_manager_core::{
+        identity::{Catalog, Observation, Reconciled},
+        previews::{Demand, Previews},
+    };
+
+    struct Directory(PathBuf);
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Shows one file at this size in a new session with this cache. Returns the
+    /// work that took and the preview.
+    fn show(path: &Path, cache: &Cache, pixels: f64) -> (Vec<Work>, Image) {
+        let locator = Locator::new(path.into());
+        let observed = Catalog::default().observe(Observation {
+            locator: locator.clone(),
+            file_key: None,
+        });
+        let Reconciled::New { id: asset, .. } = observed else {
+            panic!("{observed:?}");
+        };
+        let mut previews = Previews::new(LIMITS);
+        previews.want([Demand {
+            asset,
+            pixels,
+            distance: 0.0,
+            selected: false,
+            visible: true,
+        }]);
+        let mut work = Vec::new();
+        while let Some(job) = previews.dispatch() {
+            work.push(job.work);
+            for (id, _, outcome) in run_batch(vec![(job, locator.clone())], cache) {
+                previews.complete(id, outcome);
+            }
+        }
+        assert!(previews.is_settled());
+        (work, previews.paint(asset, pixels).expect("shown").clone())
+    }
+
+    fn bytes(image: &Image) -> &[u8] {
+        image.as_bytes(0).unwrap()
+    }
+
+    fn written(cache: &Cache, count: u64) {
+        let start = Instant::now();
+        while cache.stats().written < count {
+            assert!(start.elapsed() < Duration::from_secs(10), "never stored");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_restart_reads_previews_from_disk_until_the_file_or_the_entries_change() {
+        let name = format!("vm-loader-{}", std::process::id());
+        let directory = Directory(std::env::temp_dir().join(name));
+        fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("a.png");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures");
+        fs::copy(fixture.join("mock-image.png"), &path).unwrap();
+        let folder = directory.0.join("previews");
+        let session = || Cache::open(folder.clone(), REPRESENTATION, CACHE_LIMITS);
+
+        // What was copied a moment ago could still change without a trace.
+        let cache = session();
+        show(&path, &cache, 100.0);
+        drop(cache);
+        thread::sleep(Duration::from_millis(3_200));
+        assert!(!folder.exists());
+
+        let cache = session();
+        let (work, first) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+        let decoded = media::decode(&path, 512, &AtomicBool::new(false)).unwrap();
+        assert_eq!(bytes(&first), decoded.bgra);
+        written(&cache, 2);
+
+        let cache = session();
+        let (work, again) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Load(512)]);
+        assert_eq!(bytes(&again), bytes(&first));
+        for pixels in [8.0, 14.0, 30.0, 60.0, 100.0] {
+            let (work, small) = show(&path, &cache, pixels);
+            assert_eq!(work, [Work::Probe], "at {pixels}");
+            let side = small.size(0).width.max(small.size(0).height).0;
+            assert!((pixels..pixels * 2.5).contains(&side.into()), "{side}");
+        }
+        assert_eq!(cache.stats().written, 0);
+
+        // Damaged entries cost a decode and are replaced.
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap().path();
+            let mut bytes = fs::read(&entry).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+            fs::write(entry, bytes).unwrap();
+        }
+        let (work, repaired) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+        assert_eq!(bytes(&repaired), bytes(&first));
+        written(&cache, 2);
+        assert_eq!(show(&path, &cache, 500.0).0, [Work::Probe, Work::Load(512)]);
+
+        // Another picture under the same name.
+        let mut other = fs::read(&path).unwrap();
+        other.extend([0; 16]);
+        fs::write(&path, other).unwrap();
+        let (work, _) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+
+        // The folder disappears.
+        fs::remove_dir_all(&folder).unwrap();
+        let (work, _) = show(&path, &cache, 30.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(32)]);
+    }
+}
