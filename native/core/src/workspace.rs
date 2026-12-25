@@ -80,6 +80,8 @@ pub struct Workspace {
     history: History,
     generation: Option<Generation>,
     ingestion: Ingestion,
+    /// See [`Self::exchanged`].
+    exchanged: usize,
     id: DocumentId,
     next_key: u64,
     next_slot: usize,
@@ -87,6 +89,8 @@ pub struct Workspace {
     volumes: Vec<PathBuf>,
     links: Vec<Link>,
     extra: Extra,
+    view_extra: Extra,
+    root_extra: Extra,
     record_extra: HashMap<Key, Extra>,
 }
 
@@ -100,6 +104,7 @@ impl Default for Workspace {
             history: History::default(),
             generation: None,
             ingestion: Ingestion::None,
+            exchanged: 0,
             id: DocumentId::random(),
             next_key: 1,
             next_slot: 0,
@@ -107,6 +112,8 @@ impl Default for Workspace {
             volumes: Vec::new(),
             links: Vec::new(),
             extra: Extra::new(),
+            view_extra: Extra::new(),
+            root_extra: Extra::new(),
             record_extra: HashMap::new(),
         }
     }
@@ -129,6 +136,7 @@ impl Workspace {
     pub fn resume(&mut self, generation: Generation) {
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
+        self.exchanged = 0;
     }
 
     /// Empties the workspace. IDs stay invalid, and every batch is ignored.
@@ -200,6 +208,8 @@ impl Workspace {
         self.volumes = document.volumes;
         self.links = document.links;
         self.extra = document.extra;
+        self.view_extra = document.view_extra;
+        self.root_extra = document.root_extra;
         self.record_extra = document.record_extra;
     }
 
@@ -234,6 +244,8 @@ impl Workspace {
                 .collect(),
             links: self.links.clone(),
             extra: self.extra.clone(),
+            view_extra: self.view_extra.clone(),
+            root_extra: self.root_extra.clone(),
             record_extra: self.record_extra.clone(),
         }
     }
@@ -331,7 +343,14 @@ impl Workspace {
                 }
                 let record = self.record_mut(id);
                 record.presence = Presence::Found;
-                record.revision = revision.or(record.revision);
+                let before = record.revision;
+                record.revision = revision.or(before);
+                let is_other = |(old, new): (Revision, Revision)| {
+                    old.file != new.file
+                        && old.size != new.size
+                        && old.modified_ns != new.modified_ns
+                };
+                self.exchanged += usize::from(before.zip(revision).is_some_and(is_other));
             }
             Finding::Absent(id, _, absence) => {
                 self.record_mut(id).presence = Presence::Absent(absence);
@@ -410,6 +429,14 @@ impl Workspace {
 
     pub fn ingestion(&self) -> &Ingestion {
         &self.ingestion
+    }
+
+    /// Files that the last survey found in their place, with nothing in common with
+    /// the ones that were saved but the name. An editor may have written them again,
+    /// or another disk may be connected in the place of the first one. Nothing
+    /// tells these apart for certain, so the user has to know.
+    pub fn exchanged(&self) -> usize {
+        self.exchanged
     }
 
     pub fn root(&self) -> Option<&Root> {

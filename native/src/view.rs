@@ -562,6 +562,13 @@ impl WorkspaceView {
         self.discovery.stop();
         self.workspace
             .begin(generation, crate::workload::SYNTHETIC.into());
+        match self.workspace.exchanged() {
+            0 => {}
+            count => status.push_str(&format!(
+                " · {} replaced since this was saved",
+                plural(count, "file")
+            )),
+        }
         let observation = |index| {
             let kind = if index < images { "jpg" } else { "txt" };
             Observation {

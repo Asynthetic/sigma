@@ -37,8 +37,8 @@ fn main() {
     );
     for size in sizes {
         measure(size, &file);
+        let _ = std::fs::remove_file(&file);
     }
-    let _ = std::fs::remove_file(file);
 }
 
 fn measure(objects: usize, file: &Path) {
@@ -160,6 +160,18 @@ fn median(mut samples: Vec<Duration>) -> f64 {
 
 /// The most memory that this process has used so far. The present and the opened
 /// workspace are both part of it.
+#[cfg(target_os = "linux")]
+fn peak_mib() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let peak = status.lines().find_map(|line| {
+        let value = line.strip_prefix("VmHWM:")?.trim();
+        value.split(' ').next()?.parse::<u64>().ok()
+    });
+    peak.map_or("?".into(), |kib| (kib >> 10).to_string())
+}
+
+/// The most memory that this process has used so far.
+#[cfg(not(target_os = "linux"))]
 fn peak_mib() -> String {
     let pid = std::process::id().to_string();
     let output = std::process::Command::new("/usr/bin/footprint")
