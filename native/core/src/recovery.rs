@@ -24,6 +24,8 @@ use crate::{
 const MOST_ABANDONED: usize = 10;
 const OLDEST: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const LOCK: &str = "lock";
+/// Stays in the folder. Sessions have other names.
+const TURN: &str = "turn.lock";
 /// Field of the document that says where it came from.
 const FIELD: &str = "recovery";
 
@@ -57,6 +59,7 @@ impl Recovery {
     /// Prepares the folder and removes copies that are old or too many.
     pub fn open(folder: PathBuf) -> io::Result<Self> {
         create_private(&folder)?;
+        let _turn = take_turn(&folder)?;
         let session = DocumentId::random().to_string();
         let lock = OpenOptions::new()
             .write(true)
@@ -70,7 +73,7 @@ impl Recovery {
             current: None,
         };
         let now = SystemTime::now();
-        for (index, copy) in recovery.abandoned().into_iter().enumerate() {
+        for (index, copy) in recovery.ended().into_iter().enumerate() {
             let age = now.duration_since(copy.written).unwrap_or_default();
             if index >= MOST_ABANDONED || age > OLDEST {
                 let _ = fs::remove_file(copy.path);
@@ -119,6 +122,14 @@ impl Recovery {
 
     /// Copies of sessions that have ended, newest first.
     pub fn abandoned(&self) -> Vec<Abandoned> {
+        match take_turn(&self.folder) {
+            Ok(_turn) => self.ended(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Only for whoever has the [turn](take_turn).
+    fn ended(&self) -> Vec<Abandoned> {
         let Ok(entries) = fs::read_dir(&self.folder) else {
             return Vec::new();
         };
@@ -149,7 +160,7 @@ impl Recovery {
     }
 
     fn remove_unused_locks(&self) {
-        let in_use: Vec<_> = self.abandoned().into_iter().map(|copy| copy.path).collect();
+        let in_use: Vec<_> = self.ended().into_iter().map(|copy| copy.path).collect();
         let entries = fs::read_dir(&self.folder).into_iter().flatten().flatten();
         for path in entries.map(|entry| entry.path()) {
             let session = path.file_stem().and_then(|stem| stem.to_str());
@@ -162,6 +173,16 @@ impl Recovery {
             }
         }
     }
+}
+
+/// Waits until no other app creates or examines the locks of sessions, and keeps
+/// others from it for as long as the result exists. Without this, a lock could be
+/// taken for a free one, and removed, just before its session locks it.
+fn take_turn(folder: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    let turn = options.create(true).append(true).open(folder.join(TURN))?;
+    turn.lock()?;
+    Ok(turn)
 }
 
 /// Reads a copy and where its workspace had been saved, if anywhere.
@@ -235,8 +256,10 @@ mod tests {
             Recovery::open(self.0.clone()).unwrap()
         }
 
+        /// Without the file that is always there.
         fn count(&self) -> usize {
-            fs::read_dir(&self.0).unwrap().count()
+            let entries = fs::read_dir(&self.0).unwrap().flatten();
+            entries.filter(|entry| entry.file_name() != TURN).count()
         }
     }
 

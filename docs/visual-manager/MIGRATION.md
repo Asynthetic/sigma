@@ -32,10 +32,10 @@
 | Tauri field | In the workspace |
 | --- | --- |
 | `items` order, `x`, `y`, `width`, `height` | Paint order and bounds, unchanged. Never refitted. |
-| `filePath` | Resolved like in the Tauri app: relative to the canvas file, with `/` or `\`. Windows paths stay unresolved and can be located. Items with the same path share an asset. |
+| `filePath` | Resolved like in the Tauri app: relative to the canvas file, with `/` or `\`. Windows paths stay unresolved and can be located. Items with the same path share an asset. A link is replaced by the file it leads to, because this app does not follow links. |
 | `viewport` | The same content in the top left corner at the same zoom, since the format does not record the window size |
 | `sourceWidth`, `sourceHeight` | Size in pixels |
-| `crop` | Kept, reported and **not applied**: the image is shown whole |
+| `crop` | Kept, reported and **not applied**: the object grows by the hidden part, so the visible part stays where it was |
 | Videos | Placed and kept, reported as not playing |
 | `settings`, `devMode`, other fields | Kept under `legacy` and not used |
 | Preview paths, `url` | Dropped. They point into the cache of the Tauri app. |

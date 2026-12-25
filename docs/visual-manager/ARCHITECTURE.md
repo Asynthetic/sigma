@@ -298,13 +298,14 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 
 ### Finding the files again
 
-If the document has moved, its media may have too. The folder relative to the document and the absolute one are both tried with up to 32 of the files, and the one with more hits wins.
+If the document has moved, its media may have too. The folder relative to the document and the absolute one are both tried with up to 32 of the files. The one with more files of the right size wins, because another folder may well have other photos under the same names.
 
 The folder is then read as usual. Files that did not turn up are looked at one by one. What was found arrives through the discovery queue, so the window stays usable.
 
 | Result | Condition |
 | --- | --- |
 | Renamed | The old path is gone, and exactly one new file has the same number, size and modification time. No other missing file may match it. |
+| Spelled differently | The volume finds the old name, but the folder lists it in other case or another Unicode form |
 | Missing | The disk that held it is there and says that the file is not |
 | Disk not connected | A recorded or usual mount point (`/Volumes/…`, `/media/…`) is not a mount point now |
 | No permission, unreadable | Any other error, which says nothing about the file |
@@ -317,15 +318,15 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 2. Write a temporary file beside it, lock it, and sync it.
 3. Check the target again, rename, and sync the folder.
 
-An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, the app says that a power failure could undo the save.
+An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
 
-Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved.
+Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Questions appear one after the other, never over a file panel.
 
 ### Recovery
 
-Five seconds after an edit that has no copy yet, the app writes one to `~/Library/Application Support/com.asynthetic.visual-manager.native/Recovery`, never during a gesture. It holds one copy per session, readable only by the user. Saving or discarding the work removes it.
+Five seconds after an edit that has no copy yet, the app writes one to `~/Library/Application Support/com.asynthetic.visual-manager.native/Recovery`, never during a gesture. It holds one copy per session, readable only by the user. Saving, undoing or discarding the work removes it. If a copy cannot be written, the status bar says so and the app tries again.
 
-Each running app keeps a lock file open. A copy whose lock is free belongs to an app that crashed, and is offered at the next start without a path argument, or with **File → Recover Unsaved Work…**. A recovered workspace counts as edited, and only the user can save it over the original. The ten newest copies of the last 30 days are kept.
+Each running app keeps a lock file open. A second lock lets only one app at a time create or examine these files. A copy whose lock is free belongs to an app that crashed, and is offered at the next start without a path argument, or with **File → Recover Unsaved Work…**. A recovered workspace counts as edited, and only the user can save it over the original. The ten newest copies of the last 30 days are kept.
 
 macOS can end the app without asking, for example at logout. GPUI 0.3 cannot delay that, so the app writes a copy and offers it at the next start.
 
@@ -338,6 +339,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplic
 - Another disk that is mounted under the same name makes its files look missing.
 - A program that writes the workspace in the instant between the last check and the rename loses its version.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
+- A file of many small unknown values takes about 25 times its size in memory while it is read. The limit of 256 MiB is meant for honest files.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
 - The build is not an app bundle, so the Finder cannot open `.vmanager` files with it.
 

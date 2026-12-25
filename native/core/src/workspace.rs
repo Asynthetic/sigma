@@ -314,6 +314,15 @@ impl Workspace {
     }
 
     fn note(&mut self, finding: Finding, applied: &mut Applied) {
+        // The user may have pointed the asset to another file since the survey
+        // began. What became of the previous one does not matter then.
+        let (Finding::Present(id, Observation { locator, .. })
+        | Finding::Absent(id, locator, _)
+        | Finding::Renamed(id, locator, _)) = &finding;
+        let current = self.catalog.get(*id).map(|asset| &asset.locator);
+        if current != Some(locator) {
+            return;
+        }
         match finding {
             Finding::Present(id, observation) => {
                 let revision = observation.revision;
@@ -324,10 +333,10 @@ impl Workspace {
                 record.presence = Presence::Found;
                 record.revision = revision.or(record.revision);
             }
-            Finding::Absent(id, absence) => {
+            Finding::Absent(id, _, absence) => {
                 self.record_mut(id).presence = Presence::Absent(absence);
             }
-            Finding::Renamed(id, observation) => {
+            Finding::Renamed(id, _, observation) => {
                 let locator = observation.locator.clone();
                 // Fails if the user pointed another asset to this file meanwhile.
                 if self.catalog.relocate(id, locator).is_ok() {
