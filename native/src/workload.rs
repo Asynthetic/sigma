@@ -21,7 +21,7 @@ use gpui::{
     px,
 };
 use visual_manager_core::{
-    cache::{self, Picture},
+    cache::Picture,
     identity::Fingerprint,
     previews::{Job, Outcome, Source, TIERS, Work},
 };
@@ -349,20 +349,6 @@ pub fn at(samples: &mut [Duration], percent: usize) -> f64 {
     let index = (samples.len() * percent).div_ceil(100).max(1) - 1;
     let sample = samples.get(index).copied().unwrap_or_default();
     sample.as_secs_f64() * 1e3
-}
-
-/// `VISUAL_MANAGER_CACHE_MIB` replaces the size of the preview cache, to measure
-/// eviction.
-pub fn limits(limits: cache::Limits) -> cache::Limits {
-    let size = std::env::var("VISUAL_MANAGER_CACHE_MIB").ok();
-    match size.and_then(|size| size.parse::<u64>().ok()) {
-        Some(size) => cache::Limits {
-            bytes: size << 20,
-            large_bytes: size << 19,
-            ..limits
-        },
-        None => limits,
-    }
 }
 
 /// Stands in for reading a file: a gradient unlike that of any other file.

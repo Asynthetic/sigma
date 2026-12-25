@@ -27,9 +27,10 @@ use visual_manager_core::{
 use crate::{
     canvas::{FrameCost, canvas},
     desktop::{
-        ActualSize, Cancel, CheckFiles, CloseWindow, Duplicate, FitAll, FitSelection, LocateFile,
-        New, Open, OpenFile, Quit, RecoverWork, Redo, Remove, Reveal, Save, SaveAs, SelectAll,
-        SelectDown, SelectLeft, SelectRight, SelectUp, ToggleDiagnostics, Undo, ZoomIn, ZoomOut,
+        ActualSize, Cancel, CheckFiles, ClearCache, CloseWindow, Duplicate, FitAll, FitSelection,
+        LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove, Reveal, Save, SaveAs,
+        SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, ToggleDiagnostics, Undo, ZoomIn,
+        ZoomOut, describe_cleared,
     },
     files::{self, Files, Ready},
     find::Find,
@@ -83,6 +84,8 @@ pub struct WorkspaceView {
     unanswered: bool,
     /// A problem outside discovery itself, shown until the next one opens.
     pub notice: Option<String>,
+    /// What clearing the cache did, until something else is opened.
+    cleared: Option<String>,
     /// Files in the open folder that may have a preview, by their extension.
     images: HashSet<AssetId>,
     pub previews: Previews<Image>,
@@ -125,6 +128,7 @@ impl WorkspaceView {
             asked: None,
             unanswered: false,
             notice: None,
+            cleared: None,
             images: HashSet::new(),
             previews: Previews::new(LIMITS),
             cache: Arc::new(loader::cache()),
@@ -192,6 +196,7 @@ impl WorkspaceView {
             find.reset();
         }
         self.notice = None;
+        self.cleared = None;
         self.trace = Trace::from_env();
     }
 
@@ -499,8 +504,25 @@ impl WorkspaceView {
         name.unwrap_or_default()
     }
 
+    /// Previews in memory stay. Those of files that are decoded later are stored.
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        let cache = self.cache.clone();
+        let clearing = cx.background_executor().spawn(async move { cache.clear() });
+        cx.spawn(async move |view, cx| {
+            let cleared = match clearing.await {
+                Ok(removed) => describe_cleared(&removed),
+                Err(error) => format!("Could not clear the preview cache: {error}"),
+            };
+            let _ = view.update(cx, |view, cx| {
+                view.cleared = Some(cleared);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn status(&self) -> String {
-        if let Some(notice) = &self.notice {
+        if let Some(notice) = self.notice.as_ref().or(self.cleared.as_ref()) {
             return notice.clone();
         }
         let scanned = self.workspace.root().is_some_and(|root| root.scan);
@@ -540,6 +562,13 @@ impl WorkspaceView {
                 status.push_str(&format!(" · {count} {reason}"));
             }
         }
+        match self.workspace.exchanged() {
+            0 => {}
+            count => status.push_str(&format!(
+                " · {} replaced since this was saved",
+                plural(count, "file")
+            )),
+        }
         if self.is_saving() {
             status.push_str(" · Saving…");
         }
@@ -562,13 +591,6 @@ impl WorkspaceView {
         self.discovery.stop();
         self.workspace
             .begin(generation, crate::workload::SYNTHETIC.into());
-        match self.workspace.exchanged() {
-            0 => {}
-            count => status.push_str(&format!(
-                " · {} replaced since this was saved",
-                plural(count, "file")
-            )),
-        }
         let observation = |index| {
             let kind = if index < images { "jpg" } else { "txt" };
             Observation {
@@ -1004,6 +1026,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &FitSelection, _, cx| {
                 view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()));
             }))
+            .on_action(cx.listener(|view, _: &ClearCache, _, cx| view.clear_cache(cx)))
             .on_action(cx.listener(|view, _: &ToggleDiagnostics, _, cx| {
                 view.show_diagnostics = !view.show_diagnostics;
                 cx.notify();
@@ -1474,6 +1497,23 @@ pub mod tests {
         });
         finish(&view, cx);
         assert_eq!(tiles(&view, cx), 2);
+    }
+
+    #[gpui::test]
+    fn clearing_the_cache_says_so_and_changes_nothing_else(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| view.clear_cache(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.status(),
+                "Could not clear the preview cache: it is turned off"
+            );
+            assert!(!view.is_edited());
+        });
+        assert_eq!(tiles(&view, cx), 1);
     }
 
     #[gpui::test]

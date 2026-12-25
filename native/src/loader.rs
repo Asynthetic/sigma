@@ -17,7 +17,10 @@ use visual_manager_core::{
     previews::{BATCH_TIME, Failure, Job, JobId, Limits, Outcome, Work},
 };
 
-use crate::pictures::{self, MediaError};
+use crate::{
+    pictures::{self, MediaError},
+    platform,
+};
 
 const MIB: u64 = 1 << 20;
 
@@ -44,15 +47,40 @@ const CACHE_LIMITS: cache::Limits = cache::Limits {
     bytes: 1024 * MIB,
     large_bytes: 512 * MIB,
     queued_bytes: 16 * MIB,
+    reserved_bytes: 2048 * MIB,
+    available: platform::available_bytes,
 };
+
+/// Replaces the size of the preview cache, in MiB. Zero turns it off.
+const CACHE_SIZE: &str = "VISUAL_MANAGER_CACHE_MIB";
 
 pub type Image = Arc<RenderImage>;
 
+/// The limits with another size, or none if there is to be no cache. Whatever is
+/// not a number changes nothing.
+fn resized(limits: cache::Limits, mib: Option<&str>) -> Option<cache::Limits> {
+    match mib.and_then(|mib| mib.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mib) => {
+            let bytes = mib.saturating_mul(MIB);
+            Some(cache::Limits {
+                bytes,
+                large_bytes: bytes / 2,
+                ..limits
+            })
+        }
+        None => Some(limits),
+    }
+}
+
 /// The previews that this user's earlier sessions stored.
 pub fn cache() -> Cache {
+    let size = std::env::var(CACHE_SIZE).ok();
+    let Some(limits) = resized(CACHE_LIMITS, size.as_deref()) else {
+        return Cache::disabled();
+    };
     #[cfg(feature = "workloads")]
     if let Some(folder) = std::env::var_os("VISUAL_MANAGER_CACHE") {
-        let limits = crate::workload::limits(CACHE_LIMITS);
         return match folder == "off" {
             true => Cache::disabled(),
             false => Cache::open(folder.into(), REPRESENTATION, limits),
@@ -60,8 +88,17 @@ pub fn cache() -> Cache {
     }
     // A test must not depend on the user's files, or leave any there.
     match cache::default_folder().filter(|_| !cfg!(test)) {
-        Some(folder) => Cache::open(folder, REPRESENTATION, CACHE_LIMITS),
+        Some(folder) => Cache::open(folder, REPRESENTATION, limits),
         None => Cache::disabled(),
+    }
+}
+
+/// Removes the stored previews of this user and says how many there were. Works
+/// whatever size is set, and while other windows use them. Blocks.
+pub fn clear_cache() -> std::io::Result<cache::Usage> {
+    match cache::default_folder() {
+        Some(folder) => Cache::open(folder, REPRESENTATION, CACHE_LIMITS).clear(),
+        None => Ok(cache::Usage::default()),
     }
 }
 
@@ -292,6 +329,18 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "never stored");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_size_of_the_cache_can_be_set() {
+        let bytes =
+            |mib| resized(CACHE_LIMITS, mib).map(|limits| (limits.bytes, limits.large_bytes));
+        assert_eq!(bytes(Some("64")), Some((64 * MIB, 32 * MIB)));
+        assert_eq!(bytes(Some("0")), None);
+        for unusable in [None, Some(""), Some("-1"), Some("much")] {
+            assert_eq!(bytes(unusable), Some((1024 * MIB, 512 * MIB)));
+        }
+        assert!(platform::available_bytes(&std::env::temp_dir().join("no/such/folder")).is_some());
     }
 
     #[test]

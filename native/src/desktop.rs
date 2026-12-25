@@ -1,14 +1,22 @@
 //! The application: its menus, key bindings and window.
 
-use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    rc::Rc,
+};
 
 use gpui::{
     Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
     WindowOptions, actions, prelude::*, px, size,
 };
 
+use visual_manager_core::cache::Usage;
+
 use crate::{
     find::CONTEXT,
+    loader,
     platform::{self, shortcut},
     view::WorkspaceView,
 };
@@ -32,6 +40,7 @@ actions!(
         Reveal,
         LocateFile,
         CheckFiles,
+        ClearCache,
         FindFile,
         FindNext,
         FindPrevious,
@@ -51,12 +60,42 @@ actions!(
     ]
 );
 
+/// Argument for what the menu does on macOS. There is no menu on Linux.
+const CLEAR_CACHE: &str = "--clear-preview-cache";
+
+pub fn describe_cleared(removed: &Usage) -> String {
+    match removed.entries {
+        0 => "There were no stored previews.".into(),
+        count => format!(
+            "Removed {count} stored preview file{}, {} MiB.",
+            if count == 1 { "" } else { "s" },
+            removed.bytes.div_ceil(1 << 20)
+        ),
+    }
+}
+
 pub fn run() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().map(PathBuf::from);
     if args.next().is_some() {
-        eprintln!("Usage: visual-manager-native [folder or workspace]");
+        eprintln!("Usage: visual-manager-native [folder or workspace | {CLEAR_CACHE}]");
         return ExitCode::FAILURE;
+    }
+    // Before a display is needed.
+    if path
+        .as_ref()
+        .is_some_and(|path| path == Path::new(CLEAR_CACHE))
+    {
+        return match loader::clear_cache() {
+            Ok(removed) => {
+                println!("{}", describe_cleared(&removed));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Could not clear the preview cache: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let application = match platform::application() {
         Ok(application) => application,
@@ -87,6 +126,8 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Reveal in Finder", Reveal),
                 MenuItem::action("Locate Missing File…", LocateFile),
                 MenuItem::action("Look for Files Again", CheckFiles),
+                MenuItem::separator(),
+                MenuItem::action("Clear Preview Cache", ClearCache),
             ]),
             Menu::new("Edit").items([
                 MenuItem::action("Undo", Undo),

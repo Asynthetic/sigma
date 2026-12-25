@@ -1,6 +1,6 @@
 //! What differs between macOS and Linux.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::Application;
 
@@ -9,6 +9,26 @@ pub use macos::*;
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
+
+/// Free space for this user on the disk that has, or will have, a folder.
+pub fn available_bytes(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let existing = folder.ancestors().find(|path| path.exists())?;
+    let path = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    let mut found = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with a zero byte, and the result is read only after the
+    // call has filled it.
+    let found = unsafe {
+        if libc::statvfs(path.as_ptr(), found.as_mut_ptr()) != 0 {
+            return None;
+        }
+        found.assume_init()
+    };
+    // The types differ between systems.
+    #[allow(clippy::unnecessary_cast)]
+    let (blocks, size) = (found.f_bavail as u64, found.f_frsize as u64);
+    blocks.checked_mul(size)
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
