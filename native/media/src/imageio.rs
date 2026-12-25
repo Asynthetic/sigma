@@ -70,12 +70,6 @@ impl Source {
         &self.bytes
     }
 
-    /// Copied if ImageIO still holds on to them.
-    pub fn into_bytes(self) -> Vec<u8> {
-        drop(self.source);
-        Arc::try_unwrap(self.bytes).unwrap_or_else(|bytes| bytes.to_vec())
-    }
-
     /// Reads the format and the oriented size, and rejects images over
     /// [`MAX_SOURCE_PIXELS`]. Pixels are not decoded.
     pub fn header(&self) -> Result<Header, MediaError> {
@@ -174,11 +168,13 @@ impl Source {
         }
     }
 
-    /// Decodes the primary image with its longest side at most `max_pixel`.
+    /// Decodes the primary image with its longest side at most `max_pixel`, either
+    /// oriented for display or as it is stored. An embedded thumbnail is never
+    /// used: it may be smaller than requested, stale or cropped.
     pub fn picture(
         &self,
         max_pixel: u32,
-        picture: Picture,
+        oriented: bool,
     ) -> Result<CFRetained<CGImage>, MediaError> {
         let max_pixel = CFNumber::new_i64(max_pixel.into());
         let flag = |value| CFBoolean::new(value);
@@ -192,30 +188,13 @@ impl Source {
                     kCGImageSourceCreateThumbnailWithTransform,
                     kCGImageSourceThumbnailMaxPixelSize,
                 ],
-                &[
-                    flag(false),
-                    flag(picture != Picture::Embedded),
-                    flag(picture != Picture::Stored),
-                    &max_pixel,
-                ],
+                &[flag(false), flag(true), flag(oriented), &max_pixel],
             );
             self.source
                 .thumbnail_at_index(self.source.primary_image_index(), Some(options.as_opaque()))
         }
         .ok_or(MediaError::Corrupt)
     }
-}
-
-/// Which picture of a file to decode.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Picture {
-    /// The image itself, oriented for display.
-    Image,
-    /// The image itself, as it is stored.
-    Stored,
-    /// The embedded thumbnail, oriented for display. It may be smaller than
-    /// requested, stale or cropped, so the caller has to check it first.
-    Embedded,
 }
 
 /// Gives back the provider's reference to the encoded bytes.

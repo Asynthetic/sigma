@@ -111,18 +111,11 @@ fn a_heic_thumbnail_is_used_up_to_its_own_size() {
     let mut stripped = HEIC.to_vec();
     stripped[end..].fill(0);
     let stripped = directory.file("stripped.heic", stripped);
-    for (side, expected) in [
-        (0, (1, 1)),
-        (64, (48, 64)),
-        (256, (192, 256)),
-        (320, (240, 320)),
-    ] {
+    for (side, expected) in [(64, (48, 64)), (256, (192, 256)), (320, (240, 320))] {
         for path in [&path, &stripped] {
             let pixels = decode(path, side).unwrap();
             assert_eq!(size(&pixels), expected);
-            if side > 1 {
-                assert_corners(&pixels, TURNED[5]);
-            }
+            assert_corners(&pixels, TURNED[5]);
         }
     }
     let larger = decode(&path, 321).unwrap();

@@ -29,7 +29,7 @@ mod tiff;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{
         Mutex, TryLockError,
@@ -44,7 +44,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 
 pub use companion::{Evidence, Pairing, evidence};
-use imageio::{Drawing, Header, Picture, Source};
+use imageio::{Drawing, Header, Source};
 use raw::Raw;
 pub use visual_manager_core::identity::Fingerprint;
 
@@ -296,23 +296,20 @@ fn decode_observed(
                     orientation: raw.orientation,
                     adobe_rgb: preview.adobe_rgb && !has_profile(),
                 };
-                (whole_picture(bytes, max_pixel, Picture::Stored)?, drawing)
+                (whole_picture(bytes, max_pixel, false)?, drawing)
             }
             None => {
                 if size > MAX_ENCODED_BYTES {
                     return Err(MediaError::TooLarge);
                 }
                 let start = read(&mut file, size.min(HEADER_BYTES), proceed)?;
-                let image = match embedded_picture(&mut file, start, size, max_pixel, proceed)? {
-                    Ok(image) => {
-                        reached(Stage::Read);
-                        image
-                    }
-                    Err(start) => {
+                let image = match embedded_picture(&file, &start, size, max_pixel)? {
+                    Some(image) => image,
+                    None => {
                         let bytes = read_on(&mut file, start, size, proceed)?;
                         reached(Stage::Read);
                         proceed()?;
-                        whole_picture(bytes, max_pixel, Picture::Image)?
+                        whole_picture(bytes, max_pixel, true)?
                     }
                 };
                 (image, Drawing::PLAIN)
@@ -339,7 +336,7 @@ fn decode_observed(
 fn whole_picture(
     bytes: Vec<u8>,
     max_pixel: u32,
-    picture: Picture,
+    oriented: bool,
 ) -> Result<CFRetained<CGImage>, MediaError> {
     let source = Source::new(bytes)?;
     let header = source.header()?;
@@ -347,37 +344,36 @@ fn whole_picture(
         return Err(MediaError::Corrupt);
     }
     let longest = header.width.max(header.height);
-    source.picture(max_pixel.clamp(1, longest), picture)
+    source.picture(max_pixel.clamp(1, longest), oriented)
 }
 
-/// Decodes the thumbnail of a HEIC file of which `start` has been read, or gives
-/// `start` back if the image itself has to be decoded.
+/// Decodes the thumbnail of a HEIC file that begins with `start`. Returns nothing
+/// if the image itself has to be decoded.
 fn embedded_picture(
-    file: &mut File,
-    start: Vec<u8>,
+    file: &File,
+    start: &[u8],
     size: u64,
     max_pixel: u32,
-    proceed: impl Fn() -> Result<(), MediaError>,
-) -> Result<Result<CFRetained<CGImage>, Vec<u8>>, MediaError> {
-    let Some(thumbnail) = heif::thumbnail(&start, size).filter(|found| found.side >= max_pixel)
+) -> Result<Option<CFRetained<CGImage>>, MediaError> {
+    let Some(thumbnail) = heif::thumbnail(start, size).filter(|found| found.side >= max_pixel)
     else {
-        return Ok(Err(start));
+        return Ok(None);
     };
-    let bytes = read_on(file, start, thumbnail.end, &proceed)?;
-    proceed()?;
-    let source = Source::new(bytes)?;
-    // Reading the properties, as for a whole image, would take longer than this.
-    let picture = match source.format() {
-        Some(Format::Heic) => source.picture(max_pixel.max(1), Picture::Embedded),
-        _ => Err(MediaError::Corrupt),
+    let (from, length) = (thumbnail.start, thumbnail.length as usize);
+    let single = match start.get(from as usize..from as usize + length) {
+        Some(data) => thumbnail.into_file(data),
+        None => {
+            let mut data = vec![0; length];
+            file.read_exact_at(&mut data, from).map_err(unavailable)?;
+            thumbnail.into_file(&data)
+        }
     };
-    // ImageIO looks for the thumbnail by itself, so it might find another.
-    let expected = |image: &CFRetained<CGImage>| {
+    let image = Source::new(single)?.picture(max_pixel.max(1), true).ok();
+    // The size it was said to have might be wrong.
+    Ok(image.filter(|image| {
         let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
         width.max(height) == max_pixel.max(1) as usize
-    };
-    let picture = picture.ok().filter(expected).ok_or(());
-    Ok(picture.map_err(|_| source.into_bytes()))
+    }))
 }
 
 /// Whether two sizes have the same proportions to within a hundredth, or a pixel
@@ -417,9 +413,13 @@ fn header(
         return Err(MediaError::TooLarge);
     }
     let start = read(file, size.min(HEADER_BYTES), || proceed(cancelled))?;
+    let read_first = start.len() as u64;
     let thumbnail = heif::thumbnail(&start, size).map(|thumbnail| Embedded {
         side: thumbnail.side,
-        bytes: thumbnail.end.max(start.len() as u64),
+        bytes: match thumbnail.start + thumbnail.length <= read_first {
+            true => read_first,
+            false => read_first + thumbnail.length,
+        },
     });
     let with_thumbnail = |header: Header| {
         let embedded = thumbnail.filter(|_| header.format == Format::Heic);

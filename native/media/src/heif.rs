@@ -1,9 +1,10 @@
-//! Finds the embedded thumbnail of a HEIC file from the start of the file.
+//! Finds the embedded thumbnail of a HEIC file from the start of the file, and
+//! puts it into a file of its own.
 //!
-//! ImageIO can decode the thumbnail, but it neither says where it is, so that
-//! only that part has to be read, nor whether it was made for the image as it is
-//! now. When its bytes are missing it returns a picture anyway. Anything
-//! unusual here means that the thumbnail is not used.
+//! ImageIO can decode the thumbnail where it is, but does not tell whether it
+//! was made for the image as it is now, returns a picture even if its bytes are
+//! missing, and spends three times as long on the rest of the metadata as on the
+//! thumbnail. Anything unusual here means that the thumbnail is not used.
 
 use crate::{MAX_SOURCE_PIXELS, container::number, same_shape};
 
@@ -11,19 +12,26 @@ use crate::{MAX_SOURCE_PIXELS, container::number, same_shape};
 /// bytes that were read.
 const MAX_ITEMS: u64 = 4096;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Thirty times what an iPhone stores.
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thumbnail {
     /// The longest side.
     pub side: u32,
-    /// Where it ends in the file. What comes before includes the metadata.
-    pub end: u64,
+    /// Where it is in the file.
+    pub start: u64,
+    pub length: u64,
+    /// The boxes that describe it, and whether a reader must understand them.
+    properties: Vec<(bool, Vec<u8>)>,
 }
 
-/// The thumbnail of the primary image, if there is exactly one, it is stored in
-/// one piece inside a file of `size` bytes, it has the same proportions as the
-/// image, and it is rotated, mirrored, cropped and colored by the same properties. An editor that
-/// changes those without a new thumbnail is noticed by that. New pixels of the
-/// same proportions behind an old thumbnail are not.
+/// The thumbnail of the primary image, if there is exactly one that can stand in
+/// for it. It has to be stored in one piece inside a file of `size` bytes, have
+/// the proportions of the image, and be rotated, mirrored, cropped and colored by
+/// the same properties. That reveals an editor which changed those and kept the
+/// thumbnail. New pixels of the same proportions behind an old thumbnail are not
+/// noticed.
 pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
     if head.get(4..8)? != b"ftyp" {
         return None;
@@ -48,27 +56,33 @@ pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
     let primary = part(b"pitm")?;
     let primary = number(primary, 4, id_size(primary)?, true)?;
     let item = only_thumbnail(part(b"iref")?, primary)?;
+    if !is_hevc(part(b"iinf")?, item)? {
+        return None;
+    }
 
     let properties = part(b"iprp")?;
     let all: Vec<_> = Boxes::within(find(properties, b"ipco")?).collect();
-    let of = |item| associated(find(properties, b"ipma")?, item);
-    let presentation = |indices: &[usize]| -> Option<Vec<&([u8; 4], &[u8])>> {
-        let mut shown = Vec::new();
-        for index in indices {
-            let property = all.get(index.checked_sub(1)?)?;
-            if matches!(&property.0, b"irot" | b"imir" | b"clap" | b"colr") {
-                shown.push(property);
-            }
-        }
-        Some(shown)
+    let of = |item| {
+        let indices = associated(find(properties, b"ipma")?, item)?.into_iter();
+        let property = |(essential, index): (bool, usize)| {
+            let (kind, body) = all.get(index.checked_sub(1)?)?;
+            Some((essential, *kind, *body))
+        };
+        indices.map(property).collect::<Option<Vec<_>>>()
     };
     let (own, shown) = (of(item)?, of(primary)?);
-    if presentation(&own)? != presentation(&shown)? {
+    let presentation = |properties: &[(bool, [u8; 4], &[u8])]| -> Vec<_> {
+        let kept = properties
+            .iter()
+            .map(|&(_, kind, body)| (kind, body.to_vec()));
+        kept.filter(|(kind, _)| matches!(kind, b"irot" | b"imir" | b"clap" | b"colr"))
+            .collect()
+    };
+    if presentation(&own) != presentation(&shown) {
         return None;
     }
-    let size_of = |indices: &[usize]| -> Option<(u32, u32)> {
-        let mut properties = indices.iter().filter_map(|at| all.get(at.checked_sub(1)?));
-        let size = properties.find(|property| &property.0 == b"ispe")?.1;
+    let size_of = |properties: &[(bool, [u8; 4], &[u8])]| -> Option<(u32, u32)> {
+        let size = properties.iter().find(|property| &property.1 == b"ispe")?.2;
         let side = |at| u32::try_from(number(size, at, 4, true)?).ok();
         Some((side(4)?, side(8)?)).filter(|size| size.0 > 0 && size.1 > 0)
     };
@@ -81,10 +95,85 @@ pub fn thumbnail(head: &[u8], size: u64) -> Option<Thumbnail> {
     let (start, length) = location(part(b"iloc")?, item)?;
     let end = start.checked_add(length)?;
     let inside = media.iter().any(|&(from, to)| from <= start && end <= to);
-    (length > 0 && inside).then_some(Thumbnail {
+    ((1..=MAX_BYTES).contains(&length) && inside).then(|| Thumbnail {
         side: picture.0.max(picture.1),
-        end,
+        start,
+        length,
+        properties: own
+            .into_iter()
+            .map(|(essential, kind, body)| (essential, boxed(&kind, &[body])))
+            .collect(),
     })
+}
+
+impl Thumbnail {
+    /// A HEIC file with this thumbnail, whose bytes are `data`, as its image.
+    pub fn into_file(self, data: &[u8]) -> Vec<u8> {
+        const VERSION: &[u8] = &[0; 4];
+        let mut associations = vec![0, 0, 0, 1, 0, 1, self.properties.len() as u8];
+        for (index, (essential, _)) in (1..).zip(&self.properties) {
+            associations.push(u8::from(*essential) << 7 | index);
+        }
+        let boxes: Vec<_> = self
+            .properties
+            .iter()
+            .map(|(_, bytes)| &bytes[..])
+            .collect();
+        let properties = [
+            boxed(b"ipco", &boxes),
+            boxed(b"ipma", &[VERSION, &associations]),
+        ];
+        let entry = boxed(b"infe", &[&[2, 0, 0, 0, 0, 1, 0, 0], b"hvc1\0"]);
+        let start = boxed(b"ftyp", &[b"heic", VERSION, b"mif1heic"]);
+        let meta = |offset: u32| {
+            let place = [offset, data.len() as u32].map(u32::to_be_bytes);
+            boxed(
+                b"meta",
+                &[
+                    VERSION,
+                    &boxed(b"hdlr", &[&[0; 8], b"pict", &[0; 13]]),
+                    &boxed(b"pitm", &[VERSION, &[0, 1]]),
+                    &boxed(b"iinf", &[VERSION, &[0, 1], &entry]),
+                    &boxed(b"iprp", &[&properties.concat()]),
+                    // Offset and length take four bytes each.
+                    &boxed(
+                        b"iloc",
+                        &[
+                            VERSION,
+                            &[0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1],
+                            place.as_flattened(),
+                        ],
+                    ),
+                ],
+            )
+        };
+        let offset = start.len() + meta(0).len() + 8;
+        [start, meta(offset as u32), boxed(b"mdat", &[data])].concat()
+    }
+}
+
+fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    [&(body.len() as u32 + 8).to_be_bytes()[..], kind, &body].concat()
+}
+
+/// Whether the item is a picture in HEVC, rather than one put together from
+/// others or in another encoding.
+fn is_hevc(items: &[u8], item: u64) -> Option<bool> {
+    let count = id_size(items)?;
+    for (kind, entry) in Boxes::within(items.get(4 + count..)?) {
+        // Earlier versions have no type.
+        let id = match entry.first()? {
+            2 => 2,
+            3 => 4,
+            _ => return None,
+        };
+        if &kind == b"infe" && number(entry, 4, id, true)? == item {
+            // After a number that says whether it is encrypted.
+            return Some(entry.get(4 + id..10 + id)? == b"\0\0hvc1");
+        }
+    }
+    None
 }
 
 /// The one item that is a thumbnail of `primary`.
@@ -107,8 +196,9 @@ fn only_thumbnail(references: &[u8], primary: u64) -> Option<u64> {
     found
 }
 
-/// The properties of an item, as indices that count from one.
-fn associated(table: &[u8], item: u64) -> Option<Vec<usize>> {
+/// The properties of an item, as indices that count from one. The flag says
+/// whether a reader must understand the property.
+fn associated(table: &[u8], item: u64) -> Option<Vec<(bool, usize)>> {
     let id = id_size(table)?;
     let index = if table.get(3)? & 1 == 1 { 2 } else { 1 };
     let mut at = 8;
@@ -117,10 +207,13 @@ fn associated(table: &[u8], item: u64) -> Option<Vec<usize>> {
         let count = usize::from(*table.get(at + id)?);
         at += id + 1;
         if owner == item {
-            // The highest bit says whether a reader must understand it.
-            let mask = (1 << (index * 8 - 1)) - 1;
-            let one = |n| Some((number(table, at + n * index, index, true)? & mask) as usize);
-            return (0..count).map(one).collect();
+            let flag = 1 << (index * 8 - 1);
+            let one = |n| {
+                let value = number(table, at + n * index, index, true)?;
+                Some((value & flag != 0, (value & !flag) as usize))
+            };
+            // Far fewer than what fits when they are written again.
+            return (0..count).map(one).take(100).collect();
         }
         at += count * index;
     }
@@ -228,8 +321,7 @@ mod tests {
     use super::*;
 
     fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let size = (body.len() as u32 + 8).to_be_bytes();
-        [&size[..], kind, body].concat()
+        super::boxed(kind, &[body])
     }
 
     /// A file whose image is item 1 and whose thumbnail is item 2. The lists name
@@ -264,6 +356,14 @@ mod tests {
                     &[boxed(b"ipco", &properties.concat()), boxed(b"ipma", &table)].concat(),
                 ),
                 boxed(b"iloc", &places),
+                boxed(
+                    b"iinf",
+                    &[
+                        &[0, 0, 0, 0, 0, 1][..],
+                        &boxed(b"infe", b"\x02\0\0\0\0\x02\0\0hvc1\0"),
+                    ]
+                    .concat(),
+                ),
             ];
             boxed(b"meta", &[&[0; 4][..], &parts.concat()].concat())
         };
@@ -276,13 +376,14 @@ mod tests {
     fn a_thumbnail_counts_only_if_it_is_presented_like_the_image() {
         let bytes = file(&[1, 3], &[2, 3], 60);
         let size = bytes.len() as u64;
-        let expected = Thumbnail {
-            side: 320,
-            end: size - 40,
-        };
-        assert_eq!(thumbnail(&bytes, size), Some(expected));
+        let found = thumbnail(&bytes, size).unwrap();
+        assert_eq!(
+            (found.side, found.start, found.length),
+            (320, size - 100, 60)
+        );
         // Reading stops inside the media data.
-        assert_eq!(thumbnail(&bytes[..bytes.len() - 90], size), Some(expected));
+        let start = &bytes[..bytes.len() - 90];
+        assert_eq!(thumbnail(start, size), Some(found));
 
         for (image, thumb) in [
             (&[1, 3][..], &[2][..]),
@@ -322,7 +423,8 @@ mod tests {
             bytes.truncate(bytes.len() - next(2) * next(original.len()));
             let size = (bytes.len() + next(2) * next(1000)) as u64;
             if let Some(found) = thumbnail(&bytes, size) {
-                assert!(found.end <= size && found.side > 0);
+                assert!(found.start + found.length <= size && found.side > 0);
+                assert!(found.into_file(&[7; 60]).len() < original.len() + 500);
             }
         }
     }
