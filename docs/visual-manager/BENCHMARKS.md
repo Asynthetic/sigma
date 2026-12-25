@@ -457,3 +457,74 @@ The [100,000-object frame workload](#regression-against-vm-02), one run per numb
 | `pnpm test:desktop` | Passed |
 
 Not run: a real photo library, a network volume, and a physical trackpad and keyboard. They are part of the [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library).
+
+## Real media (VM-Q1)
+
+Measured on 2026-12-24 at the integrated baseline `be58bf5`, on the machine described in [VM-03](#vm-03-image-system). The operator named four folders: two on an external USB disk (HFS+) and two on the internal one. Files were only read. The tables hold no names.
+
+| Folders | Files | Of these |
+| --- | ---: | --- |
+| External | 5,599 | 2,198 JPG, 1,057 PNG, 537 HEIC, 347 MOV, 309 RAW (ARW, DNG) |
+| Internal | 356 | 106 JPG, 72 HEIC, 41 PNG, 30 MOV, 5 RAW (ARW, RAF) |
+
+The Photos library was not opened, because the operator did not include it.
+
+### Every image
+
+The `corpus` example finds the size of each supported image and decodes it at 512 and 2,048 pixels, six at a time. **4,258 images, no failures, no crash.** The contents of 392 files did not match their extension, mostly JPEG named `.png`. They worked. Times are p50 / p95 in ms, on the external disk:
+
+| Format | Images | Largest | 512 px | 2,048 px |
+| --- | ---: | ---: | ---: | ---: |
+| JPEG named `.jpg` | 2,197 | 24 MP | 7 / 19 | 13 / 41 |
+| PNG | 682 | 17 MP | 31 / 53 | 29 / 79 |
+| HEIC | 537 | 24 MP | 113 / 136 | 106 / 121 |
+| AVIF | 6 | 6 MP | 42 / 63 | 36 / 44 |
+
+HEIC is the slow format. One at a time, a sample of 26 took 45 / 56 ms at 512 pixels, so six at once more than double the time of each. Their embedded thumbnail, 320 or 416 pixels, took 2 ms.
+
+Peak memory of single decodes, 16 images at three sizes, was 0.42 to 1.03 times the estimate that the scheduler uses.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --example corpus -- 6 - FOLDER...
+```
+
+### Browsing
+
+The `workloads` build, with the window active. Two runs each, and one first read of the external folder.
+
+| | Internal, 329 files | External, 5,557 files | External, first read |
+| --- | ---: | ---: | ---: |
+| Folder opened until everything on screen is sharp | 130–165 ms | 204–254 ms | 352 ms |
+| Steady scrolling: longest time without a preview | 0 | 17–25 ms | 25 ms |
+| Fast scrolling: longest time without a preview | 67 ms | 83–108 ms | 141 ms |
+| All files on screen at once | 1.4 s | **No previews** | Not valid |
+| Missed frames per phase | 0–3 | 0–4 | 0–4 |
+| Preview pixels held, highest | 115 MiB | 185 MiB | Not valid |
+| Process footprint, highest | 612 MiB | 595 MiB | Not valid |
+
+Another app came to the front during the overview of the first read, so its later phases are left out. With 5,557 files in view each image is smaller than 16 pixels, and the app draws plain tiles.
+
+### A disk that does not answer
+
+Started as an app bundle, macOS asks whether the app may read a removable disk. Until someone answers, the system call that opens the folder does not return. A sample of the process showed the reader in `opendir`. The window kept drawing for more than two minutes, with 0 to 2 missed frames per phase in the run where it stayed active. It said only `Reading…`, which is now explained after two seconds.
+
+### RAW
+
+Apple's ImageIO, one file at a time, p50:
+
+| | Embedded preview | Developed at 512 px | Developed at 2,048 px |
+| --- | ---: | ---: | ---: |
+| DNG, 29 of 58 files | 1,024 px, 4 ms | 73 ms | 170 ms |
+| RAF, 2 files | 1,920 px, 8 ms | 183 ms | 111 ms |
+| ARW, 5 of 254 files | 1,616 px, 8–15 ms | 55–117 ms | 189–249 ms |
+
+- Proportions and rotation of the preview matched the developed image in every DNG and RAF.
+- ImageIO takes ARW **bytes** for an empty TIFF. It needs the type `com.sony.arw-raw-image` as a hint, or the file's URL. The app reads bytes.
+
+### Benchmark gate
+
+`pnpm bench:check` compared nothing. It matched benchmarks by absolute path, and the baseline comes from another folder. **Earlier results of this gate in this document therefore say nothing.** It now compares all 12 benchmarks, fails when one is missing or slower by more than 15%, and passes. The largest increase was 6%. Hosted runners have other processors, so there it only fails for missing benchmarks.
+
+### Not covered
+
+TIFF and BMP, which the folders did not contain. A network volume, a disk unplugged while reading, a physical trackpad and keyboard, and color or sharpness as judged by eye.

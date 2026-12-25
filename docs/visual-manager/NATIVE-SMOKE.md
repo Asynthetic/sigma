@@ -55,7 +55,7 @@ Everything so far used generated images. This is the operator's check before VM-
 4. Look for files labelled **no preview** or **damaged** that other apps open. RAW and video files have no preview yet.
 5. Press **Cmd+1** to see everything. Large folders fill in slowly, about 180 files per second with the generated ones. Decide whether that needs a cache on disk.
 6. Watch **Memory** in Activity Monitor. Up to about 700 MB was measured with generated files. Note anything above 1.5 GB, or growth when you open folders repeatedly.
-7. If you use an external or network volume, open a folder there and disconnect it while images load. The app should stay responsive.
+7. The first time, macOS asks whether the app may read an external disk. Until you answer, the window says that it is waiting. If you use an external or network volume, open a folder there and disconnect it while images load. The app should stay responsive.
 8. Edit a photo elsewhere and return to the window. It should update.
 9. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
 

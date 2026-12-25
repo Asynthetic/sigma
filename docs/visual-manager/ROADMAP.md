@@ -61,13 +61,38 @@ Implementation is complete for still images. [Architecture](ARCHITECTURE.md#imag
 | Damaged, truncated, unsupported, replaced and deleted files | Met |
 | No growth over repeated folder changes | Met over the cycles in Benchmarks. No run of several hours. |
 | Compatibility wrappers in Tauri | Not done. The Tauri app keeps its own code, so nothing there can regress. |
-| Real photo libraries, RAW, network volumes, wide-gamut color | Not qualified. Fixtures are generated. |
+| Real photos | Met with [4,258 files](BENCHMARKS.md#real-media-vm-q1). Color was not judged by eye. |
+| RAW, network volumes | RAW is feasible but not implemented. Network volumes are not qualified. |
 
 Left for later: previews on disk, tiles above 4,096 pixels, decoding in a separate process, and RAW with a test corpus.
 
 ### Before VM-04
 
-VM-04 is paused until the operator has evaluated VM-03 with a real photo library. The [checklist](NATIVE-SMOKE.md#evaluation-with-a-real-library) says what to look for. Findings from it come first, and until then only fixes and qualification are in scope. PR #80 stays the primary native branch. Nothing is merged into `main` automatically.
+VM-01 to VM-03 are merged into `feat/vm-01-native-discovery`, the primary native branch. PR #80 keeps it open against `main` and is not merged without a new decision. The baseline for comparisons is `be58bf5`.
+
+VM-Q1 tested it with [real media](BENCHMARKS.md#real-media-vm-q1). Still images qualify: 4,258 files without a failure, and memory within its limits. The [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library) by eye, trackpad and keyboard is still open.
+
+### Amendments after VM-Q1
+
+Ordered by what they change for someone with a real library.
+
+| Order | Change | Evidence | Where |
+| --- | --- | --- | --- |
+| 1 | **Store small previews on disk.** Load the overview from them, in sheets that draw many images at once. | With 5,557 files the overview shows no image at all. Lowering the limit of 16 pixels alone would decode every file each time a folder is opened. | New step before VM-05 |
+| 2 | **Use embedded thumbnails for the smallest tiers** when their proportions match, then replace them. | HEIC: 2 ms instead of 45 ms. They made up 14% of the images and are the slowest format. | With order 1 |
+| 3 | **RAW: show the embedded preview.** Developing RAW stays out of scope. | 1,024 to 1,920 pixels in 4 to 15 ms. The formats need a type hint from the extension. | Small step after order 2 |
+| 4 | **Show a still frame for videos.** | 1,238 of 5,955 files are videos and look like unknown files today. | First step of VM-05 |
+| 5 | **Pair Live Photos and RAW with JPEG** as one object. | 70 HEIC and MOV pairs, 2 RAW and JPEG pairs. The pairing has to be in the document format before version 1 is final. | VM-04 format, VM-06 behavior |
+| 6 | **Sign the app and describe why it reads disks.** | macOS asks for each removable disk, and an ad-hoc signature may cause it to ask again. | VM-07, sooner for daily use |
+
+VM-04 keeps its plan. Two additions: reserve a field that groups several files into one object, and treat a volume that does not answer as **unknown**, never as missing files.
+
+### Linux
+
+- **Core:** passes on Linux in CI with Rust 1.96.1, 65 unit and 15 ingestion tests. The additional one covers names that are not valid UTF-8.
+- **Media:** `native/media` is macOS only. Its interface, `probe`, `decode` and `working_bytes`, has no Apple types, so a second implementation can stand beside it. Candidates are libheif, libjpeg-turbo and libraw, or libvips for all formats. Compare speed, memory limits, cancellation and licenses first.
+- **App:** `main.rs` builds only a stub outside macOS. GPUI's Linux platform is untested here.
+- **Test machine:** Ryzen 9 7900X, 62 GB, GeForce RTX 4070 Ti with Vulkan, Wayland, and the libraries above. It has Rust 1.96.1, and the app needs 1.100.1. No graphical session was running. Nothing was built or changed on it.
 
 ### VM-04 plan
 
