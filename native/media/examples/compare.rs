@@ -73,7 +73,10 @@ mod compare {
                             width * height / 1_000_000,
                             megabytes(bytes.len() as u64),
                             megabytes(peak(decoder, &path, target)),
-                            megabytes(working_bytes(&probe(&path).unwrap(), target)),
+                            megabytes(working_bytes(
+                                &probe(&path, &AtomicBool::new(false)).unwrap(),
+                                target
+                            )),
                         );
                     }
                 }

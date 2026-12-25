@@ -1,7 +1,7 @@
 //! Probes and decodes still images with Apple's ImageIO and CoreGraphics.
 //!
-//! Every function blocks and may be called from any thread. Nothing is cached,
-//! scheduled or shared between calls, so concurrency and memory use are the
+//! Every function blocks and may be called from any thread. Nothing is cached or
+//! scheduled here, so concurrency and memory use are the
 //! caller's to bound. One [`decode`] holds the encoded file, up to
 //! [`MAX_ENCODED_BYTES`], ImageIO's working memory, and twice the size of the
 //! returned pixels while it converts them.
@@ -23,7 +23,12 @@ use std::{
     io::{self, Read, Seek},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 use objc2::rc::autoreleasepool;
@@ -39,6 +44,8 @@ pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_SOURCE_PIXELS: u64 = 128 * 1024 * 1024;
 /// What [`probe`] reads before it falls back to the whole file.
 const HEADER_BYTES: u64 = 256 * 1024;
+/// Larger files are read whole by one [`probe`] at a time.
+const SHARED_BYTES: u64 = 16 * 1024 * 1024;
 /// Cancellation is checked between reads of this size.
 const READ_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -63,6 +70,8 @@ pub struct Probe {
     pub format: Format,
     /// The encoding has an alpha channel, which may still be opaque throughout.
     pub has_alpha: bool,
+    /// A PNG that has to be decoded at full size.
+    pub interlaced: bool,
     pub fingerprint: Fingerprint,
 }
 
@@ -115,19 +124,25 @@ pub fn fingerprint(path: &Path) -> Result<Fingerprint, MediaError> {
 /// Reads size and format without decoding pixels.
 ///
 /// Usually only the start of the file is read, so truncation goes unnoticed
-/// until [`decode`].
-pub fn probe(path: &Path) -> Result<Probe, MediaError> {
+/// until [`decode`]. Large files that have to be read whole take turns, because
+/// nobody can tell how much memory a probe needs before it has run.
+///
+/// `cancelled` is checked between reads and while waiting for a turn.
+pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
     if !supported(path) {
         return Err(MediaError::Unsupported);
     }
     let (mut file, fingerprint) = open(path)?;
-    let header = autoreleasepool(|_| header(&mut file, fingerprint.size));
-    unchanged(&file, fingerprint)?;
+    let header = autoreleasepool(|_| header(&mut file, fingerprint.size, cancelled));
+    if !matches!(header, Err(MediaError::Cancelled)) {
+        unchanged(&file, fingerprint)?;
+    }
     header.map(|header| Probe {
         width: header.width,
         height: header.height,
         format: header.format,
         has_alpha: header.has_alpha,
+        interlaced: header.interlaced,
         fingerprint,
     })
 }
@@ -161,6 +176,7 @@ pub fn working_bytes(probe: &Probe, max_pixel: u32) -> u64 {
             let by = shrunk.unwrap_or(1);
             8 * (pixels / (by * by) + result)
         }
+        Format::Png if probe.interlaced => whole,
         Format::Png | Format::Heic | Format::Tiff => (pixels + 24 * result).min(whole),
         Format::Avif | Format::Gif | Format::WebP | Format::Bmp => whole,
     };
@@ -182,10 +198,7 @@ fn decode_observed(
     cancelled: &AtomicBool,
     mut reached: impl FnMut(Stage),
 ) -> Result<Pixels, MediaError> {
-    let proceed = || match cancelled.load(Ordering::Relaxed) {
-        true => Err(MediaError::Cancelled),
-        false => Ok(()),
-    };
+    let proceed = || proceed(cancelled);
     proceed()?;
     if !supported(path) {
         return Err(MediaError::Unsupported);
@@ -220,11 +233,18 @@ fn decode_observed(
     result
 }
 
-fn header(file: &mut File, size: u64) -> Result<Header, MediaError> {
+fn proceed(cancelled: &AtomicBool) -> Result<(), MediaError> {
+    match cancelled.load(Ordering::Relaxed) {
+        true => Err(MediaError::Cancelled),
+        false => Ok(()),
+    }
+}
+
+fn header(file: &mut File, size: u64, cancelled: &AtomicBool) -> Result<Header, MediaError> {
     if size > MAX_ENCODED_BYTES {
         return Err(MediaError::TooLarge);
     }
-    let start = read(file, size.min(HEADER_BYTES), || Ok(()))?;
+    let start = read(file, size.min(HEADER_BYTES), || proceed(cancelled))?;
     let result = Source::new(start).and_then(|source| source.header());
     let needs_rest = match &result {
         // WebP stores its orientation after the pixels.
@@ -235,8 +255,21 @@ fn header(file: &mut File, size: u64) -> Result<Header, MediaError> {
     if !needs_rest || size <= HEADER_BYTES {
         return result;
     }
+    static TURN: Mutex<()> = Mutex::new(());
+    let mut turn = None;
+    while size > SHARED_BYTES && turn.is_none() {
+        proceed(cancelled)?;
+        turn = match TURN.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(guard)) => Some(guard.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                thread::sleep(Duration::from_millis(2));
+                None
+            }
+        };
+    }
     file.rewind().map_err(unavailable)?;
-    Source::new(read(file, size, || Ok(()))?)?.header()
+    Source::new(read(file, size, || proceed(cancelled))?)?.header()
 }
 
 fn open(path: &Path) -> Result<(File, Fingerprint), MediaError> {
@@ -398,6 +431,7 @@ mod tests {
             height: 3000,
             format,
             has_alpha: false,
+            interlaced: false,
             fingerprint: Fingerprint {
                 volume: 0,
                 file: 0,

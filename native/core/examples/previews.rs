@@ -14,11 +14,12 @@ use visual_manager_core::{
 const SAMPLES: usize = 101;
 const LIMITS: Limits = Limits {
     held_bytes: 256 << 20,
-    working_bytes: 512 << 20,
-    jobs: 4,
-    threads: 8,
+    working_bytes: 256 << 20,
+    jobs: 6,
+    threads: 12,
     upload_bytes: u64::MAX,
     parked_bytes: 48 << 20,
+    patience: std::time::Duration::MAX,
 };
 
 fn main() {
@@ -81,6 +82,25 @@ fn main() {
         }
         report("choosing what to paint", count, &mut times);
     }
+
+    // A long look around a large folder: all were on screen, 30 still are.
+    let assets = assets(100_000);
+    let mut previews = Previews::<()>::new(LIMITS);
+    let demand = |&asset| Demand {
+        asset,
+        pixels: 300.,
+        distance: 0.,
+        selected: false,
+        visible: true,
+    };
+    previews.want(assets.iter().map(demand));
+    let mut times = Vec::new();
+    for _ in 0..SAMPLES {
+        let start = Instant::now();
+        previews.want(assets[..30].iter().map(demand));
+        times.push(start.elapsed().as_nanos());
+    }
+    report("frame, 30 of those seen", assets.len(), &mut times);
 }
 
 fn report(operation: &str, count: usize, times: &mut Vec<u128>) {

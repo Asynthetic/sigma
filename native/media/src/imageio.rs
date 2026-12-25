@@ -25,6 +25,7 @@ pub struct Header {
     pub height: u32,
     pub format: Format,
     pub has_alpha: bool,
+    pub interlaced: bool,
 }
 
 /// Encoded bytes and the ImageIO source that reads them.
@@ -105,6 +106,8 @@ impl Source {
             height,
             format,
             has_alpha: has_alpha.unwrap_or(false),
+            // The last byte of the PNG header.
+            interlaced: format == Format::Png && self.bytes.get(28) == Some(&1),
         })
     }
 

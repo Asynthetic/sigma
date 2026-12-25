@@ -67,6 +67,8 @@ pub struct WorkspaceView {
     trace: Option<Trace>,
     pub focus: FocusHandle,
     _ingesting: Option<Task<()>>,
+    /// Looks for more previews to load when none has returned for a while.
+    retry: Option<Task<()>>,
     picker: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
@@ -92,6 +94,7 @@ impl WorkspaceView {
             trace: None,
             focus,
             _ingesting: None,
+            retry: None,
             picker: None,
             _subscriptions: [
                 cx.on_app_quit(|view, _| {
@@ -125,6 +128,7 @@ impl WorkspaceView {
         self.discovery.stop();
         self.images.clear();
         self.previews.clear();
+        self.retry = None;
     }
 
     /// Replaces the workspace contents with those of another folder.
@@ -241,7 +245,8 @@ impl WorkspaceView {
     fn load_previews(&mut self, cx: &mut Context<Self>) {
         while let Some(job) = self.previews.dispatch() {
             let Some(asset) = self.workspace.catalog().get(job.asset) else {
-                self.previews.complete(job.id, Outcome::Cancelled);
+                self.previews
+                    .complete(job.id, Outcome::Failed(Failure::Unavailable));
                 continue;
             };
             let (locator, id, asset) = (asset.locator.clone(), job.id, job.asset);
@@ -254,6 +259,17 @@ impl WorkspaceView {
                 let _ = view.update(cx, |view, cx| view.finish_preview(id, asset, outcome, cx));
             })
             .detach();
+        }
+        if self.previews.is_blocked() && self.retry.is_none() {
+            self.retry = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(loader::LIMITS.patience)
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    view.retry = None;
+                    view.load_previews(cx);
+                });
+            }));
         }
     }
 

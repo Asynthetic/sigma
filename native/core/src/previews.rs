@@ -22,6 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::identity::{AssetId, Fingerprint};
@@ -48,6 +49,9 @@ pub struct Limits {
     /// Estimated working memory of running decoders. A job that needs more than
     /// this on its own runs alone.
     pub working_bytes: u64,
+    /// How long a job may run before others stop waiting for a large one that
+    /// needs its memory. It may be stuck on a volume that does not answer.
+    pub patience: Duration,
     /// Jobs whose results are wanted.
     pub jobs: usize,
     /// Jobs in total, including cancelled ones that have not returned. A read
@@ -244,6 +248,15 @@ impl<T> Entry<T> {
         (self.failure.is_none() && !self.has(tier)).then_some(Work::Decode(TIERS[tier]))
     }
 
+    fn working_bytes(&self, work: Work) -> u64 {
+        match (work, &self.source) {
+            (Work::Decode(side), Some(source)) => {
+                u64::from(source.decode_mib[tier_for(side.into())]) << 20
+            }
+            _ => 0,
+        }
+    }
+
     /// Lower runs first: what the user selected, then anything without a
     /// preview, then sharper previews, then files to check, then guesses.
     fn rank(&self, work: Work) -> Rank {
@@ -280,6 +293,9 @@ struct Running {
     asset: AssetId,
     work: Work,
     working_bytes: u64,
+    /// Value of [`Previews::check`] when it began to read.
+    check: u64,
+    started: Instant,
     cancelled: Arc<AtomicBool>,
     abandoned: bool,
 }
@@ -294,6 +310,8 @@ pub struct Previews<T> {
     shortlist: Vec<AssetId>,
     /// Those that have waited longest, longest last.
     overdue: Vec<AssetId>,
+    /// Something on screen that comes next, as soon as there is enough memory.
+    blocked: Option<AssetId>,
     running: HashMap<JobId, Running>,
     frame: u64,
     dispatches: u64,
@@ -314,6 +332,7 @@ impl<T> Previews<T> {
             wanted: Vec::new(),
             shortlist: Vec::new(),
             overdue: Vec::new(),
+            blocked: None,
             running: HashMap::new(),
             frame: 0,
             dispatches: 0,
@@ -335,6 +354,7 @@ impl<T> Previews<T> {
         self.wanted.clear();
         self.shortlist.clear();
         self.overdue.clear();
+        self.blocked = None;
         self.cap = TOP;
         self.postponed = false;
         (self.stats.held, self.stats.held_bytes) = (0, 0);
@@ -386,6 +406,11 @@ impl<T> Previews<T> {
         self.abandon_obsolete();
         self.shortlist.clear();
         self.overdue.clear();
+        let entries = &self.entries;
+        self.blocked = self.blocked.filter(|asset| {
+            let want = &entries[asset].want;
+            want.frame == self.frame && want.visible
+        });
     }
 
     /// Ranks everything that needs work and keeps the first few.
@@ -418,6 +443,11 @@ impl<T> Previews<T> {
 
     /// Takes the next asset to work on, with what it needs.
     fn take(&mut self) -> Option<(AssetId, Work)> {
+        if let Some(asset) = self.blocked.take()
+            && let Some(work) = self.entries[&asset].next(self.check)
+        {
+            return Some((asset, work));
+        }
         let overdue = (self.dispatches + 1).is_multiple_of(FAIR_SHARE);
         for refilled in [false, true] {
             if refilled {
@@ -436,6 +466,26 @@ impl<T> Previews<T> {
             }
         }
         None
+    }
+
+    /// Takes the most important asset that fits beside the running jobs.
+    fn take_fitting(&mut self) -> Option<(AssetId, Work)> {
+        self.shortlist();
+        let next = |asset| Some((asset, self.entries[&asset].next(self.check)?));
+        let mut candidates = self.shortlist.iter().rev().copied().filter_map(next);
+        // Marked as busy once it runs, so it need not leave the list.
+        candidates.find(|&(asset, work)| self.fits(asset, work))
+    }
+
+    fn fits(&self, asset: AssetId, work: Work) -> bool {
+        let busy = self.working_bytes();
+        busy == 0 || busy + self.entries[&asset].working_bytes(work) <= self.limits.working_bytes
+    }
+
+    /// Whether something waits for memory. If so, call [`Self::dispatch`] again
+    /// after [`Limits::patience`], even if no job has returned by then.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked.is_some()
     }
 
     /// Lists an asset whose next work depends on a job that has just finished.
@@ -548,20 +598,21 @@ impl<T> Previews<T> {
         if active >= self.limits.jobs || self.running.len() >= self.limits.threads {
             return None;
         }
-        let (asset, work) = self.take()?;
-        let entry = &self.entries[&asset];
-        let working_bytes = match (work, &entry.source) {
-            (Work::Decode(side), Some(source)) => {
-                u64::from(source.decode_mib[tier_for(side.into())]) << 20
+        let (mut asset, mut work) = self.take()?;
+        if !self.fits(asset, work) {
+            // Wait rather than let smaller jobs pass, or it might never run.
+            match self.entries[&asset].want.visible {
+                true => self.blocked = Some(asset),
+                false => self.shortlist.push(asset),
             }
-            _ => 0,
-        };
-        let busy = self.working_bytes();
-        // Wait rather than let smaller jobs pass, or a large one might never run.
-        if busy > 0 && busy + working_bytes > self.limits.working_bytes {
-            self.shortlist.push(asset);
-            return None;
+            let patience = self.limits.patience;
+            let mut running = self.running.values();
+            if running.all(|job| job.started.elapsed() < patience) {
+                return None;
+            }
+            (asset, work) = self.take_fitting()?;
         }
+        let working_bytes = self.entries[&asset].working_bytes(work);
 
         self.dispatches += 1;
         let id = JobId(self.dispatches);
@@ -573,6 +624,8 @@ impl<T> Previews<T> {
                 asset,
                 work,
                 working_bytes,
+                check: self.check,
+                started: Instant::now(),
                 cancelled: cancelled.clone(),
                 abandoned: false,
             },
@@ -594,7 +647,6 @@ impl<T> Previews<T> {
         let Some(job) = self.running.remove(&id) else {
             return false;
         };
-        let check = self.check;
         let Some(entry) = self.entries.get_mut(&job.asset) else {
             self.stats.stale += u64::from(!matches!(outcome, Outcome::Cancelled));
             return false;
@@ -618,10 +670,17 @@ impl<T> Previews<T> {
         match outcome {
             Outcome::Cancelled => return false,
             Outcome::Probed(source) => {
-                entry.checked = check;
-                (entry.failure, entry.attempts) = (None, 0);
+                if entry.checked < job.check {
+                    // Attempts otherwise include those to decode, which would
+                    // never end if each successful probe reset them.
+                    entry.attempts = 0;
+                }
+                entry.checked = job.check;
+                entry.failure = None;
                 if entry.source.replace(source) == Some(source) {
-                    return false;
+                    // The last check of the screen makes room for reading ahead.
+                    let visible = entry.want.visible;
+                    return visible && self.is_settled();
                 }
             }
             Outcome::Decoded {
@@ -668,12 +727,15 @@ impl<T> Previews<T> {
                     self.relist(job.asset);
                     return false;
                 }
-                entry.checked = check;
+                entry.checked = job.check;
                 entry.failure = Some(failure);
                 entry.attempts = 0;
                 self.stats.failed += 1;
                 if !temporary {
                     // What is held shows a file that no longer exists.
+                    if job.work == Work::Probe {
+                        entry.source = None;
+                    }
                     let source = entry.source;
                     let (held, stats) = (&mut entry.held, &mut self.stats);
                     held.retain(|held| {
@@ -712,7 +774,7 @@ impl<T> Previews<T> {
             candidates.sort_unstable();
             for (importance, _, asset, tier) in candidates {
                 // Some room to spare avoids doing this for every preview.
-                let enough = if importance == 0 {
+                let enough = if importance <= 1 {
                     budget / 8 * 7
                 } else {
                     budget
@@ -872,6 +934,7 @@ mod tests {
         threads: 4,
         upload_bytes: MIB,
         parked_bytes: 4 * MIB,
+        patience: Duration::from_secs(600),
     };
 
     /// A preview that remembers which revision and size it was decoded from.
@@ -1246,6 +1309,150 @@ mod tests {
     }
 
     #[test]
+    fn a_large_decode_keeps_its_turn_while_new_images_come_into_view() {
+        let ids = assets(400);
+        let limits = Limits {
+            jobs: 6,
+            threads: 12,
+            ..LIMITS
+        };
+        // The last one needs more memory than there is, so it runs alone.
+        let huge = |asset| Source {
+            decode_mib: [if asset == ids[399] { 96 } else { 1 }; 7],
+            ..source(1)
+        };
+        let mut previews = Previews::<Image>::new(limits);
+        previews.want(ids.iter().map(|&id| visible(id, 100.0)));
+        while previews.stats().probes < 400 {
+            let job = previews.dispatch().unwrap();
+            let outcome = match job.work {
+                Work::Probe => Outcome::Probed(huge(job.asset)),
+                Work::Decode(_) => Outcome::Cancelled,
+            };
+            previews.complete(job.id, outcome);
+        }
+        let mut running = Vec::new();
+        for frame in 0..90 {
+            // Four images leave and four others arrive with every frame.
+            let shown = &ids[frame * 4..frame * 4 + 20];
+            let last = Demand {
+                distance: 1.0,
+                ..visible(ids[399], 100.0)
+            };
+            previews.want(shown.iter().map(|&id| visible(id, 100.0)).chain([last]));
+            // The app looks for more work whenever a job returns.
+            for _ in 0..3 {
+                while let Some(job) = previews.dispatch() {
+                    if job.asset == ids[399] {
+                        assert!(frame < 40, "overtaken for {frame} frames");
+                        return;
+                    }
+                    running.push(job);
+                }
+                let job = running.remove(0);
+                previews.complete(job.id, read(&job, 1));
+            }
+        }
+        panic!("never ran");
+    }
+
+    #[test]
+    fn a_job_that_hangs_does_not_stop_smaller_ones() {
+        let ids = assets(3);
+        let limits = Limits {
+            held_bytes: 1 << 30,
+            jobs: 3,
+            patience: Duration::ZERO,
+            ..LIMITS
+        };
+        let mut previews = Previews::new(limits);
+        let demands = [(0, 2000.0), (1, 4000.0), (2, 100.0)].map(|(index, pixels)| Demand {
+            distance: index as f64,
+            ..visible(ids[index], pixels)
+        });
+        previews.want(demands);
+        for _ in &ids {
+            let job = previews.dispatch().unwrap();
+            previews.complete(job.id, read(&job, 1));
+        }
+        let hung = previews.dispatch().unwrap();
+        assert_eq!(hung.asset, ids[0]);
+        let small = previews.dispatch().unwrap();
+        assert_eq!(small.asset, ids[2], "fits beside it");
+        previews.complete(small.id, read(&small, 1));
+        assert!(previews.dispatch().is_none());
+        assert!(previews.is_blocked());
+        // The large one comes next once there is room.
+        previews.want(demands);
+        previews.complete(hung.id, read(&hung, 1));
+        assert_eq!(previews.dispatch().unwrap().asset, ids[1]);
+        assert!(!previews.is_blocked());
+    }
+
+    #[test]
+    fn a_file_that_can_be_probed_but_not_decoded_is_given_up() {
+        for failure in [Failure::Changing, Failure::Unavailable] {
+            let id = assets(1)[0];
+            let mut previews = Previews::<Image>::new(LIMITS);
+            for round in 1..3 {
+                previews.want([visible(id, 100.0)]);
+                while let Some(job) = previews.dispatch() {
+                    let outcome = match job.work {
+                        Work::Probe => read(&job, 1),
+                        Work::Decode(_) => Outcome::Failed(failure),
+                    };
+                    previews.complete(job.id, outcome);
+                    assert!(previews.stats().decodes <= 3 * round, "retried forever");
+                }
+                assert_eq!(previews.failure(id), Some(failure));
+                assert_eq!(previews.stats().decodes, 3 * round);
+                assert!(previews.is_settled());
+                previews.recheck();
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_replaced_by_something_unreadable_loses_its_preview() {
+        let id = assets(1)[0];
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 100.0)]);
+        settle(&mut previews, 1);
+        previews.recheck();
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        assert_eq!(probe.work, Work::Probe);
+        previews.complete(probe.id, Outcome::Failed(Failure::Unsupported));
+        assert_eq!(previews.paint(id, 100.0), None);
+        assert_eq!(previews.stats().held_bytes, 0);
+    }
+
+    #[test]
+    fn a_recheck_also_covers_jobs_that_are_already_running() {
+        let id = assets(1)[0];
+        // A half-written file fails, but is complete when the user returns.
+        let mut previews = Previews::new(LIMITS);
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        previews.complete(probe.id, read(&probe, 1));
+        let decode = previews.dispatch().unwrap();
+        previews.recheck();
+        previews.complete(decode.id, Outcome::Failed(Failure::Corrupt));
+        settle(&mut previews, 2);
+        assert_eq!(previews.failure(id), None);
+        assert_eq!(previews.paint(id, 100.0).unwrap().revision, 2);
+
+        // A check that began before the latest change does not count for it.
+        previews.recheck();
+        previews.want([visible(id, 100.0)]);
+        let probe = previews.dispatch().unwrap();
+        previews.recheck();
+        previews.complete(probe.id, read(&probe, 2));
+        settle(&mut previews, 3);
+        assert_eq!(previews.paint(id, 100.0).unwrap().revision, 3);
+    }
+
+    #[test]
     fn uploads_are_spread_over_frames_without_hiding_what_is_ready() {
         let ids = assets(8);
         let mut previews = Previews::new(LIMITS);
@@ -1301,6 +1508,7 @@ mod tests {
                 jobs: 3,
                 threads: 5,
                 held_bytes: 6 * MIB,
+                patience: Duration::from_secs(seed % 2 * 600),
                 ..LIMITS
             };
             let mut previews = Previews::new(limits);

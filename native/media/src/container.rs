@@ -76,19 +76,25 @@ fn png(bytes: &[u8]) -> Option<()> {
 /// Checks that the metadata and media boxes of HEIC and AVIF fit.
 fn iso_media(bytes: &[u8]) -> bool {
     let mut at = 0;
+    let mut has_pixels = false;
     while let Some(kind) = bytes.get(at + 4..at + 8) {
         let size = match number(bytes, at, 4, true) {
-            Some(0) => return true, // Extends to the end of the file.
+            // Extends to the end of the file.
+            Some(0) => return has_pixels || kind == b"mdat",
             Some(1) => number(bytes, at + 8, 8, true),
             size => size,
         };
         let Some(size) = size.filter(|size| *size >= 8 && fits(bytes, at as u64, *size)) else {
             // Whatever a camera appends after the image need not be a box.
-            return !matches!(kind, b"ftyp" | b"meta" | b"mdat");
+            return has_pixels && !matches!(kind, b"ftyp" | b"meta" | b"mdat");
         };
-        at += size as usize;
+        let end = at + size as usize;
+        // Small images may be stored inside the metadata instead.
+        let within = || bytes[at..end].windows(4).any(|kind| kind == b"idat");
+        has_pixels |= kind == b"mdat" || (kind == b"meta" && within());
+        at = end;
     }
-    true
+    has_pixels
 }
 
 /// Checks that everything the first directory refers to fits: strips or tiles,

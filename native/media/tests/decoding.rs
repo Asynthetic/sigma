@@ -14,7 +14,8 @@ use std::{
 use objc2_core_graphics::kCGColorSpaceDisplayP3;
 use support::{Directory, Source, encode};
 use visual_manager_media::{
-    Format, MAX_ENCODED_BYTES, MediaError, Pixels, decode, fingerprint, probe, supported,
+    Format, MAX_ENCODED_BYTES, MediaError, Pixels, Probe, decode, fingerprint, supported,
+    working_bytes,
 };
 
 const RED: [u8; 4] = [255, 0, 0, 255];
@@ -29,6 +30,10 @@ const AVIF: &[u8] = include_bytes!("fixtures/corners.avif");
 
 fn pixels(path: &Path, max_pixel: u32) -> Result<Pixels, MediaError> {
     decode(path, max_pixel, &AtomicBool::new(false))
+}
+
+fn probe(path: &Path) -> Result<Probe, MediaError> {
+    visual_manager_media::probe(path, &AtomicBool::new(false))
 }
 
 /// The error of both calls, which have to agree.
@@ -347,15 +352,38 @@ fn a_file_cut_short_is_corrupt_in_every_format() {
     for (format, name, bytes) in every_format() {
         // A few trailing bytes may be metadata or an end marker without which
         // the picture is whole, so at least a tenth goes missing.
-        for kept in [90, 75, 50, 25, 10, 2] {
-            let path = directory.file(name, &bytes[..bytes.len() * kept / 100]);
+        let step = bytes.len().div_ceil(500);
+        for kept in (0..bytes.len() * 9 / 10).step_by(step) {
+            let path = directory.file(name, &bytes[..kept]);
             let result = pixels(&path, 48).map(|pixels| pixels.width);
             assert!(
                 matches!(result, Err(MediaError::Corrupt | MediaError::Unsupported)),
-                "{format:?} at {kept}%: {result:?}"
+                "{format:?} cut to {kept} bytes: {result:?}"
             );
         }
     }
+}
+
+#[test]
+fn an_interlaced_png_counts_as_decoded_whole() {
+    let directory = Directory::new();
+    let mut png = encode("public.png", &Source::opaque(400, 300, &corners(400, 300)));
+    let plain = probe(&directory.file("a.png", &png)).unwrap();
+    png[28] = 1;
+    let checksum = crc(&png[12..29]).to_be_bytes();
+    png[29..33].copy_from_slice(&checksum);
+    let interlaced = probe(&directory.file("b.png", &png)).unwrap();
+    assert!(!plain.interlaced && interlaced.interlaced);
+    let more = working_bytes(&interlaced, 64) - working_bytes(&plain, 64);
+    assert!(more > 400 * 300 * 6, "{more}");
+}
+
+#[test]
+fn a_cancelled_probe_stops() {
+    let directory = Directory::new();
+    let path = directory.file("a.jpg", [0; 64]);
+    let result = visual_manager_media::probe(&path, &AtomicBool::new(true));
+    assert_eq!(result.err(), Some(MediaError::Cancelled));
 }
 
 #[test]

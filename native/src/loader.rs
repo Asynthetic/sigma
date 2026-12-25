@@ -4,6 +4,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::Arc,
+    time::Duration,
 };
 
 use gpui::RenderImage;
@@ -23,6 +24,7 @@ pub const LIMITS: Limits = Limits {
     upload_bytes: 8 * MIB,
     // GPUI 0.3 keeps 64 MiB of images that have left the screen.
     parked_bytes: 48 * MIB,
+    patience: Duration::from_secs(3),
 };
 
 pub type Image = Arc<RenderImage>;
@@ -35,7 +37,9 @@ pub fn run(job: &Job, path: &Path) -> Outcome<Image> {
         return crate::workload::synthetic(job, path);
     }
     let work = AssertUnwindSafe(|| match job.work {
-        Work::Probe => media::probe(path).map(|probe| Outcome::Probed(source(&probe))),
+        Work::Probe => {
+            media::probe(path, &job.cancelled).map(|probe| Outcome::Probed(source(&probe)))
+        }
         Work::Decode(side) => media::decode(path, side, &job.cancelled).map(|pixels| {
             let fingerprint = pixels.fingerprint;
             decoded(pixels.width, pixels.height, pixels.bgra, fingerprint)

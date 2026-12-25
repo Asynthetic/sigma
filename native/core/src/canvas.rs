@@ -730,13 +730,19 @@ mod tests {
     fn learning_the_proportions_mid_gesture_leaves_no_jump_behind() {
         let (mut canvas, mut scene, [a, b, _]) = row();
         canvas.resolve_aspect(&mut scene, b, 1.0);
-        assert_eq!(scene.get(b).unwrap().bounds, Rect::new(145., 0., 50., 50.));
+        assert_eq!(
+            scene.get(b).unwrap().bounds,
+            Rect::new(120., -25., 100., 100.)
+        );
 
         drag(&mut canvas, &mut scene, at(10., 10.), at(20., 40.), ONLY);
         canvas.resolve_aspect(&mut scene, a, 1.0);
-        assert_eq!(scene.get(a).unwrap().bounds, Rect::new(35., 30., 50., 50.));
+        assert_eq!(scene.get(a).unwrap().bounds, Rect::new(10., 5., 100., 100.));
         canvas.cancel(&mut scene);
-        assert_eq!(scene.get(a).unwrap().bounds, Rect::new(25., 0., 50., 50.));
+        assert_eq!(
+            scene.get(a).unwrap().bounds,
+            Rect::new(0., -25., 100., 100.)
+        );
     }
 
     #[test]

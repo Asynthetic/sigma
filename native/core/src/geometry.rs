@@ -130,8 +130,8 @@ impl Rect {
         if !(aspect.is_finite() && aspect > 0.0) {
             return self;
         }
-        let width = self.width.min(self.height * aspect);
-        let height = self.height.min(self.width / aspect);
+        let longest = self.width.max(self.height);
+        let (width, height) = (longest * aspect.min(1.0), longest / aspect.max(1.0));
         let fitted = Self::new(
             self.origin.x + (self.width - width) / 2.0,
             self.origin.y + (self.height - height) / 2.0,
@@ -352,6 +352,9 @@ mod tests {
         let square = Rect::new(10., 20., 160., 160.);
         assert_eq!(square.fit_aspect(2.0), Rect::new(10., 60., 160., 80.));
         assert_eq!(square.fit_aspect(0.5), Rect::new(50., 20., 80., 160.));
+        // Turning a photo back and forth does not make it smaller.
+        let photo = square.fit_aspect(1.6);
+        assert_eq!(photo.fit_aspect(0.625).fit_aspect(1.6), photo);
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert_eq!(square.fit_aspect(bad), square);
         }
