@@ -328,9 +328,17 @@ impl Frames {
         frames
     }
 
-    /// Intervals that lasted at least one more refresh than they should.
+    /// Intervals that lasted at least one more refresh than they should. GPUI does
+    /// not know the refresh rate on Linux, where the median interval stands in for
+    /// it. That hides a window which is slow all the time, so compare the interval
+    /// with the display as well.
     pub fn missed(&self) -> usize {
-        let late = |interval: &&Duration| **interval > self.refresh.mul_f64(1.5);
+        let mut sorted = self.intervals.clone();
+        let refresh = match self.refresh {
+            Duration::ZERO => Duration::from_secs_f64(at(&mut sorted, 50) / 1e3),
+            refresh => refresh,
+        };
+        let late = |interval: &&Duration| **interval > refresh.mul_f64(1.5);
         self.intervals.iter().filter(late).count()
     }
 }
