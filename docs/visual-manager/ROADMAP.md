@@ -73,7 +73,7 @@ Previews on disk, embedded thumbnails and RAW previews followed in [VM-03.1 and 
 | Criterion | State |
 | --- | --- |
 | An overview shows pictures | Met for 5,387 real files. At VM-Q1 it showed none. |
-| A known folder opens without decoding | Met. The same overview takes 0.33 s after a restart. |
+| A known folder opens without decoding | Met. The same overview takes 0.29 s after a restart. |
 | Damaged, outdated and foreign cache files | Met. Covered by tests with damage at any place and with several processes. |
 | Limits on size, waiting writes and memory | Met. Memory is 40 to 130 MiB higher than before in one workload, without growth. The cause is not known. |
 | Embedded HEIC thumbnails | Met for 37 files of one phone |
@@ -89,11 +89,12 @@ Implementation is complete. [Architecture](ARCHITECTURE.md#workspace-documents-v
 | Reopening gives identical bounds, paint order and view, in whatever order files arrive | Met. Covered by randomized tests. |
 | Files added, renamed, moved, deleted, disconnected or denied | Met on macOS. Disconnecting was simulated, no real disk was unplugged. |
 | A failed or interrupted save keeps the previous file | Met. Every step was made to fail, and the process was killed at random moments. A power failure was not tested. |
-| Recovery after a crash | Met |
+| Recovery after a crash | Met. Also seen in the running app after a kill. |
 | Undo and redo | Met for everything that changes a document |
 | Tauri canvases stay untouched | Met. Compared byte by byte. |
 | 100,000 objects | Met |
-| Native panels, logging out, a real disk | Needs an operator. See [Workspaces](NATIVE-SMOKE.md#workspaces). |
+| The running app | Seen with generated files: moving, cancelling the save panel, the question before closing, recovery, saving in place, reopening, and a file that went missing and came back. |
+| Choosing a new file name in the panel, logging out, a real disk | Needs an operator. See [Workspaces](NATIVE-SMOKE.md#workspaces). |
 
 An independent review found 19 defects before delivery. Those that lose or change work are fixed, each with a test. The others are listed under [known limits](ARCHITECTURE.md#known-limits).
 
