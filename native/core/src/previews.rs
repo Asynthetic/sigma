@@ -51,6 +51,9 @@ const UPLOAD_OVERHEAD: u64 = 16 << 10;
 /// only once per frame, and one per thread would then take seconds for thousands
 /// of files.
 const BATCH: usize = 32;
+/// Estimated memory of the files in a batch, unless it is a single one. Larger
+/// previews take longer to read, so there is less to gain from sharing.
+const BATCH_BYTES: u64 = 8 << 20;
 /// Attempts at a file that is unavailable or keeps changing.
 const ATTEMPTS: u8 = 3;
 
@@ -674,11 +677,13 @@ impl<T> Previews<T> {
         let batch = first.id;
         let is_cheap = |work| !matches!(work, Work::Decode(_));
         if is_cheap(first.work) {
+            let mut bytes = self.running[&batch].working_bytes;
             while jobs.len() < BATCH
                 && self.blocked.is_none()
                 && let Some((asset, work)) = self.take()
             {
-                if !is_cheap(work) || !self.fits(asset, work) {
+                bytes += self.entries[&asset].working_bytes(work);
+                if !is_cheap(work) || bytes > BATCH_BYTES || !self.fits(asset, work) {
                     self.shortlist.push(asset);
                     break;
                 }
@@ -1565,6 +1570,18 @@ mod tests {
         }
         let decode = previews.dispatch_batch();
         assert_eq!((decode.len(), decode[0].work), (1, Work::Decode(16)));
+
+        // A few large previews fill a batch: 512 x 342 pixels, counted twice.
+        let mut previews = Previews::new(LIMITS);
+        previews.want(ids.iter().map(|&id| visible(id, 10.0)));
+        while previews.stats().found < 200 {
+            for job in previews.dispatch_batch() {
+                previews.complete(job.id, found(1, 16));
+            }
+        }
+        previews.want(ids[..12].iter().map(|&id| visible(id, 500.0)));
+        let load = previews.dispatch_batch();
+        assert_eq!((load.len(), load[0].work), (5, Work::Load(512)));
 
         // Cancelled threads count as such only when all their jobs are.
         let mut previews = Previews::<Image>::new(LIMITS);
