@@ -12,6 +12,7 @@
 use std::{
     collections::VecDeque,
     fs, io,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -268,7 +269,10 @@ fn read_requests(shared: &Shared, run: fn(Request)) {
     while !slot.closed {
         if let Some(request) = slot.waiting.take() {
             drop(slot);
-            run(request);
+            // A panic must not end the thread, which would use up its place in
+            // the pool. Unwinding drops the request, so its owner sees
+            // `Interrupted`. Nothing else is shared with the traversal.
+            let _ = catch_unwind(AssertUnwindSafe(|| run(request)));
             slot = shared.slot.lock().unwrap();
         } else {
             slot.idle += 1;
@@ -431,6 +435,21 @@ mod tests {
         }
     }
 
+    /// Waits for the next batch and returns the end it carries.
+    fn outcome(discovery: &mut Discovery) -> Option<ScanEnd> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match discovery.poll() {
+                Poll::Batch(batch) => return batch.end,
+                Poll::Idle => panic!("no outcome"),
+                Poll::Pending => {
+                    assert!(Instant::now() < deadline, "discovery stalled");
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
     #[test]
     fn readers_stuck_in_a_system_call_stay_bounded_and_the_latest_request_wins() {
         static STUCK: AtomicUsize = AtomicUsize::new(0);
@@ -535,15 +554,27 @@ mod tests {
     fn a_reader_that_vanishes_is_reported_as_interrupted() {
         let mut discovery = Discovery::with_runner(drop);
         discovery.start("any".into(), LIMITS).unwrap();
-        let end = loop {
-            match discovery.poll() {
-                Poll::Pending => thread::sleep(Duration::from_millis(1)),
-                Poll::Batch(batch) => break batch.end,
-                Poll::Idle => panic!("no outcome"),
-            }
-        };
-        assert_eq!(end, Some(ScanEnd::Interrupted));
+        assert_eq!(outcome(&mut discovery), Some(ScanEnd::Interrupted));
         assert!(matches!(discovery.poll(), Poll::Idle));
+    }
+
+    #[test]
+    fn panicking_traversals_are_interrupted_and_do_not_use_up_the_readers() {
+        fn fail(request: Request) {
+            assert!(request.root != Path::new("panic"), "expected by this test");
+            request.run();
+        }
+        let mut discovery = Discovery::with_runner(fail);
+        for _ in 0..=MAX_READERS {
+            discovery.start("panic".into(), LIMITS).unwrap();
+            assert_eq!(outcome(&mut discovery), Some(ScanEnd::Interrupted));
+        }
+        discovery.start("missing".into(), LIMITS).unwrap();
+        assert!(matches!(
+            outcome(&mut discovery),
+            Some(ScanEnd::RootUnavailable(_))
+        ));
+        wait_until(|| discovery.busy_readers() == 0);
     }
 
     #[test]
