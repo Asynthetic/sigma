@@ -244,9 +244,10 @@ impl Script<'_> {
             let stats: Vec<_> = stage.tiles.iter().map(|tile| tile.player.stats()).collect();
             (shown, stage.ticks, stats, painting, copying)
         })?;
+        let active = self.cx.update(|window, _| window.is_window_active()).ok()?;
         let percent = |cpu: Duration| 100. * cpu.as_secs_f64() / elapsed.as_secs_f64();
         println!(
-            "  playing {:.1} s: {ticks} display ticks; cpu {:.1}% of one core (main thread \
+            "  playing {:.1} s, window active {active}: {ticks} display ticks; cpu {:.1}% of one core (main thread \
              {:.1}%), decoder processes {:.1}%, footprint {:.0} MB",
             elapsed.as_secs_f64(),
             percent(after.cpu - usage.cpu),

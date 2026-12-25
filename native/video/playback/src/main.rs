@@ -10,7 +10,11 @@
 //!
 //! `--max <pixels>` limits the longest side of a surface. `--unconverted` shows
 //! the decoder's surfaces as they are, and `--images` takes the way of still
-//! images through the CPU. Both exist for comparison.
+//! images through the CPU. Both exist for comparison. `--defaults` keeps GPUI's
+//! limit of 30 frames per second for a window that is not active.
+//!
+//! The window of a script never takes the focus, so it does not catch what someone
+//! is typing, and stays above the others: a covered window gets no display ticks.
 
 #[cfg(target_os = "macos")]
 mod measure;
@@ -31,18 +35,22 @@ fn main() {
     use std::{path::PathBuf, rc::Rc};
 
     use gpui::{
-        Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+        Application, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point,
+        prelude::*, px, size,
     };
     use visual_manager_video::player::{Options, Output};
 
     let mut options = Options::default();
     let mut files: Vec<PathBuf> = Vec::new();
     let mut mode = None;
+    // Videos go on at their own rate while another window has the focus.
+    let mut inactive = None;
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some(flag @ ("--script" | "--together" | "--surfaces")) => mode = Some(flag.to_owned()),
             Some("--unconverted") => options.output = Output::Unconverted,
+            Some("--defaults") => inactive = WindowOptions::default().inactive_frame_interval,
             Some("--images") => options.output = Output::Bgra,
             Some("--max") => {
                 let value = arguments
@@ -64,10 +72,23 @@ fn main() {
     }
     let platform = Rc::new(gpui_platform_macos::MacPlatform::new(false));
     Application::with_platform(platform).run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        let scripted = mode.is_some();
+        let mut bounds = Bounds::centered(None, size(px(1280.), px(720.)), cx);
+        if scripted && let Some(display) = cx.primary_display() {
+            let area = display.visible_bounds();
+            let corner = size(px(960.), px(540.));
+            let origin = area.bottom_right() - point(corner.width, corner.height);
+            bounds = Bounds::new(origin, corner);
+        }
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                inactive_frame_interval: inactive,
+                focus: !scripted,
+                kind: match scripted {
+                    true => WindowKind::PopUp,
+                    false => WindowKind::Normal,
+                },
                 titlebar: Some(TitlebarOptions {
                     title: Some("Playback experiment".into()),
                     ..Default::default()
@@ -95,6 +116,8 @@ fn main() {
         })
         .detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        cx.activate(true);
+        if !scripted {
+            cx.activate(true);
+        }
     });
 }

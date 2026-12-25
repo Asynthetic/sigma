@@ -13,15 +13,18 @@ use std::{
 };
 
 use objc2::runtime::ProtocolObject;
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
 use objc2_core_video::*;
 use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLTexture,
 };
 use visual_manager_video::player::{Options, Picture, Player};
 
-const FRAMES: usize = 200;
+use crate::measure::own;
 
+const FRAMES: usize = 100;
+
+/// Opens and closes the file again and again with the same texture cache.
 pub fn follow(path: &Path, options: Options) {
     let device = MTLCreateSystemDefaultDevice().expect("a GPU");
     let mut cache = ptr::null_mut();
@@ -36,6 +39,25 @@ pub fn follow(path: &Path, options: Options) {
         CFRetained::from_raw(NonNull::new(cache).expect("a texture cache"))
     };
 
+    let megabytes = || own().footprint / 1_000_000;
+    let before = megabytes();
+    play(path, options, &cache, true);
+    let mut after = Vec::new();
+    for _ in 0..30 {
+        play(path, options, &cache, false);
+        after.push(megabytes());
+    }
+    println!("  footprint before {before} MB, after each of 30 closes {after:?}");
+    std::thread::sleep(Duration::from_secs(2));
+    print!("  2 s later {} MB", megabytes());
+    // GPUI has no way to flush its cache. Drawing a tiny surface does instead.
+    drop(texture(&cache, &tiny(), 0));
+    print!(", after a texture of another surface {} MB", megabytes());
+    cache.flush(0);
+    println!(", without cached textures {} MB", megabytes());
+}
+
+fn play(path: &Path, options: Options, cache: &CVMetalTextureCache, report: bool) {
     let mut player = Player::open(path.to_owned(), options);
     let mut now = Instant::now();
     player.play(now);
@@ -64,31 +86,14 @@ pub fn follow(path: &Path, options: Options) {
         surfaces.insert(surface.id());
         let format = CVPixelBufferGetPixelFormatType(buffer).to_be_bytes();
         formats.insert(String::from_utf8_lossy(&format).into_owned());
-        for (plane, format) in [(0, MTLPixelFormat::R8Unorm), (1, MTLPixelFormat::RG8Unorm)] {
+        for plane in 0..2 {
             let start = Instant::now();
-            let mut texture = ptr::null_mut();
-            // SAFETY: the buffer has both planes in these formats.
-            let status = unsafe {
-                CVMetalTextureCache::create_texture_from_image(
-                    None,
-                    &cache,
-                    buffer,
-                    None,
-                    format,
-                    CVPixelBufferGetWidthOfPlane(buffer, plane),
-                    CVPixelBufferGetHeightOfPlane(buffer, plane),
-                    plane,
-                    NonNull::from(&mut texture),
-                )
-            };
-            assert_eq!(status, 0, "GPUI could not draw this format");
-            // SAFETY: a successful call hands over one reference.
-            let texture = unsafe { CFRetained::from_raw(NonNull::new(texture).unwrap()) };
+            let texture = texture(cache, buffer, plane);
             let metal = CVMetalTextureGetTexture(&texture).expect("a texture");
             making += start.elapsed();
             let below = metal.iosurface().expect("a texture on a surface");
             assert_eq!((below.id(), metal.iosurfacePlane()), (surface.id(), plane));
-            assert!(shares_memory(buffer, plane, &metal));
+            assert!(!report || shares_memory(buffer, plane, &metal));
         }
         held.push(picture);
         if held.len() > 3 {
@@ -96,16 +101,67 @@ pub fn follow(path: &Path, options: Options) {
         }
     }
     let stats = player.stats();
-    println!(
-        "{frames} frames in {formats:?}: {} surfaces in turn, textures in {:.1} µs per frame, all \
+    if report {
+        println!(
+            "{frames} frames in {formats:?}: {} surfaces in turn, textures in {:.1} µs per frame, all \
          on the memory of the surface; decoder's own pool {}, converted {:.2} ms per frame, \
          waited {:.1} ms",
-        surfaces.len(),
-        making.as_secs_f64() * 1e6 / frames.max(1) as f64,
-        stats.shared_pool,
-        stats.converting.as_secs_f64() * 1e3 / stats.decoded.max(1) as f64,
-        stats.starved.as_secs_f64() * 1e3,
-    );
+            surfaces.len(),
+            making.as_secs_f64() * 1e6 / frames.max(1) as f64,
+            stats.shared_pool,
+            stats.converting.as_secs_f64() * 1e3 / stats.decoded.max(1) as f64,
+            stats.starved.as_secs_f64() * 1e3,
+        );
+    }
+    drop(held);
+    if let Some(thread) = player.close() {
+        thread.join().expect("the decoding thread panicked");
+    }
+}
+
+/// The same call as in GPUI's renderer.
+fn texture(
+    cache: &CVMetalTextureCache,
+    buffer: &CVPixelBuffer,
+    plane: usize,
+) -> CFRetained<CVMetalTexture> {
+    let mut texture = ptr::null_mut();
+    // SAFETY: the buffer has both planes in these formats, and a successful call
+    // hands over one reference.
+    unsafe {
+        let status = CVMetalTextureCache::create_texture_from_image(
+            None,
+            cache,
+            buffer,
+            None,
+            [MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm][plane],
+            CVPixelBufferGetWidthOfPlane(buffer, plane),
+            CVPixelBufferGetHeightOfPlane(buffer, plane),
+            plane,
+            NonNull::from(&mut texture),
+        );
+        assert_eq!(status, 0, "GPUI could not draw this format");
+        CFRetained::from_raw(NonNull::new(texture).unwrap())
+    }
+}
+
+/// A black surface of 16 x 16 pixels.
+pub fn tiny() -> CFRetained<CVPixelBuffer> {
+    let shared = CFDictionary::<CFString, CFType>::empty();
+    let mut buffer = ptr::null_mut();
+    // SAFETY: the key is a valid string, and a successful call hands over one
+    // reference.
+    unsafe {
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[kCVPixelBufferIOSurfacePropertiesKey],
+            &[shared.as_ref()],
+        );
+        let format = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+        let out = NonNull::from(&mut buffer);
+        let status = CVPixelBufferCreate(None, 16, 16, format, Some(attributes.as_opaque()), out);
+        assert_eq!(status, 0);
+        CFRetained::from_raw(NonNull::new(buffer).unwrap())
+    }
 }
 
 /// Changes the first byte of a plane, looks for it in the texture, and puts it

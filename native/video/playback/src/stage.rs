@@ -39,6 +39,7 @@ pub struct Stage {
     focus: FocusHandle,
     ticking: bool,
     pub ticks: usize,
+    evicting: bool,
     /// Time in the calls that hand a frame to GPUI, in milliseconds.
     pub painting: Rc<RefCell<Vec<f64>>>,
 }
@@ -53,6 +54,7 @@ impl Stage {
             focus,
             ticking: false,
             ticks: 0,
+            evicting: false,
             painting: Rc::default(),
         }
     }
@@ -71,8 +73,20 @@ impl Stage {
     }
 
     /// Drops the frames as well, once GPUI has drawn without them.
+    ///
+    /// GPUI's texture cache then still holds those of the last second. CoreVideo
+    /// lets go of them when a later texture is made, so a tiny one is drawn.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<JoinHandle<()>> {
         cx.notify();
+        cx.spawn(async move |stage, cx| {
+            let age = Duration::from_millis(1_200);
+            cx.background_executor().timer(age).await;
+            let _ = stage.update(cx, |stage, cx| {
+                stage.evicting = true;
+                cx.notify();
+            });
+        })
+        .detach();
         let tiles = std::mem::take(&mut self.tiles);
         tiles
             .into_iter()
@@ -168,6 +182,7 @@ impl Render for Stage {
             })
             .collect();
         let painting = self.painting.clone();
+        let evicting = std::mem::take(&mut self.evicting) && tiles.is_empty();
         div()
             .size_full()
             .bg(black())
@@ -177,6 +192,10 @@ impl Render for Stage {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
+                        if evicting {
+                            let corner = Bounds::new(bounds.origin, size(px(1.), px(1.)));
+                            window.paint_surface(corner, crate::surfaces::tiny());
+                        }
                         let columns = (tiles.len() as f32).sqrt().ceil().max(1.) as usize;
                         for (index, (picture, image, shown)) in tiles.into_iter().enumerate() {
                             let area = place(bounds, &picture, index, columns);
