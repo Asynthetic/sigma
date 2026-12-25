@@ -29,7 +29,7 @@ use crate::{
         ActualSize, Cancel, CloseWindow, FitAll, FitSelection, OpenFolder, SelectAll,
         ToggleDiagnostics, ZoomIn, ZoomOut,
     },
-    loader::{self, Image, LIMITS},
+    loader::{self, Batch, Image, LIMITS},
     theme::Theme,
     trace::Trace,
 };
@@ -84,6 +84,10 @@ pub struct WorkspaceView {
     _ingesting: Option<Task<()>>,
     /// Looks for more previews to load when none has returned for a while.
     retry: Option<Task<()>>,
+    /// Running batches of several jobs.
+    batches: Vec<Arc<Batch>>,
+    /// Waits to take back what a slow batch has not begun.
+    overdue: Option<Task<()>>,
     picker: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
@@ -113,6 +117,8 @@ impl WorkspaceView {
             focus,
             _ingesting: None,
             retry: None,
+            batches: Vec::new(),
+            overdue: None,
             picker: None,
             _subscriptions: [
                 cx.on_app_quit(|view, _| {
@@ -147,6 +153,7 @@ impl WorkspaceView {
         self.images.clear();
         self.previews.clear();
         self.retry = None;
+        self.overdue = None;
     }
 
     /// Replaces the workspace contents with those of another folder.
@@ -309,20 +316,42 @@ impl WorkspaceView {
             if jobs.is_empty() {
                 break;
             }
-            let cache = self.cache.clone();
+            let shared = jobs.len() > 1;
+            let batch = Arc::new(Batch::new(jobs));
+            if shared {
+                self.batches.push(batch.clone());
+            }
+            let (cache, working) = (self.cache.clone(), batch.clone());
             let work = cx
                 .background_executor()
-                .spawn(async move { loader::run_batch(jobs, &cache) });
+                .spawn(async move { working.run(&cache) });
             cx.spawn(async move |view, cx| {
-                let outcomes = work.await;
+                let (cheap, time) = work.await;
                 // Without a view there is nobody to show it to.
                 let _ = view.update(cx, |view, cx| {
-                    for (id, asset, outcome) in outcomes {
-                        view.finish_preview(id, asset, outcome, cx);
+                    view.batches.retain(|other| !Arc::ptr_eq(other, &batch));
+                    if cheap > 0 {
+                        view.previews.pace(cheap, time);
                     }
+                    view.finish_batch(&batch, cx);
+                    view.load_previews(cx);
                 });
             })
             .detach();
+        }
+        if !self.batches.is_empty() && self.overdue.is_none() {
+            self.overdue = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(loader::BATCH_PATIENCE).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.overdue = None;
+                    let is_late = |batch: &mut Arc<Batch>| batch.is_late();
+                    for batch in view.batches.extract_if(.., is_late).collect::<Vec<_>>() {
+                        view.previews.pace(1, loader::BATCH_PATIENCE);
+                        view.finish_batch(&batch, cx);
+                    }
+                    view.load_previews(cx);
+                });
+            }));
         }
         if self.previews.is_blocked() && self.retry.is_none() {
             self.retry = Some(cx.spawn(async move |view, cx| {
@@ -334,6 +363,12 @@ impl WorkspaceView {
                     view.load_previews(cx);
                 });
             }));
+        }
+    }
+
+    fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
+        for (id, asset, outcome) in batch.collect() {
+            self.finish_preview(id, asset, outcome, cx);
         }
     }
 
@@ -358,7 +393,6 @@ impl WorkspaceView {
         if changed {
             cx.notify();
         }
-        self.load_previews(cx);
     }
 
     fn pick_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
@@ -804,7 +838,7 @@ mod tests {
     };
     use visual_manager_core::{
         layout,
-        previews::{Limits, TIERS},
+        previews::{Job, Limits, TIERS},
     };
 
     /// Enough files to need several ingestion ticks.
@@ -1394,6 +1428,51 @@ mod tests {
             view.failure(view.workspace.scene().objects()[0].id)
         });
         assert_eq!(failure, Some(Failure::Unavailable));
+    }
+
+    #[gpui::test]
+    fn a_batch_that_hangs_gives_back_its_other_files(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.previews = Previews::new(loader::LIMITS);
+            // Quick files so far, so the next ones share a thread.
+            for _ in 0..3 {
+                view.previews.pace(100, Duration::from_micros(1));
+            }
+            let objects = view.workspace.scene().objects();
+            let ids: Vec<_> = objects.iter().map(|object| object.payload).collect();
+            view.previews.want(ids.iter().map(|&asset| Demand {
+                asset,
+                pixels: 100.0,
+                distance: 0.0,
+                selected: false,
+                visible: true,
+            }));
+            let locator = |job: &Job| {
+                let asset = view.workspace.catalog().get(job.asset);
+                asset.unwrap().locator.clone()
+            };
+            let jobs = view.previews.dispatch_batch().into_iter();
+            let jobs: Vec<_> = jobs.map(|job| (locator(&job), job)).collect();
+            assert_eq!(jobs.len(), 3);
+            // Its thread never gets anywhere.
+            let jobs = jobs.into_iter().map(|(locator, job)| (job, locator));
+            view.batches.push(Arc::new(Batch::new(jobs.collect())));
+            view.load_previews(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(held(&view, 0, cx), [0; 0]);
+        thread::sleep(loader::BATCH_PATIENCE);
+        cx.executor().advance_clock(loader::BATCH_PATIENCE);
+        cx.run_until_parked();
+        for index in 0..3 {
+            assert_ne!(held(&view, index, cx), [0; 0], "{index}");
+        }
     }
 
     #[gpui::test]

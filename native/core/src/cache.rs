@@ -18,7 +18,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -41,7 +41,7 @@ pub const OVERVIEW_SIDE: u32 = 128;
 pub const LARGEST_SIDE: u32 = 512;
 
 /// Changes with the layout of an entry.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"VMPREV\r\n";
 /// Files with longer paths are not stored.
 const MAX_PATH: usize = 4096;
@@ -61,6 +61,8 @@ const USED_AGAIN: Duration = Duration::from_secs(60 * 60);
 const PAUSE: Duration = Duration::from_secs(60);
 /// Some volumes record times in steps of two seconds.
 const TIMESTAMP_STEP: Duration = Duration::from_secs(3);
+/// What is read at the start and at the end of a file, see [`sample`].
+const SAMPLE: u64 = 64 << 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -139,6 +141,45 @@ pub struct Stats {
     pub evicted: u64,
 }
 
+/// What was known before a file was read, for [`Cache::store`].
+#[derive(Clone, Copy, Debug)]
+pub struct Before {
+    at: SystemTime,
+    content: Option<u64>,
+}
+
+impl Before {
+    /// `fingerprint` is the one that the file is expected to have.
+    pub fn now(path: &Path, fingerprint: Option<Fingerprint>) -> Self {
+        Self {
+            at: SystemTime::now(),
+            content: fingerprint.and_then(|fingerprint| sample(path, &fingerprint)),
+        }
+    }
+}
+
+/// Tells contents apart where time stamps cannot. FAT and exFAT have no time of
+/// the last change that programs cannot set, and macOS reports the modification
+/// time instead. So the start and the end of the file are compared as well, which
+/// is where cameras and editors store the rotation. Elsewhere this is zero, or
+/// costs a short read of files that were never touched. None if it cannot be read.
+fn sample(path: &Path, fingerprint: &Fingerprint) -> Option<u64> {
+    // The volumes in question count in steps of at least 10 ms.
+    let is_coarse = fingerprint.modified_ns % 10_000_000 == 0;
+    if fingerprint.changed_ns != fingerprint.modified_ns || !is_coarse {
+        return Some(0);
+    }
+    let mut file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(SAMPLE).read_to_end(&mut bytes).ok()?;
+    if fingerprint.size > SAMPLE {
+        let start = fingerprint.size.saturating_sub(SAMPLE).max(SAMPLE);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.take(SAMPLE).read_to_end(&mut bytes).ok()?;
+    }
+    Some(checksum(3, &bytes))
+}
+
 #[derive(Default)]
 struct Counters {
     hits: AtomicU64,
@@ -152,7 +193,7 @@ struct Counters {
 }
 
 enum Message {
-    Store(Box<Path>, Source, u32, Picture),
+    Store(Box<Path>, Source, u64, u32, Picture),
     #[cfg(test)]
     Flush(Sender<()>),
 }
@@ -225,9 +266,12 @@ impl Cache {
     }
 
     /// Whether there is an overview entry for this revision of a file.
-    pub fn has_overview(&self, path: &Path, fingerprint: Fingerprint) -> bool {
+    pub fn has_overview(&self, path: &Path, fingerprint: Fingerprint, before: Before) -> bool {
         let store = self.store.as_ref().map(|(store, _)| store);
-        store.is_some_and(|store| store.read(path, fingerprint, OVERVIEW_SIDE, 0).is_some())
+        store.zip(before.content).is_some_and(|(store, content)| {
+            let found = store.read(path, fingerprint, content, OVERVIEW_SIDE, 0);
+            found.is_some()
+        })
     }
 
     fn look_up(
@@ -238,7 +282,9 @@ impl Cache {
         side: u32,
     ) -> Option<(Source, Picture)> {
         let (store, _) = self.store.as_ref()?;
-        let found = store.read(path, fingerprint, entry, side);
+        // Reading the entry first would not help: it is named by path alone.
+        let found = sample(path, &fingerprint)
+            .and_then(|content| store.read(path, fingerprint, content, entry, side));
         match found {
             Some(_) => self.counters.hits.fetch_add(1, Relaxed),
             None => self.counters.misses.fetch_add(1, Relaxed),
@@ -249,7 +295,7 @@ impl Cache {
     /// Queues a preview made for the tier `side`, which must be from
     /// [`OVERVIEW_SIDE`] to [`LARGEST_SIDE`]. Smaller ones are made from it.
     ///
-    /// `began` is a time before the file was opened. A file that had only just
+    /// `before` was made before the file was opened. A file that had only just
     /// changed is not stored: it could change again without a new time stamp,
     /// and the entry would then be wrong for good.
     pub fn store(
@@ -258,16 +304,16 @@ impl Cache {
         source: &Source,
         side: u32,
         picture: &Picture,
-        began: SystemTime,
+        before: Before,
     ) {
         debug_assert!((OVERVIEW_SIDE..=LARGEST_SIDE).contains(&side));
-        let Some((_, sender)) = &self.store else {
+        let (Some((_, sender)), Some(content)) = (&self.store, before.content) else {
             return;
         };
         let bytes = picture.bgra.len() as u64;
         let queued = &self.counters.queued;
         let room = |queued| Some(queued + bytes).filter(|&sum| sum <= self.limits.queued_bytes);
-        if !is_settled(&source.fingerprint, began)
+        if !is_settled(&source.fingerprint, before.at)
             || path.as_os_str().len() > MAX_PATH
             || picture.width.max(picture.height) > side
         {
@@ -278,7 +324,13 @@ impl Cache {
             return;
         }
         if sender
-            .send(Message::Store(path.into(), *source, side, picture.clone()))
+            .send(Message::Store(
+                path.into(),
+                *source,
+                content,
+                side,
+                picture.clone(),
+            ))
             .is_err()
         {
             queued.fetch_sub(bytes, Relaxed);
@@ -352,6 +404,7 @@ impl Store {
         &self,
         path: &Path,
         fingerprint: Fingerprint,
+        content: u64,
         entry: u32,
         side: u32,
     ) -> Option<(Source, Picture)> {
@@ -365,9 +418,10 @@ impl Store {
         let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
         let limit = MAX_ENTRY as u64 + 1;
         (&file).take(limit).read_to_end(&mut bytes).ok()?;
-        let found = decode(&bytes, self.representation, path, fingerprint, side)?;
-        let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
-        if age.is_some_and(|age| age > USED_AGAIN) {
+        let representation = (self.representation, content);
+        let found = decode(&bytes, representation, path, fingerprint, side)?;
+        let used = last_used(&metadata);
+        if used.elapsed().is_ok_and(|age| age > USED_AGAIN) {
             // Only decides what is evicted first.
             let _ = file.set_modified(SystemTime::now());
         }
@@ -391,8 +445,9 @@ impl Store {
         }
     }
 
-    /// Makes an entry visible under its name at once and completely.
-    fn publish(&self, name: &Path, bytes: &[u8]) -> io::Result<()> {
+    /// Makes an entry visible under its name at once and completely. An error
+    /// concerns the folder. False if only this name cannot be used.
+    fn publish(&self, name: &Path, bytes: &[u8]) -> io::Result<bool> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let partial = self.folder.join(format!(
@@ -409,11 +464,11 @@ impl Store {
         // Not flushed to the disk. If the machine stops, the checksum tells.
         let written = file.write_all(bytes);
         drop(file);
-        let published = written.and_then(|()| fs::rename(&partial, name));
-        if published.is_err() {
+        let published = written.is_ok() && fs::rename(&partial, name).is_ok();
+        if !published {
             let _ = fs::remove_file(&partial);
         }
-        published
+        written.map(|()| published)
     }
 }
 
@@ -432,12 +487,12 @@ impl Writer {
     fn run(mut self, messages: Receiver<Message>) {
         for message in messages {
             match message {
-                Message::Store(path, source, side, picture) => {
+                Message::Store(path, source, content, side, picture) => {
                     let bytes = picture.bgra.len() as u64;
                     if self.paused.is_some_and(|since| since.elapsed() < PAUSE) {
                         self.counters.dropped.fetch_add(1, Relaxed);
                     } else {
-                        let stored = self.store(&path, &source, side, picture);
+                        let stored = self.store(&path, &source, content, side, picture);
                         self.paused = stored.is_err().then(Instant::now);
                     }
                     self.counters.queued.fetch_sub(bytes, Relaxed);
@@ -452,6 +507,7 @@ impl Writer {
         &mut self,
         path: &Path,
         source: &Source,
+        content: u64,
         side: u32,
         picture: Picture,
     ) -> io::Result<()> {
@@ -460,9 +516,10 @@ impl Writer {
             self.clean()?;
         }
         if side > OVERVIEW_SIDE {
-            self.write(path, side, source, std::slice::from_ref(&picture))?;
+            self.write(path, side, source, content, std::slice::from_ref(&picture))?;
             let fingerprint = source.fingerprint;
-            let known = self.store.read(path, fingerprint, OVERVIEW_SIDE, 0);
+            let store = &self.store;
+            let known = store.read(path, fingerprint, content, OVERVIEW_SIDE, 0);
             if known.is_some() {
                 return Ok(());
             }
@@ -474,7 +531,7 @@ impl Writer {
                 pictures.push(last.reduced(side));
             }
         }
-        self.write(path, OVERVIEW_SIDE, source, &pictures)
+        self.write(path, OVERVIEW_SIDE, source, content, &pictures)
     }
 
     fn write(
@@ -482,10 +539,15 @@ impl Writer {
         path: &Path,
         entry: u32,
         source: &Source,
+        content: u64,
         pictures: &[Picture],
     ) -> io::Result<()> {
-        let bytes = encode(self.store.representation, path, source, pictures);
-        self.store.publish(&self.store.path(path, entry), &bytes)?;
+        let representation = (self.store.representation, content);
+        let bytes = encode(representation, path, source, pictures);
+        if !self.store.publish(&self.store.path(path, entry), &bytes)? {
+            self.counters.dropped.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         let size = occupied(bytes.len() as u64);
         self.counters.written.fetch_add(1, Relaxed);
         self.counters.written_bytes.fetch_add(size, Relaxed);
@@ -498,7 +560,7 @@ impl Writer {
     }
 
     /// Removes what was left behind and, over the limits, what was not used for
-    /// longest. Counts what remains.
+    /// longest. Counts what remains. Fails if that is still too much.
     fn clean(&mut self) -> io::Result<()> {
         let mut entries = Vec::new();
         for file in fs::read_dir(&self.store.folder)? {
@@ -513,7 +575,7 @@ impl Writer {
             if !metadata.is_file() {
                 continue;
             }
-            let used = metadata.modified().unwrap_or(UNIX_EPOCH);
+            let used = last_used(&metadata);
             if kind == Kind::Partial {
                 if used.elapsed().is_ok_and(|age| age > ABANDONED) {
                     let _ = fs::remove_file(file.path());
@@ -534,8 +596,7 @@ impl Writer {
         let enough_all = enough(all, self.limits.bytes);
         let mut kept = Vec::new();
         for entry in entries {
-            if entry.2 == Kind::Large && large > enough_large {
-                self.evict(&entry.3)?;
+            if entry.2 == Kind::Large && large > enough_large && self.evict(&entry.3) {
                 large -= entry.1;
                 all -= entry.1;
             } else {
@@ -546,22 +607,26 @@ impl Writer {
             if all <= enough_all {
                 break;
             }
-            self.evict(&entry.3)?;
-            all -= entry.1;
+            if self.evict(&entry.3) {
+                all -= entry.1;
+            }
         }
         (self.bytes, self.unseen) = (Some(all), 0);
-        Ok(())
+        match all <= self.limits.bytes {
+            true => Ok(()),
+            false => Err(io::ErrorKind::StorageFull.into()),
+        }
     }
 
-    fn evict(&self, name: &OsStr) -> io::Result<()> {
+    /// Whether the entry is gone. A single one may be locked by the user.
+    fn evict(&self, name: &OsStr) -> bool {
         match fs::remove_file(self.store.folder.join(name)) {
             Ok(()) => {
                 self.counters.evicted.fetch_add(1, Relaxed);
-                Ok(())
+                true
             }
-            // Another process was faster.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+            // Another process may have been faster.
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
         }
     }
 }
@@ -597,13 +662,25 @@ impl Kind {
     }
 }
 
+/// A time in the future comes from a clock that was wrong, and says nothing.
+fn last_used(metadata: &fs::Metadata) -> SystemTime {
+    let soon = SystemTime::now() + Duration::from_secs(60);
+    let used = metadata.modified().ok().filter(|&used| used < soon);
+    used.unwrap_or(UNIX_EPOCH)
+}
+
 fn occupied(bytes: u64) -> u64 {
     bytes.next_multiple_of(BLOCK)
 }
 
 /// Whatever has to match for an entry to be used, in the order of its bytes. The
 /// volume number is left out, because it changes when a disk is mounted again.
-fn identity(representation: u32, path: &Path, fingerprint: &Fingerprint) -> Vec<u8> {
+/// The representation comes with what [`sample`] says about the file.
+fn identity(
+    (representation, content): (u32, u64),
+    path: &Path,
+    fingerprint: &Fingerprint,
+) -> Vec<u8> {
     let path = path.as_os_str().as_encoded_bytes();
     let mut bytes = Vec::with_capacity(MAX_HEADER + path.len());
     bytes.extend(MAGIC);
@@ -611,6 +688,7 @@ fn identity(representation: u32, path: &Path, fingerprint: &Fingerprint) -> Vec<
     // The estimates in an entry are made for these.
     bytes.extend(TIERS.iter().flat_map(|side| side.to_le_bytes()));
     bytes.extend(representation.to_le_bytes());
+    bytes.extend(content.to_le_bytes());
     bytes.extend(fingerprint.file.to_le_bytes());
     bytes.extend(fingerprint.size.to_le_bytes());
     bytes.extend(fingerprint.modified_ns.to_le_bytes());
@@ -623,7 +701,12 @@ fn identity(representation: u32, path: &Path, fingerprint: &Fingerprint) -> Vec<
 /// Identity, source, number of pictures, the size of each and whether it has
 /// transparency, their pixels, and a checksum of all that. `pictures` are ordered
 /// from large to small.
-fn encode(representation: u32, path: &Path, source: &Source, pictures: &[Picture]) -> Vec<u8> {
+fn encode(
+    representation: (u32, u64),
+    path: &Path,
+    source: &Source,
+    pictures: &[Picture],
+) -> Vec<u8> {
     let mut bytes = identity(representation, path, &source.fingerprint);
     bytes.extend(source.width.to_le_bytes());
     bytes.extend(source.height.to_le_bytes());
@@ -656,7 +739,7 @@ fn encode(representation: u32, path: &Path, source: &Source, pictures: &[Picture
 /// picture of at least `side` pixels, or else the largest.
 fn decode(
     bytes: &[u8],
-    representation: u32,
+    representation: (u32, u64),
     path: &Path,
     fingerprint: Fingerprint,
     side: u32,
@@ -672,6 +755,9 @@ fn decode(
         fingerprint,
         decode_mib: [0; TIERS.len()],
     };
+    if source.width == 0 || source.height == 0 {
+        return None;
+    }
     for mib in &mut source.decode_mib {
         *mib = u16::from_le_bytes(rest.take()?);
     }
@@ -825,6 +911,12 @@ mod tests {
         }
     }
 
+    /// For files that do not exist and whose time stamps suffice.
+    fn before(at: SystemTime) -> Before {
+        let content = Some(0);
+        Before { at, content }
+    }
+
     fn source(file: u64) -> Source {
         Source {
             width: 6000,
@@ -855,7 +947,7 @@ mod tests {
 
     fn put(cache: &Cache, path: &str, file: u64, side: u32) -> Picture {
         let picture = picture(side, file);
-        let (path, now) = (Path::new(path), SystemTime::now());
+        let (path, now) = (Path::new(path), before(SystemTime::now()));
         cache.store(path, &source(file), side, &picture, now);
         cache.flush();
         picture
@@ -885,7 +977,7 @@ mod tests {
 
         // Available to the next session, but not written again.
         let next = directory.open();
-        assert!(next.has_overview(path, fingerprint(1)));
+        assert!(next.has_overview(path, fingerprint(1), before(UNIX_EPOCH)));
         put(&next, "/a.jpg", 1, 256);
         assert_eq!(next.stats().written, 1);
         assert_eq!(directory.names().len(), 3);
@@ -901,7 +993,7 @@ mod tests {
             height: 3,
             bgra: (0..240).map(|value| value as u8).collect(),
         };
-        let (path, now) = (Path::new("/icon.png"), SystemTime::now());
+        let (path, now) = (Path::new("/icon.png"), before(SystemTime::now()));
         cache.store(path, &source(1), 128, &small, now);
         cache.flush();
         for side in [32, 64, 128] {
@@ -965,7 +1057,7 @@ mod tests {
             &source(1),
             128,
             &picture(128, 1),
-            SystemTime::now(),
+            before(SystemTime::now()),
         );
         cache.flush();
         assert!(cache.overview(names[0], fingerprint(1), 64).is_some());
@@ -995,7 +1087,7 @@ mod tests {
             height: 2,
             bgra: (0..24).collect(),
         };
-        let (path, now) = (Path::new("/a.jpg"), SystemTime::now());
+        let (path, now) = (Path::new("/a.jpg"), before(SystemTime::now()));
         cache.store(path, &source(1), 128, &tiny, now);
         cache.flush();
         let file = directory.folder().join(&directory.names()[0]);
@@ -1033,16 +1125,16 @@ mod tests {
                 height,
                 ..tiny.clone()
             };
-            let bytes = encode(1, path, &source(1), &[wrong]);
-            let found = decode(&bytes, 1, path, fingerprint(1), 16);
+            let bytes = encode((1, 0), path, &source(1), &[wrong]);
+            let found = decode(&bytes, (1, 0), path, fingerprint(1), 16);
             assert_eq!(
                 found.is_some(),
                 (width, height) == (1, 24),
                 "{width} x {height}"
             );
         }
-        let none = encode(1, path, &source(1), &[]);
-        assert!(decode(&none, 1, path, fingerprint(1), 16).is_none());
+        let none = encode((1, 0), path, &source(1), &[]);
+        assert!(decode(&none, (1, 0), path, fingerprint(1), 16).is_none());
     }
 
     #[test]
@@ -1067,9 +1159,9 @@ mod tests {
                 ..source(file)
             };
             let path = Path::new("/a.jpg");
-            cache.store(path, &source, 128, &picture(128, 1), now);
+            cache.store(path, &source, 128, &picture(128, 1), before(now));
             cache.flush();
-            cache.has_overview(path, fingerprint)
+            cache.has_overview(path, fingerprint, before(UNIX_EPOCH))
         };
         assert!(stored(at(-10), at(-10)));
         assert!(!stored(at(-1), at(-1)));
@@ -1115,7 +1207,9 @@ mod tests {
         }
         let large = |index| cache.picture(&path(index), fingerprint(index), 512);
         assert!(large(39).is_some() && large(1).is_none());
-        let kept = (0..40).filter(|&index| cache.has_overview(&path(index), fingerprint(index)));
+        let kept = (0..40).filter(|&index| {
+            cache.has_overview(&path(index), fingerprint(index), before(UNIX_EPOCH))
+        });
         assert_eq!(kept.count(), 40, "large ones made room");
 
         // Many small ones push out the oldest.
@@ -1128,8 +1222,8 @@ mod tests {
             );
             assert!(directory.bytes() <= limits.bytes);
         }
-        assert!(!cache.has_overview(&path(50), fingerprint(50)));
-        assert!(cache.has_overview(&path(199), fingerprint(199)));
+        assert!(!cache.has_overview(&path(50), fingerprint(50), before(UNIX_EPOCH)));
+        assert!(cache.has_overview(&path(199), fingerprint(199), before(UNIX_EPOCH)));
         assert!(cache.stats().evicted > 100);
     }
 
@@ -1282,7 +1376,13 @@ mod tests {
         assert!(cache.overview(path, fingerprint(1), 16).is_some());
 
         let none = Cache::disabled();
-        none.store(path, &source(1), 128, &picture(128, 1), SystemTime::now());
+        none.store(
+            path,
+            &source(1),
+            128,
+            &picture(128, 1),
+            before(SystemTime::now()),
+        );
         assert!(none.overview(path, fingerprint(1), 16).is_none());
         assert_eq!(none.stats(), Stats::default());
     }
@@ -1298,7 +1398,13 @@ mod tests {
         for index in 0..200 {
             let path = PathBuf::from(format!("/{index}"));
             let picture = picture(128, index);
-            cache.store(&path, &source(index), 128, &picture, SystemTime::now());
+            cache.store(
+                &path,
+                &source(index),
+                128,
+                &picture,
+                before(SystemTime::now()),
+            );
             assert!(cache.counters.queued.load(Relaxed) <= limits.queued_bytes);
         }
         cache.flush();
@@ -1327,7 +1433,13 @@ mod tests {
             let side = [128, 256][(random >> 16) as usize % 2];
             if random >> 24 & 1 == 0 {
                 let picture = picture(side, file);
-                cache.store(&path, &source(file), side, &picture, SystemTime::now());
+                cache.store(
+                    &path,
+                    &source(file),
+                    side,
+                    &picture,
+                    before(SystemTime::now()),
+                );
             } else if let Some(found) = cache.picture(&path, fingerprint(file), side) {
                 // An overview may have been made from either size.
                 let made = [side, 256].map(|side| picture(side, file).reduced(found.width));
@@ -1403,5 +1515,135 @@ mod tests {
         let reduced = strip.reduced(16);
         assert_eq!((reduced.width, reduced.height), (16, 1));
         assert!(reduced.bgra.iter().all(|&value| value == 7));
+    }
+
+    /// A card from a camera: whoever writes the file can also set every time
+    /// stamp it has.
+    #[test]
+    fn a_file_without_a_time_of_change_is_told_apart_by_its_content() {
+        let directory = Directory::new();
+        let cache = directory.open();
+        let path = directory.0.join("photo.jpg");
+        for size in [100_usize, 100_000, 1_000_000] {
+            let coarse = 1_700_000_000_020_000_000;
+            let fingerprint = Fingerprint {
+                size: size as u64,
+                modified_ns: coarse,
+                changed_ns: coarse,
+                ..fingerprint(1)
+            };
+            let source = Source {
+                fingerprint,
+                ..source(1)
+            };
+            let mut content = vec![1; size];
+            fs::write(&path, &content).unwrap();
+            let known = Before::now(&path, Some(fingerprint));
+            cache.store(&path, &source, 128, &picture(128, 1), known);
+            cache.flush();
+            assert!(cache.overview(&path, fingerprint, 128).is_some());
+            for at in [20, size - 20] {
+                content[at] = 6;
+                fs::write(&path, &content).unwrap();
+                assert!(
+                    cache.overview(&path, fingerprint, 128).is_none(),
+                    "{size} {at}"
+                );
+                content[at] = 1;
+            }
+            fs::write(&path, &content).unwrap();
+            assert!(cache.overview(&path, fingerprint, 128).is_some());
+            fs::remove_file(&path).unwrap();
+            assert!(cache.overview(&path, fingerprint, 128).is_none());
+        }
+        // Elsewhere the file is not read.
+        assert_eq!(sample(&path, &fingerprint(1)), Some(0));
+    }
+
+    /// The clock was a year ahead in one session, then was corrected.
+    #[test]
+    fn entries_from_a_wrong_clock_go_first() {
+        let directory = Directory::new();
+        let limits = Limits {
+            bytes: 1 << 20,
+            large_bytes: 512 << 10,
+            ..LIMITS
+        };
+        let path = |index| format!("/{index}.jpg");
+        let cache = Cache::open(directory.folder(), 1, limits);
+        for index in 0..14 {
+            put(&cache, &path(index), index, 128);
+        }
+        cache.flush();
+        let ahead = SystemTime::now() + Duration::from_secs(365 * 24 * 3600);
+        for file in fs::read_dir(directory.folder()).unwrap().flatten() {
+            File::open(file.path())
+                .unwrap()
+                .set_modified(ahead)
+                .unwrap();
+        }
+        let cache = Cache::open(directory.folder(), 1, limits);
+        for index in 100..300 {
+            put(&cache, &path(index), index, 128);
+        }
+        cache.flush();
+        let has = |&index: &u64| {
+            let path = path(index);
+            cache.has_overview(Path::new(&path), fingerprint(index), before(UNIX_EPOCH))
+        };
+        assert_eq!((0..14).filter(has).count(), 0);
+        assert!(has(&299));
+    }
+
+    #[test]
+    fn an_image_without_pixels_is_a_miss() {
+        for (width, height) in [(0, 0), (0, 5), (5, 0)] {
+            let (path, fingerprint) = (Path::new("/a"), fingerprint(1));
+            let source = Source {
+                width,
+                height,
+                ..source(1)
+            };
+            let bytes = encode((1, 0), path, &source, &[picture(16, 1)]);
+            assert!(decode(&bytes, (1, 0), path, fingerprint, 16).is_none());
+        }
+    }
+
+    /// A directory has the name of one entry, and another entry is locked.
+    #[test]
+    fn a_name_that_cannot_be_used_does_not_stop_the_others() {
+        let directory = Directory::new();
+        let limits = Limits {
+            bytes: 1 << 20,
+            ..LIMITS
+        };
+        let cache = Cache::open(directory.folder(), 1, limits);
+        let path = |index| format!("/{index}.jpg");
+        put(&cache, &path(0), 0, 128);
+        cache.flush();
+        let name = |index| {
+            let path = path(index);
+            cache.store.as_ref().unwrap().0.path(Path::new(&path), 128)
+        };
+        File::open(name(0))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        fs::create_dir(name(1)).unwrap();
+        #[cfg(target_os = "macos")]
+        let flag = |flag| {
+            let mut command = std::process::Command::new("chflags");
+            assert!(command.arg(flag).arg(name(0)).status().unwrap().success());
+        };
+        #[cfg(target_os = "macos")]
+        flag("uchg");
+        for index in 1..60 {
+            put(&cache, &path(index), index, 128);
+        }
+        cache.flush();
+        #[cfg(target_os = "macos")]
+        flag("nouchg");
+        assert_eq!(cache.stats().dropped, 1);
+        assert!(cache.stats().evicted > 0);
     }
 }

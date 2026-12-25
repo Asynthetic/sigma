@@ -51,6 +51,8 @@ const UPLOAD_OVERHEAD: u64 = 16 << 10;
 /// only once per frame, and one per thread would then take seconds for thousands
 /// of files.
 const BATCH: usize = 32;
+/// How long a batch should take. It ends early if its jobs turn out to be slower.
+pub const BATCH_TIME: Duration = Duration::from_millis(4);
 /// Estimated memory of the files in a batch, unless it is a single one. Larger
 /// previews take longer to read, so there is less to gain from sharing.
 const BATCH_BYTES: u64 = 8 << 20;
@@ -394,6 +396,8 @@ pub struct Previews<T> {
     check: u64,
     /// Highest tier that lets everything on screen fit into memory.
     cap: usize,
+    /// How many cheap jobs share a thread at the moment.
+    batch: usize,
     uploaded_bytes: u64,
     postponed: bool,
     stats: Stats,
@@ -413,6 +417,7 @@ impl<T> Previews<T> {
             dispatches: 0,
             check: 0,
             cap: TOP,
+            batch: 1,
             uploaded_bytes: 0,
             postponed: false,
             stats: Stats::default(),
@@ -431,6 +436,7 @@ impl<T> Previews<T> {
         self.overdue.clear();
         self.blocked = None;
         self.cap = TOP;
+        self.batch = 1;
         self.postponed = false;
         (self.stats.held, self.stats.held_bytes) = (0, 0);
     }
@@ -678,7 +684,7 @@ impl<T> Previews<T> {
         let is_cheap = |work| !matches!(work, Work::Decode(_));
         if is_cheap(first.work) {
             let mut bytes = self.running[&batch].working_bytes;
-            while jobs.len() < BATCH
+            while jobs.len() < self.batch
                 && self.blocked.is_none()
                 && let Some((asset, work)) = self.take()
             {
@@ -691,6 +697,13 @@ impl<T> Previews<T> {
             }
         }
         jobs
+    }
+
+    /// Learns from a batch of cheap jobs how many of them the next ones should
+    /// have. On a slow volume each gets a thread of its own.
+    pub fn pace(&mut self, jobs: usize, time: Duration) {
+        let fitting = BATCH_TIME.as_secs_f64() / time.as_secs_f64().max(1e-9) * jobs as f64;
+        self.batch = (fitting as usize).clamp(1, (self.batch * 2).min(BATCH));
     }
 
     /// Threads in use, and those of them with a job that is not cancelled.
@@ -1545,6 +1558,7 @@ mod tests {
         let mut previews = Previews::new(LIMITS);
         let demands: Vec<_> = ids.iter().map(|&id| visible(id, 10.0)).collect();
         previews.want(demands.clone());
+        previews.batch = BATCH;
         let (a, b) = (previews.dispatch_batch(), previews.dispatch_batch());
         assert_eq!((a.len(), b.len()), (BATCH, BATCH));
         assert!(previews.dispatch_batch().is_empty(), "two threads");
@@ -1573,6 +1587,7 @@ mod tests {
 
         // A few large previews fill a batch: 512 x 342 pixels, counted twice.
         let mut previews = Previews::new(LIMITS);
+        previews.batch = BATCH;
         previews.want(ids.iter().map(|&id| visible(id, 10.0)));
         while previews.stats().found < 200 {
             for job in previews.dispatch_batch() {
@@ -1585,6 +1600,7 @@ mod tests {
 
         // Cancelled threads count as such only when all their jobs are.
         let mut previews = Previews::<Image>::new(LIMITS);
+        previews.batch = BATCH;
         previews.want(demands.clone());
         let a = previews.dispatch_batch();
         let first = demands.iter().find(|demand| demand.asset == a[0].asset);
@@ -2001,6 +2017,93 @@ mod tests {
                     .expect("settled");
                 assert_eq!(image.revision, revisions[index(demand.asset)]);
             }
+        }
+    }
+
+    /// Milliseconds until each of `count` files on screen is found in the cache,
+    /// nearest first, if looking at one takes `latency(index)` milliseconds.
+    /// Follows what the app does with batches: one ends after [`BATCH_TIME`], and
+    /// after 100 ms it gives back what it has not begun.
+    fn shown_after(count: usize, latency: impl Fn(usize) -> f64) -> Vec<f64> {
+        const PATIENCE: f64 = 100.0;
+        let ids = assets(count);
+        let index = |asset| ids.iter().position(|&id| id == asset).unwrap();
+        let mut previews = Previews::<Image>::new(Limits {
+            held_bytes: 256 * MIB,
+            jobs: 6,
+            threads: 12,
+            ..LIMITS
+        });
+        previews.want(ids.iter().map(|&id| Demand {
+            distance: index(id) as f64,
+            ..visible(id, 100.0)
+        }));
+        let (mut now, mut shown) = (0.0, vec![f64::MAX; count]);
+        // When the app hears of these results, and what the batch says of its pace.
+        type Results = Vec<(Job, bool)>;
+        let mut events: Vec<(f64, Results, (usize, f64))> = Vec::new();
+        loop {
+            loop {
+                let batch = previews.dispatch_batch();
+                if batch.is_empty() {
+                    break;
+                }
+                let (mut elapsed, mut in_time, mut late) = (0.0, Vec::new(), Vec::new());
+                let (shared, mut begun) = (batch.len() > 1, 0);
+                for job in batch {
+                    let begins = elapsed < BATCH_TIME.as_secs_f64() * 1e3;
+                    if begins {
+                        elapsed += latency(index(job.asset));
+                        begun += 1;
+                    }
+                    match shared && begins && elapsed > PATIENCE {
+                        true => late.push((job, true)),
+                        false => in_time.push((job, begins)),
+                    }
+                }
+                let at = |time| now + time;
+                if !late.is_empty() {
+                    events.push((at(elapsed), late, (1, elapsed)));
+                    elapsed = PATIENCE;
+                    begun = 1;
+                }
+                events.push((at(elapsed), in_time, (begun, elapsed)));
+            }
+            events.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let Some((at, results, (jobs, time))) = events.pop() else {
+                return shown;
+            };
+            now = at;
+            previews.pace(jobs, Duration::from_secs_f64(time / 1e3));
+            for (job, done) in results {
+                let outcome = match done {
+                    true => found(1, 128),
+                    false => Outcome::Skipped,
+                };
+                if done {
+                    shown[index(job.asset)] = now;
+                }
+                previews.complete(job.id, outcome);
+            }
+        }
+    }
+
+    #[test]
+    fn slow_files_are_read_in_parallel_and_the_nearest_first() {
+        let last = |shown: &[f64]| shown.iter().copied().fold(0.0, f64::max);
+        // Six at a time, in as many rounds as that takes.
+        assert!(last(&shown_after(20, |_| 50.0)) <= 200.0);
+        assert!(last(&shown_after(1_000, |_| 50.0)[..32]) <= 300.0);
+        // Quick ones share threads, once that is known.
+        assert!(last(&shown_after(1_000, |_| 0.1)) < 25.0);
+    }
+
+    #[test]
+    fn a_file_that_hangs_holds_back_no_other_for_long() {
+        for hung in [2, 50, 150] {
+            let shown = shown_after(200, |index| if index == hung { 60_000.0 } else { 0.1 });
+            let late = |&index: &usize| shown[index] > 250.0;
+            assert_eq!((0..200).filter(late).collect::<Vec<_>>(), [hung]);
         }
     }
 }
