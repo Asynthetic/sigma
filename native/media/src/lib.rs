@@ -45,7 +45,7 @@ pub const MAX_SOURCE_PIXELS: u64 = 128 * 1024 * 1024;
 /// What [`probe`] reads before it falls back to the whole file.
 const HEADER_BYTES: u64 = 256 * 1024;
 /// Larger files are read whole by one [`probe`] at a time.
-const SHARED_BYTES: u64 = 16 * 1024 * 1024;
+const SHARED_BYTES: u64 = 4 * 1024 * 1024;
 /// Cancellation is checked between reads of this size.
 const READ_BYTES: u64 = 4 * 1024 * 1024;
 

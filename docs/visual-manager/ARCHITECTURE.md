@@ -165,7 +165,7 @@ GPUI does not coalesce input itself, but draws at most once per display tick. Th
 
 First-time images are uploaded inside `paint_image` on the main thread. A thousand new images in one frame took 64 ms, which is why the [image system](#image-system-vm-03) limits uploads per frame.
 
-**Diagnostics.** **Cmd+Option+D** shows object counts and plan and paint time in the status bar. The `workloads` feature adds the runner described in [Benchmarks](BENCHMARKS.md#vm-02-spatial-engine) and is absent from normal builds.
+**Diagnostics.** **Shift+Cmd+D** shows object counts and plan and paint time in the status bar. The `workloads` feature adds the runner described in [Benchmarks](BENCHMARKS.md#vm-02-spatial-engine) and is absent from normal builds.
 
 ### Decisions
 
@@ -214,7 +214,7 @@ If everything on screen does not fit into memory, all visible images use a lower
 | Estimated memory of running decoders | 256 MiB, or one larger job alone | Dispatch |
 | Jobs with wanted results | 6 | Dispatch |
 | Jobs in total, with cancelled ones that have not returned | 12 | Dispatch |
-| Reading a whole file over 16 MiB to find its size | One at a time, up to 256 MiB, outside the estimate above | Media crate |
+| Reading a whole file over 4 MiB to find its size | One at a time, up to 256 MiB, outside the estimate above. Smaller ones add at most 48 MiB. | Media crate |
 | New textures per frame | 8 MiB, or one larger preview | `paint`, which falls back to a preview the GPU has |
 | Encoded file, source pixels | 256 MiB, 128 megapixels | Media crate |
 

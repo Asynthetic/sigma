@@ -120,3 +120,23 @@ pub fn encode(kind: &str, source: &Source) -> Vec<u8> {
     }
     data.to_vec()
 }
+
+/// The current and the highest physical footprint of this process in bytes.
+#[allow(dead_code)]
+pub fn footprint() -> (u64, u64) {
+    // SAFETY: the structure is plain integers, for which zero is valid, and
+    // its version matches the requested flavor.
+    unsafe {
+        let mut usage: libc::rusage_info_v4 = std::mem::zeroed();
+        let status = libc::proc_pid_rusage(
+            std::process::id() as i32,
+            libc::RUSAGE_INFO_V4,
+            (&raw mut usage).cast(),
+        );
+        assert_eq!(status, 0);
+        (
+            usage.ri_phys_footprint,
+            usage.ri_lifetime_max_phys_footprint,
+        )
+    }
+}

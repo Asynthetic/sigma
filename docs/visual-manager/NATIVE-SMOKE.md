@@ -38,7 +38,7 @@ native/target/release/visual-manager-native "$library"
 1. Images should appear within half a second, nearest to the center first. Scroll steadily: new images should already be there. Scroll fast: placeholders fill in shortly after you stop.
 2. Press **Cmd+1**. All images should fill in within about seven seconds while panning and zooming stay smooth.
 3. Zoom into one image. It should become sharp in steps, without going blank.
-4. Press **Cmd+Option+D**, select an image and compare what it has with what it wants.
+4. Press **Shift+Cmd+D**, select an image and compare what it has with what it wants.
 5. Files that cannot be shown name the reason, such as `JPG · damaged`.
 6. Edit an image in another app and return. The new version should replace the old one without a gap.
 7. Quit while images are loading. The process should exit at once with status 0.
@@ -92,7 +92,7 @@ native/scripts/measure-discovery.sh 100000
 | **Fit All** | Everything filled in |
 | Damaged, empty and unsupported files | Placeholders name the reason |
 | Quit about 0.4 s after launch, while loading | Exited with status 0 within 0.3 s |
-| **View > Show Diagnostics** with an image selected | Named the preview it had and the one it wanted. The shortcut did not arrive as synthetic background input, so check it by hand. |
+| **View > Show Diagnostics** with an image selected | Named the preview it had and the one it wanted. The shortcut did not work: it was **Option+Cmd+D**, which macOS uses to hide the Dock. It is now **Shift+Cmd+D**. |
 | Dark and light appearance | Both readable |
 | Replacing, editing and deleting files | Covered by headless tests with real files |
 

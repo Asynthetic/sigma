@@ -24,7 +24,7 @@ mod compare {
         hint::black_box,
         io::Cursor,
         path::Path,
-        process::{self, Command},
+        process::Command,
         sync::atomic::AtomicBool,
         time::{Duration, Instant},
     };
@@ -32,7 +32,7 @@ mod compare {
     use image::{ImageFormat, ImageReader};
     use visual_manager_media::{decode, probe, working_bytes};
 
-    use crate::support::{Directory, Source, encode};
+    use crate::support::{Directory, Source, encode, footprint};
 
     const TARGETS: [u32; 5] = [128, 256, 512, 1024, 2048];
     /// Each case takes samples for this long, within the bounds below.
@@ -133,25 +133,6 @@ mod compare {
             .trim()
             .parse()
             .unwrap()
-    }
-
-    /// The current and the highest physical footprint of this process in bytes.
-    fn footprint() -> (u64, u64) {
-        // SAFETY: the structure is plain integers, for which zero is valid, and
-        // its version matches the requested flavor.
-        unsafe {
-            let mut usage: libc::rusage_info_v4 = std::mem::zeroed();
-            let status = libc::proc_pid_rusage(
-                process::id() as i32,
-                libc::RUSAGE_INFO_V4,
-                (&raw mut usage).cast(),
-            );
-            assert_eq!(status, 0);
-            (
-                usage.ri_phys_footprint,
-                usage.ri_lifetime_max_phys_footprint,
-            )
-        }
     }
 
     fn megabytes(bytes: u64) -> f64 {

@@ -731,7 +731,10 @@ mod tests {
         thread,
         time::Instant,
     };
-    use visual_manager_core::layout;
+    use visual_manager_core::{
+        layout,
+        previews::{Limits, TIERS},
+    };
 
     /// Enough files to need several ingestion ticks.
     const MANY: usize = 256 * QUEUE_BATCHES * 3;
@@ -1261,6 +1264,125 @@ mod tests {
             view.failure(view.workspace.scene().objects()[0].id)
         });
         assert_eq!(failure, Some(Failure::Unavailable));
+    }
+
+    #[gpui::test]
+    fn a_read_that_never_returns_does_not_stop_the_others(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        fixture.image("b.png");
+        // One pixel, which needs less memory than the others.
+        let mut bmp = [0; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        for (at, value) in [
+            (2, 58),
+            (10, 54),
+            (14, 40),
+            (18, 1),
+            (22, 1),
+            (26, 1),
+            (28, 24),
+        ] {
+            bmp[at] = value;
+        }
+        fs::write(fixture.0.join("c.bmp"), bmp).unwrap();
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        let second = center(&view, 1, cx);
+        cx.simulate_click(second, Modifiers::default());
+        assert_eq!(selected(&view, cx), 1, "it comes before the third");
+
+        // Start over with the first image being read from a volume that does not
+        // answer, and with too little memory for the second beside it.
+        let patience = Duration::from_secs(1);
+        let hung = view.update(cx, |view, cx| {
+            let ids: Vec<_> = {
+                let objects = view.workspace.scene().objects();
+                objects.iter().map(|object| object.payload).collect()
+            };
+            let need = |id| {
+                let source = view.previews.source(id).unwrap();
+                u64::from(source.decode_mib[TIERS.len() - 1]) << 20
+            };
+            let (large, small) = (need(ids[0]), need(ids[2]));
+            assert!(small < large);
+            view.previews = Previews::new(Limits {
+                working_bytes: large + small,
+                patience,
+                ..loader::LIMITS
+            });
+            view.previews.want(ids.iter().map(|&asset| Demand {
+                asset,
+                pixels: 4096.0,
+                distance: 0.0,
+                selected: asset == ids[0],
+                visible: true,
+            }));
+            for _ in &ids {
+                let job = view.previews.dispatch().unwrap();
+                let path = view.workspace.catalog().get(job.asset).unwrap();
+                let outcome = loader::run(&job, path.locator.as_path());
+                view.previews.complete(job.id, outcome);
+            }
+            let hung = view.previews.dispatch().unwrap();
+            assert_eq!(hung.asset, ids[0]);
+            cx.notify();
+            hung
+        });
+        cx.run_until_parked();
+        assert_eq!(held(&view, 1, cx), [0; 0], "no memory");
+        assert_eq!(held(&view, 2, cx), [0; 0], "must not overtake");
+
+        // No frame, input or finished job follows, only the timer.
+        thread::sleep(patience);
+        cx.executor().advance_clock(LIMITS.patience);
+        cx.run_until_parked();
+        assert_eq!(held(&view, 1, cx), [0; 0]);
+        assert_eq!(held(&view, 2, cx).len(), 1, "fits beside the hung read");
+
+        // The timer goes on until the second image has had its turn.
+        view.update(cx, |view, cx| {
+            let failed = Outcome::Failed(Failure::Unsupported);
+            view.finish_preview(hung.id, hung.asset, failed, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(held(&view, 1, cx).len(), 1);
+        cx.executor().advance_clock(LIMITS.patience);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.previews.is_settled());
+            assert!(view.retry.is_none(), "keeps waking up");
+        });
+    }
+
+    #[gpui::test]
+    fn every_shortcut_reaches_its_command(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let (view, cx) = opened(3, cx);
+        cx.update(|window, _| window.activate_window());
+        let shown =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.show_diagnostics);
+        cx.simulate_keystrokes("cmd-shift-d");
+        assert!(shown(cx));
+        cx.simulate_keystrokes("cmd-shift-d");
+        assert!(!shown(cx));
+
+        let zoom =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.canvas.camera().zoom());
+        cx.simulate_keystrokes("cmd-=");
+        assert!(zoom(cx) > 1.0);
+        cx.simulate_keystrokes("cmd-0");
+        assert_eq!(zoom(cx), 1.0);
+        cx.simulate_keystrokes("cmd--");
+        assert!(zoom(cx) < 1.0);
+        cx.simulate_keystrokes("cmd-a");
+        assert_eq!(selected(&view, cx), 3);
+        cx.simulate_keystrokes("cmd-2");
+        let fitted = zoom(cx);
+        cx.simulate_keystrokes("cmd-0 cmd-1");
+        assert_eq!(zoom(cx), fitted, "everything is selected");
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(&view, cx), 0);
     }
 
     #[gpui::test]
