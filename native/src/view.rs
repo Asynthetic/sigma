@@ -938,6 +938,8 @@ impl Render for WorkspaceView {
                 }))
                 .on_action(cx.listener(|view, _: &CheckFiles, _, cx| {
                     view.release();
+                    // The preview of a file may have failed while it was away.
+                    view.previews.recheck();
                     view.survey(view.workspace.known(), cx);
                     cx.notify();
                 }))
