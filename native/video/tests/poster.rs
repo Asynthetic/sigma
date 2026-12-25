@@ -53,6 +53,9 @@ fn both_containers_describe_a_stream_the_same_way() {
         assert_eq!(probe.duration, Some(Duration::from_secs(2)));
         assert!((probe.frame_rate.unwrap() - 24.0).abs() < 0.001);
     }
+    // Only what the edit list shows counts.
+    let trimmed = probe("trimmed.mp4").unwrap().duration.unwrap();
+    assert!(trimmed.abs_diff(Duration::from_millis(1_250)) < Duration::from_millis(2));
     // Nobody knows how long a recording is that was never finished.
     assert_eq!(probe("live.mkv").unwrap().duration, None);
 }
@@ -134,6 +137,7 @@ fn wide_pixels_become_square() {
 fn posters_look_like_those_of_avfoundation() {
     for name in [
         "h264.mp4",
+        "trimmed.mp4",
         "turned-90.mov",
         "turned-180.mov",
         "turned-270.mov",
@@ -175,13 +179,15 @@ fn failures_are_told_apart() {
     let missing = MediaError::Unavailable(std::io::ErrorKind::NotFound);
     assert_eq!(poster(&fixture("missing.mp4"), 64).err(), Some(missing));
     assert_eq!(poster(&fixture("missing.mkv"), 64).err(), Some(missing));
-    for name in ["sound-only.mp4", "generate.sh"] {
-        let error = match name {
-            "generate.sh" => MediaError::Unsupported,
-            _ => MediaError::Corrupt,
-        };
-        assert_eq!(probe(name).err(), Some(error), "{name}");
+    // Files with only sound are not damaged.
+    for name in ["sound-only.mp4", "sound-only.mkv", "generate.sh"] {
+        let unsupported = Some(MediaError::Unsupported);
+        assert_eq!(probe(name).err(), unsupported, "{name}");
+        assert_eq!(poster(&fixture(name), 64).err(), unsupported, "{name}");
     }
+    let whole = fs::read(fixture("sound-only.mp4")).unwrap();
+    let cut = Copy::with("cut.mp4", &whole[..whole.len() / 2]);
+    assert_eq!(poster(&cut.0, 64).err(), Some(MediaError::Corrupt));
     // Neither is what its name says.
     let text = Copy::with("not-a-movie.mkv", b"plain text, and long enough to look at");
     assert_eq!(poster(&text.0, 64).err(), Some(MediaError::Unsupported));

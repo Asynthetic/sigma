@@ -54,9 +54,12 @@ impl Movie {
             let video = AVMediaTypeVideo.ok_or(MediaError::Unsupported)?;
             #[expect(deprecated, reason = "its replacement is asynchronous")]
             let tracks = asset.tracksWithMediaType(video);
-            // AVFoundation does not say whether the file is damaged or has only
-            // sound.
-            let track = tracks.firstObject().ok_or(MediaError::Corrupt)?;
+            let others = || !asset.tracks().is_empty();
+            // A file with only sound is fine. Without any track it is damaged.
+            let track = tracks.firstObject().ok_or_else(|| match others() {
+                true => MediaError::Unsupported,
+                false => MediaError::Corrupt,
+            })?;
             if asset.hasProtectedContent() || !track.canProvideSampleCursors() {
                 return Err(MediaError::Unsupported);
             }

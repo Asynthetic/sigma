@@ -27,6 +27,8 @@ for turn in 90 180 270; do
   ff -display_rotation:v:0 -$turn -i h264.mp4 -c copy turned-$turn.mov
 done
 ff -display_rotation:v:0 -90 -i h264.mkv -c copy turned-90.mkv
+# Begins between two keyframes, so an edit list hides the first frames.
+ff -ss 0.75 -i h264.mp4 -c copy trimmed.mp4
 # One keyframe, and black until the 12th frame.
 ff -f lavfi -i "$(quarters 320x192 24 1),$(black),$(to709)" "${x264[@]}" -g 99 -bf 0 one-key.mp4
 ff -f lavfi -i "$(quarters 320x192 24 1),$(to709 pc)" "${x264[@]}" full-range.mp4
@@ -44,4 +46,5 @@ ff -i pq.mkv -c copy -tag:v hvc1 pq.mp4
 ff -i hlg.mkv -c copy -tag:v hvc1 hlg.mp4
 ff -f lavfi -i "$(quarters 320x192 24 1),$(to709)" -c:v libsvtav1 -preset 6 -crf 30 -svtav1-params "lp=1" av1.mkv 2>/dev/null
 ff -f lavfi -i "sine=d=0.2" -c:a aac sound-only.mp4
+ff -i sound-only.mp4 -c copy sound-only.mkv
 ls -l
