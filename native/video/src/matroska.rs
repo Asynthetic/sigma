@@ -1,0 +1,1139 @@
+//! Reads the video track of a Matroska file: headers, the index, and packets.
+//!
+//! Covers what a poster, a seek and playback of H.264, HEVC and AV1 need, and
+//! nothing else. Every size and offset in the file is untrusted. Elements are
+//! read from positions inside the file, buffers have fixed limits, and each loop
+//! either moves forward or gives up. Damage ends in an error, never in a panic.
+
+use visual_manager_media::MediaError;
+
+type Result<T> = std::result::Result<T, MediaError>;
+
+/// Something that can be read at any position, so tests can use memory.
+pub trait Input {
+    fn len(&self) -> u64;
+    /// Reads up to `buffer.len()` bytes, fewer only at the end of the input.
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize>;
+}
+
+/// Read from the file at once while looking for elements. Audio between two
+/// video packets is usually smaller.
+const WINDOW: usize = 64 * 1024;
+/// The same while passing whole clusters or packets, whose bodies are not wanted.
+const SKIM_WINDOW: usize = 4 * 1024;
+/// Largest `Tracks`, `Info` or `SeekHead`. Codec headers are a few hundred
+/// bytes, and fonts are stored elsewhere.
+const MAX_HEADER: u64 = 4 << 20;
+/// Largest index. Four hours with a cue for every frame take about 8 MiB.
+const MAX_CUES: u64 = 16 << 20;
+/// Largest packet, far above a keyframe of an 8K video.
+const MAX_PACKET: u64 = 64 << 20;
+/// Elements passed without finding a packet before the file counts as damaged.
+const MAX_ELEMENTS: u32 = 100_000;
+/// Clusters visited by a seek in a file without an index.
+const MAX_CLUSTERS: usize = 4_096;
+
+mod id {
+    pub const EBML: u32 = 0x1A45_DFA3;
+    pub const SEGMENT: u32 = 0x1853_8067;
+    pub const SEEK_HEAD: u32 = 0x114D_9B74;
+    pub const INFO: u32 = 0x1549_A966;
+    pub const TRACKS: u32 = 0x1654_AE6B;
+    pub const CUES: u32 = 0x1C53_BB6B;
+    pub const CLUSTER: u32 = 0x1F43_B675;
+    pub const CHAPTERS: u32 = 0x1043_A770;
+    pub const ATTACHMENTS: u32 = 0x1941_A469;
+    pub const TAGS: u32 = 0x1254_C367;
+    pub const TIMESTAMP: u32 = 0xE7;
+    pub const SIMPLE_BLOCK: u32 = 0xA3;
+    pub const BLOCK_GROUP: u32 = 0xA0;
+    pub const BLOCK: u32 = 0xA1;
+    pub const REFERENCE_BLOCK: u32 = 0xFB;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+/// The video track, as its header describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    number: u64,
+    pub codec: Codec,
+    /// `avcC`, `hvcC` or `av1C` contents.
+    pub private: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Size to show, from the container. Zero when absent.
+    pub display: (u32, u32),
+    /// Clockwise, a multiple of 90.
+    pub rotation: u16,
+    pub frame_ns: Option<u64>,
+    /// ISO/IEC 23091-2 code points for primaries, transfer and matrix. 2 means
+    /// unspecified.
+    pub color: [u64; 3],
+    /// Bytes removed from the start of every packet.
+    stripped: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packet {
+    pub pts_ns: i64,
+    pub key: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+struct Element {
+    id: u32,
+    body: u64,
+    /// `None` when the writer did not know it, as in a live recording.
+    size: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Cue {
+    pts_ns: i64,
+    cluster: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Cluster {
+    end: Option<u64>,
+    time: i64,
+}
+
+pub struct Matroska<I> {
+    input: I,
+    window: Vec<u8>,
+    window_at: u64,
+    window_size: usize,
+    read_bytes: u64,
+    segment: u64,
+    end: u64,
+    scale: u64,
+    pub duration_ns: Option<u64>,
+    pub track: Track,
+    first_cluster: u64,
+    cues_at: Option<u64>,
+    cues: Option<Vec<Cue>>,
+    position: u64,
+    cluster: Option<Cluster>,
+}
+
+impl<I: Input> Matroska<I> {
+    /// Reads the headers up to the first cluster.
+    pub fn open(input: I) -> Result<Self> {
+        let end = input.len();
+        let mut this = Self {
+            input,
+            window: Vec::new(),
+            window_at: 0,
+            window_size: WINDOW,
+            read_bytes: 0,
+            segment: 0,
+            end,
+            scale: 1_000_000,
+            duration_ns: None,
+            track: Track {
+                number: 0,
+                codec: Codec::H264,
+                private: Vec::new(),
+                width: 0,
+                height: 0,
+                display: (0, 0),
+                rotation: 0,
+                frame_ns: None,
+                color: [2; 3],
+                stripped: Vec::new(),
+            },
+            first_cluster: 0,
+            cues_at: None,
+            cues: None,
+            position: 0,
+            cluster: None,
+        };
+        let header = this.element(0)?.ok_or(MediaError::Corrupt)?;
+        if header.id != id::EBML {
+            return Err(MediaError::Unsupported);
+        }
+        let mut at = this.after(header)?;
+        let segment = loop {
+            let element = this.element(at)?.ok_or(MediaError::Corrupt)?;
+            if element.id == id::SEGMENT {
+                break element;
+            }
+            at = this.after(element)?;
+        };
+        this.segment = segment.body;
+        if let Some(size) = segment.size {
+            this.end = this.end.min(segment.body.saturating_add(size));
+        }
+        this.headers()?;
+        Ok(this)
+    }
+
+    /// Bytes requested from the input so far.
+    pub fn read_bytes(&self) -> u64 {
+        self.read_bytes
+    }
+
+    fn headers(&mut self) -> Result<()> {
+        let (mut track, mut tracks_at, mut duration) = (None, None, None);
+        let mut at = self.segment;
+        for _ in 0..MAX_ELEMENTS {
+            let Some(element) = self.element(at)? else {
+                break;
+            };
+            match element.id {
+                id::CLUSTER => {
+                    self.first_cluster = at;
+                    break;
+                }
+                id::SEEK_HEAD => {
+                    let body = self.body(element, MAX_HEADER)?;
+                    for seek in children(&body).filter(|child| child.0 == 0x4DBB) {
+                        let target = unsigned(find(seek.1, 0x53AB).unwrap_or_default());
+                        let Some(position) = find(seek.1, 0x53AC).map(unsigned) else {
+                            continue;
+                        };
+                        let position = self.segment.saturating_add(position);
+                        match u32::try_from(target) {
+                            Ok(id::CUES) => self.cues_at = Some(position),
+                            Ok(id::TRACKS) => tracks_at = Some(position),
+                            _ => {}
+                        }
+                    }
+                }
+                id::INFO => {
+                    let body = self.body(element, MAX_HEADER)?;
+                    if let Some(scale) = find(&body, 0x2A_D7B1).map(unsigned) {
+                        // Zero is invalid, and a second per tick is absurd.
+                        self.scale = scale.clamp(1, 1_000_000_000);
+                    }
+                    duration = find(&body, 0x4489).and_then(float);
+                }
+                id::TRACKS => track = Some(video_track(&self.body(element, MAX_HEADER)?)?),
+                id::CUES => self.cues_at = Some(at),
+                _ => {}
+            }
+            at = self.after(element)?;
+        }
+        if let (None, Some(at)) = (&track, tracks_at) {
+            let element = self.element(at)?.filter(|found| found.id == id::TRACKS);
+            let body = self.body(element.ok_or(MediaError::Corrupt)?, MAX_HEADER)?;
+            track = Some(video_track(&body)?);
+        }
+        self.track = track.ok_or(MediaError::Corrupt)?;
+        self.duration_ns = duration
+            .map(|ticks| ticks * self.scale as f64)
+            .filter(|ns| ns.is_finite() && *ns > 0.0 && *ns < i64::MAX as f64)
+            .map(|ns| ns as u64);
+        if self.first_cluster == 0 {
+            return Err(MediaError::Corrupt);
+        }
+        self.rewind();
+        Ok(())
+    }
+
+    /// Starts again at the first packet.
+    pub fn rewind(&mut self) {
+        self.position = self.first_cluster;
+        self.cluster = None;
+    }
+
+    /// Moves to the last keyframe at or before `pts_ns`, so that the next packet
+    /// is that keyframe. Without an index it walks from cluster to cluster and
+    /// stops early after [`MAX_CLUSTERS`].
+    pub fn seek(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<()> {
+        self.load_cues();
+        self.window_size = SKIM_WINDOW;
+        let result = self.find_keyframe(pts_ns, stop);
+        self.window_size = WINDOW;
+        result
+    }
+
+    fn find_keyframe(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<()> {
+        let cues = self.cues.as_deref().unwrap_or_default();
+        let indexed = !cues.is_empty();
+        let index = cues.partition_point(|cue| cue.pts_ns <= pts_ns);
+        // A cue can point at damage or at a cluster without a keyframe.
+        let candidates: Vec<Cue> = cues[..index].iter().rev().take(4).copied().collect();
+        for cue in &candidates {
+            match self.keyframe_in(cue.cluster, cue.pts_ns, pts_ns, stop) {
+                Ok(true) => return Ok(()),
+                Err(error @ (MediaError::Cancelled | MediaError::Unavailable(_))) => {
+                    return Err(error);
+                }
+                Ok(false) | Err(_) => {}
+            }
+        }
+        if index > 0 || !indexed {
+            return self.walk(pts_ns, stop);
+        }
+        self.rewind();
+        Ok(())
+    }
+
+    fn walk(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<()> {
+        let mut clusters = Vec::new();
+        let mut at = self.first_cluster;
+        let mut elements = 0;
+        while clusters.len() < MAX_CLUSTERS && elements < MAX_ELEMENTS {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
+            let Some(element) = self.element(at)? else {
+                break;
+            };
+            elements += 1;
+            if element.id != id::CLUSTER {
+                // A child of a cluster of unknown size is passed the same way.
+                at = self.after(element)?;
+                continue;
+            }
+            if self
+                .cluster_time(element)?
+                .is_some_and(|time| self.nanoseconds(time) > pts_ns)
+            {
+                break;
+            }
+            clusters.push(at);
+            at = match element.size {
+                Some(_) => self.after(element)?,
+                None => element.body,
+            };
+        }
+        // Keyframes are seldom more than a few clusters apart.
+        for cluster in clusters.into_iter().rev().take(64) {
+            if self.keyframe_in(cluster, i64::MAX, pts_ns, stop)? {
+                return Ok(());
+            }
+        }
+        self.rewind();
+        Ok(())
+    }
+
+    /// The timestamp is the first element of a cluster, or the second after a
+    /// checksum.
+    fn cluster_time(&mut self, cluster: Element) -> Result<Option<i64>> {
+        let mut at = cluster.body;
+        for _ in 0..4 {
+            let Some(element) = self.element(at)? else {
+                break;
+            };
+            if element.id == id::TIMESTAMP {
+                let value = unsigned(&self.body(element, 8)?);
+                return Ok(i64::try_from(value).ok());
+            }
+            at = self.after(element)?;
+        }
+        Ok(None)
+    }
+
+    /// Finds the last keyframe of one cluster at or before `pts_ns` and stops in
+    /// front of it. One at `enough` or later ends the search.
+    fn keyframe_in(
+        &mut self,
+        at: u64,
+        enough: i64,
+        pts_ns: i64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let Some(cluster) = self
+            .element(at)?
+            .filter(|element| element.id == id::CLUSTER)
+        else {
+            return Ok(false);
+        };
+        self.enter(cluster)?;
+        let mut found = None;
+        for _ in 0..MAX_ELEMENTS {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
+            let before = (self.position, self.cluster);
+            let Some(block) = self.block(true)? else {
+                break;
+            };
+            if let Some(packet) = block
+                && packet.key
+                && packet.pts_ns <= pts_ns
+            {
+                found = Some(before);
+                if packet.pts_ns >= enough {
+                    break;
+                }
+            }
+        }
+        if let Some((position, cluster)) = found {
+            self.position = position;
+            self.cluster = cluster;
+        }
+        Ok(found.is_some())
+    }
+
+    /// The next packet of the video track in decoding order, or `None` at the end
+    /// of the file. A file that was cut off ends at its last complete packet.
+    pub fn next_packet(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<Packet>> {
+        for _ in 0..MAX_ELEMENTS {
+            if stop() {
+                return Err(MediaError::Cancelled);
+            }
+            if self.cluster.is_some() {
+                if let Some(Some(packet)) = self.block(false)? {
+                    return Ok(Some(packet));
+                }
+                continue;
+            }
+            let Some(element) = self.element(self.position)? else {
+                return Ok(None);
+            };
+            match element.id {
+                id::CLUSTER => self.enter(element)?,
+                _ => self.position = self.after(element)?,
+            }
+        }
+        Err(MediaError::Corrupt)
+    }
+
+    fn enter(&mut self, cluster: Element) -> Result<()> {
+        self.position = cluster.body;
+        self.cluster = Some(Cluster {
+            end: cluster.size.map(|size| cluster.body.saturating_add(size)),
+            time: 0,
+        });
+        Ok(())
+    }
+
+    /// Passes one element of the current cluster and returns the packet if it held
+    /// one of the video track. `None` means that the cluster has ended. With
+    /// `skim`, packets come without their data, which is not read.
+    fn block(&mut self, skim: bool) -> Result<Option<Option<Packet>>> {
+        let Some(mut cluster) = self.cluster else {
+            return Ok(None);
+        };
+        if cluster.end.is_some_and(|end| self.position >= end) {
+            self.cluster = None;
+            return Ok(None);
+        }
+        let Some(element) = self.element(self.position)? else {
+            self.cluster = None;
+            self.position = self.end;
+            return Ok(None);
+        };
+        let top_level = [
+            id::CLUSTER,
+            id::CUES,
+            id::TAGS,
+            id::SEEK_HEAD,
+            id::INFO,
+            id::TRACKS,
+            id::CHAPTERS,
+            id::ATTACHMENTS,
+        ];
+        if top_level.contains(&element.id) {
+            // Only an element of the segment ends a cluster of unknown size.
+            self.cluster = None;
+            return Ok(None);
+        }
+        let next = self.after(element)?;
+        let packet = match element.id {
+            id::TIMESTAMP => {
+                cluster.time = i64::try_from(unsigned(&self.body(element, 8)?)).unwrap_or(0);
+                self.cluster = Some(cluster);
+                None
+            }
+            id::SIMPLE_BLOCK => self.packet(element, cluster.time, None, skim)?,
+            id::BLOCK_GROUP => self.group(element, cluster.time, skim)?,
+            _ => None,
+        };
+        self.position = next;
+        Ok(Some(packet))
+    }
+
+    fn group(&mut self, group: Element, time: i64, skim: bool) -> Result<Option<Packet>> {
+        let end = self.after(group)?;
+        let (mut at, mut block, mut key) = (group.body, None, true);
+        for _ in 0..64 {
+            if at >= end {
+                break;
+            }
+            let Some(element) = self.element(at)? else {
+                break;
+            };
+            match element.id {
+                id::BLOCK => block = Some(element),
+                id::REFERENCE_BLOCK => key = false,
+                _ => {}
+            }
+            at = self.after(element)?;
+        }
+        match block {
+            Some(block) => self.packet(block, time, Some(key), skim),
+            None => Ok(None),
+        }
+    }
+
+    fn packet(
+        &mut self,
+        block: Element,
+        time: i64,
+        key: Option<bool>,
+        skim: bool,
+    ) -> Result<Option<Packet>> {
+        let size = block.size.ok_or(MediaError::Corrupt)?;
+        let mut head = [0; 12];
+        let got = self.peek(block.body, &mut head)?.min(size as usize);
+        let (number, length) = number(&head[..got], false).ok_or(MediaError::Corrupt)?;
+        let [high, low, flags] = *head[..got]
+            .get(length..length + 3)
+            .and_then(|rest| rest.first_chunk::<3>())
+            .ok_or(MediaError::Corrupt)?;
+        if number != self.track.number {
+            return Ok(None);
+        }
+        // Lacing packs several frames into a block. Writers use it for audio.
+        if flags & 0x06 != 0 {
+            return Err(MediaError::Unsupported);
+        }
+        if size > MAX_PACKET {
+            return Err(MediaError::TooLarge);
+        }
+        let start = length as u64 + 3;
+        let ticks = time.saturating_add(i16::from_be_bytes([high, low]).into());
+        let mut data = Vec::new();
+        if !skim {
+            let stripped = self.track.stripped.len();
+            data = vec![0; stripped + (size - start) as usize];
+            data[..stripped].copy_from_slice(&self.track.stripped);
+            let rest = &mut data[stripped..];
+            if self.read(block.body + start, rest)? < rest.len() {
+                return Err(MediaError::Corrupt);
+            }
+        }
+        Ok(Some(Packet {
+            pts_ns: self.nanoseconds(ticks),
+            key: key.unwrap_or(flags & 0x80 != 0),
+            data,
+        }))
+    }
+
+    fn nanoseconds(&self, ticks: i64) -> i64 {
+        ticks.saturating_mul(self.scale as i64)
+    }
+
+    fn load_cues(&mut self) {
+        if self.cues.is_some() {
+            return;
+        }
+        // A damaged index only makes seeking slower.
+        self.cues = Some(self.read_cues().unwrap_or_default());
+    }
+
+    fn read_cues(&mut self) -> Result<Vec<Cue>> {
+        let Some(at) = self.cues_at else {
+            return Ok(Vec::new());
+        };
+        let element = self.element(at)?.filter(|element| element.id == id::CUES);
+        let body = self.body(element.ok_or(MediaError::Corrupt)?, MAX_CUES)?;
+        let mut cues = Vec::new();
+        for (_, point) in children(&body).filter(|child| child.0 == 0xBB) {
+            let Some(time) = find(point, 0xB3).map(unsigned) else {
+                continue;
+            };
+            for (_, place) in children(point).filter(|child| child.0 == 0xB7) {
+                let track = find(place, 0xF7).map(unsigned);
+                let (Some(position), true) = (
+                    find(place, 0xF1).map(unsigned),
+                    track == Some(self.track.number),
+                ) else {
+                    continue;
+                };
+                cues.push(Cue {
+                    pts_ns: self.nanoseconds(i64::try_from(time).unwrap_or(i64::MAX)),
+                    cluster: self.segment.saturating_add(position),
+                });
+            }
+        }
+        cues.sort_by_key(|cue| cue.pts_ns);
+        Ok(cues)
+    }
+
+    /// Reads the header of the element at `at`, or `None` at the end.
+    fn element(&mut self, at: u64) -> Result<Option<Element>> {
+        if at >= self.end {
+            return Ok(None);
+        }
+        let mut head = [0; 12];
+        let got = self.peek(at, &mut head)?;
+        let head = &head[..got];
+        let Some((id, id_length)) = number(head, true) else {
+            return Err(MediaError::Corrupt);
+        };
+        let id = u32::try_from(id).map_err(|_| MediaError::Corrupt)?;
+        let Some((size, size_length)) = number(&head[id_length..], false) else {
+            // The file ends within the header.
+            return match got < 12 {
+                true => Ok(None),
+                false => Err(MediaError::Corrupt),
+            };
+        };
+        let unknown = size == (1 << (7 * size_length)) - 1;
+        Ok(Some(Element {
+            id,
+            body: at + (id_length + size_length) as u64,
+            size: (!unknown).then_some(size),
+        }))
+    }
+
+    fn after(&self, element: Element) -> Result<u64> {
+        let size = element.size.ok_or(MediaError::Corrupt)?;
+        element.body.checked_add(size).ok_or(MediaError::Corrupt)
+    }
+
+    fn body(&mut self, element: Element, limit: u64) -> Result<Vec<u8>> {
+        let size = element.size.ok_or(MediaError::Corrupt)?;
+        if size > limit {
+            return Err(MediaError::TooLarge);
+        }
+        if element.body.saturating_add(size) > self.input.len() {
+            return Err(MediaError::Corrupt);
+        }
+        let mut body = vec![0; size as usize];
+        match self.read(element.body, &mut body)? == body.len() {
+            true => Ok(body),
+            false => Err(MediaError::Corrupt),
+        }
+    }
+
+    /// Fills `buffer` from the window, which moves to `at` if needed.
+    fn peek(&mut self, at: u64, buffer: &mut [u8]) -> Result<usize> {
+        let from = |this: &Self, buffer: &mut [u8]| {
+            let start = usize::try_from(at.checked_sub(this.window_at)?).ok()?;
+            let bytes = this.window.get(start..)?;
+            let count = bytes.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&bytes[..count]);
+            Some(count)
+        };
+        if let Some(count) = from(self, buffer)
+            && count == buffer.len()
+        {
+            return Ok(count);
+        }
+        let mut window = std::mem::take(&mut self.window);
+        window.resize(self.window_size, 0);
+        let count = self.fetch(at, &mut window)?;
+        window.truncate(count);
+        self.window = window;
+        self.window_at = at;
+        Ok(from(self, buffer).unwrap_or(0))
+    }
+
+    /// Reads a body, first from the window and the rest from the file.
+    fn read(&mut self, at: u64, buffer: &mut [u8]) -> Result<usize> {
+        let mut count = 0;
+        if let Some(start) = at
+            .checked_sub(self.window_at)
+            .and_then(|start| usize::try_from(start).ok())
+            && let Some(bytes) = self.window.get(start..)
+        {
+            count = bytes.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&bytes[..count]);
+        }
+        if count < buffer.len() {
+            count += self.fetch(at.saturating_add(count as u64), &mut buffer[count..])?;
+        }
+        Ok(count)
+    }
+
+    fn fetch(&mut self, at: u64, buffer: &mut [u8]) -> Result<usize> {
+        let mut count = 0;
+        while count < buffer.len() {
+            let result = self
+                .input
+                .read_at(&mut buffer[count..], at.saturating_add(count as u64));
+            match result {
+                Ok(0) => break,
+                Ok(more) => count += more,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(MediaError::Unavailable(error.kind())),
+            }
+        }
+        self.read_bytes += count as u64;
+        Ok(count)
+    }
+}
+
+/// An EBML number and its length. The marker bit stays in an element ID.
+fn number(bytes: &[u8], keep_marker: bool) -> Option<(u64, usize)> {
+    let first = *bytes.first()?;
+    let length = first.leading_zeros() as usize + 1;
+    if length > if keep_marker { 4 } else { 8 } {
+        return None;
+    }
+    let mut value = u64::from(first);
+    if !keep_marker {
+        value &= (1 << (8 - length)) - 1;
+    }
+    for byte in bytes.get(1..length)? {
+        value = value << 8 | u64::from(*byte);
+    }
+    Some((value, length))
+}
+
+/// The elements in a body that was read whole. Stops at the first damaged one.
+fn children(mut body: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    std::iter::from_fn(move || {
+        let (id, id_length) = number(body, true)?;
+        let (size, size_length) = number(&body[id_length..], false)?;
+        let rest = &body[id_length + size_length..];
+        let content = rest.get(..usize::try_from(size).ok()?)?;
+        body = &rest[content.len()..];
+        Some((u32::try_from(id).ok()?, content))
+    })
+}
+
+fn find(body: &[u8], id: u32) -> Option<&[u8]> {
+    children(body)
+        .find(|child| child.0 == id)
+        .map(|child| child.1)
+}
+
+fn unsigned(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .take(8)
+        .fold(0, |value, byte| value << 8 | u64::from(*byte))
+}
+
+fn float(bytes: &[u8]) -> Option<f64> {
+    match bytes.len() {
+        4 => Some(f32::from_be_bytes(bytes.try_into().ok()?).into()),
+        8 => Some(f64::from_be_bytes(bytes.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+/// The default video track, or the first one.
+fn video_track(tracks: &[u8]) -> Result<Track> {
+    let videos = || {
+        children(tracks)
+            .filter(|child| child.0 == 0xAE)
+            .map(|child| child.1)
+            .filter(|entry| find(entry, 0x83).map(unsigned) == Some(1))
+    };
+    let entry = videos()
+        .find(|entry| find(entry, 0x88).map(unsigned) != Some(0))
+        .or_else(|| videos().next())
+        .ok_or(MediaError::Unsupported)?;
+    let codec = match find(entry, 0x86).unwrap_or_default() {
+        b"V_MPEG4/ISO/AVC" => Codec::H264,
+        b"V_MPEGH/ISO/HEVC" => Codec::Hevc,
+        b"V_AV1" => Codec::Av1,
+        _ => return Err(MediaError::Unsupported),
+    };
+    let video = find(entry, 0xE0).ok_or(MediaError::Corrupt)?;
+    let side = |id, default: u32| {
+        let value = find(video, id).map_or(default.into(), unsigned);
+        u32::try_from(value).map_err(|_| MediaError::TooLarge)
+    };
+    let (width, height) = (side(0xB0, 0)?, side(0xBA, 0)?);
+    let crop = |first, second| Ok(side(first, 0)?.saturating_add(side(second, 0)?));
+    let shown = (
+        width.saturating_sub(crop(0x54CC, 0x54DD)?),
+        height.saturating_sub(crop(0x54BB, 0x54AA)?),
+    );
+    // Unit 3 is an aspect ratio, and 4 is unknown. Others describe a real size.
+    let display = match (side(0x54B0, shown.0)?, side(0x54BA, shown.1)?) {
+        (0, _) | (_, 0) => (0, 0),
+        size => size,
+    };
+    let color = find(video, 0x55B0).unwrap_or_default();
+    let code = |id| find(color, id).map_or(2, unsigned);
+    let roll = find(video, 0x7670)
+        .and_then(|projection| find(projection, 0x7675))
+        .and_then(float)
+        .filter(|roll| roll.is_finite())
+        .unwrap_or(0.0);
+    Ok(Track {
+        number: find(entry, 0xD7).map(unsigned).ok_or(MediaError::Corrupt)?,
+        codec,
+        private: find(entry, 0x63A2).unwrap_or_default().to_vec(),
+        width,
+        height,
+        display,
+        // The roll is counterclockwise.
+        rotation: ((-roll / 90.0).round().rem_euclid(4.0) * 90.0) as u16,
+        frame_ns: find(entry, 0x23_E383).map(unsigned).filter(|ns| *ns > 0),
+        color: [code(0x55BB), code(0x55BA), code(0x55B1)],
+        stripped: stripped(entry)?,
+    })
+}
+
+/// The prefix that header stripping removed from each packet. Compression and
+/// encryption are not supported.
+fn stripped(entry: &[u8]) -> Result<Vec<u8>> {
+    let Some(encodings) = find(entry, 0x6D80) else {
+        return Ok(Vec::new());
+    };
+    let mut prefix = Vec::new();
+    for (_, encoding) in children(encodings).filter(|child| child.0 == 0x6240) {
+        let compression = find(encoding, 0x5034);
+        let settings = match compression {
+            Some(settings) if find(encoding, 0x5033).map_or(0, unsigned) == 0 => settings,
+            _ => return Err(MediaError::Unsupported),
+        };
+        let affects_packets = find(encoding, 0x5032).map_or(1, unsigned) & 1 != 0;
+        if find(settings, 0x4254).map_or(0, unsigned) != 3 {
+            return Err(MediaError::Unsupported);
+        }
+        if affects_packets {
+            prefix.splice(0..0, find(settings, 0x4255).unwrap_or_default().to_vec());
+        }
+    }
+    match prefix.len() {
+        0..=1024 => Ok(prefix),
+        _ => Err(MediaError::Corrupt),
+    }
+}
+
+/// The parameter sets in an `avcC` or `hvcC` record, and the size of the length
+/// in front of each unit in a packet.
+pub fn parameter_sets(codec: Codec, record: &[u8]) -> Option<(Vec<&[u8]>, i32)> {
+    let mut sets = Vec::new();
+    let mut take = |at: usize, count: usize, wanted: bool| {
+        (0..count).try_fold(at, |at, _| {
+            let length = u16::from_be_bytes(*record.get(at..)?.first_chunk()?);
+            let end = at + 2 + usize::from(length);
+            let set = record.get(at + 2..end)?;
+            if wanted {
+                sets.push(set);
+            }
+            Some(end)
+        })
+    };
+    let length_size = match codec {
+        Codec::H264 => {
+            let at = take(6, usize::from(record.get(5)? & 0x1F), true)?;
+            take(at + 1, usize::from(*record.get(at)?), true)?;
+            record.get(4)? & 3
+        }
+        Codec::Hevc => {
+            (0..*record.get(22)?).try_fold(23, |at, _| {
+                let [kind, count @ ..] = *record.get(at..)?.first_chunk::<3>()?;
+                // Video, sequence and picture parameters. The rest is optional.
+                let wanted = (32..=34).contains(&(kind & 0x3F));
+                take(at + 3, u16::from_be_bytes(count).into(), wanted)
+            })?;
+            record.get(21)? & 3
+        }
+        Codec::Av1 => return None,
+    };
+    // A unit has at least a header, and real files have a handful of them.
+    let valid = !sets.is_empty() && sets.len() <= 64 && sets.iter().all(|set| set.len() > 2);
+    valid.then_some((sets, i32::from(length_size) + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Input for Vec<u8> {
+        fn len(&self) -> u64 {
+            self.len() as u64
+        }
+
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let rest = usize::try_from(offset)
+                .ok()
+                .and_then(|offset| self.get(offset..))
+                .unwrap_or_default();
+            let count = rest.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&rest[..count]);
+            Ok(count)
+        }
+    }
+
+    const GO_ON: &dyn Fn() -> bool = &|| false;
+    const MS: i64 = 1_000_000;
+
+    fn element(id: u32, body: &[u8]) -> Vec<u8> {
+        let mut bytes = open_ended(id);
+        bytes.pop();
+        bytes.push(0x08);
+        bytes.extend_from_slice(&(body.len() as u64).to_be_bytes()[1..]);
+        let marker = bytes.len() - 8;
+        bytes[marker] = 0x01;
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// The header of an element of unknown size.
+    fn open_ended(id: u32) -> Vec<u8> {
+        let mut bytes: Vec<u8> = id
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|byte| *byte == 0)
+            .collect();
+        bytes.push(0xFF);
+        bytes
+    }
+
+    fn block(track: u8, time: i16, flags: u8, data: &[u8]) -> Vec<u8> {
+        let [high, low] = time.to_be_bytes();
+        [&[0x80 | track, high, low, flags], data].concat()
+    }
+
+    /// Three clusters of a second each, with a keyframe at 0 and 2 seconds, sound
+    /// in between, and a gap of 100 ms between frames.
+    fn film(track_extra: &[u8], indexed: bool, open: bool) -> Vec<u8> {
+        let video = element(0xE0, &[element(0xB0, &[64]), element(0xBA, &[32])].concat());
+        let entry = [
+            element(0xD7, &[1]),
+            element(0x83, &[1]),
+            element(0x86, b"V_MPEG4/ISO/AVC"),
+            video,
+            track_extra.to_vec(),
+        ]
+        .concat();
+        let mut segment = element(id::TRACKS, &element(0xAE, &entry));
+        let mut clusters = Vec::new();
+        let mut places = Vec::new();
+        let head = segment.len() + 64;
+        for second in 0..3_u16 {
+            let mut body = element(id::TIMESTAMP, &(second * 1000).to_be_bytes());
+            for frame in 0..10_i16 {
+                let key = frame == 0 && second != 1;
+                body.extend(element(
+                    id::SIMPLE_BLOCK,
+                    &block(
+                        1,
+                        frame * 100,
+                        if key { 0x80 } else { 0 },
+                        &[second as u8, frame as u8],
+                    ),
+                ));
+                body.extend(element(
+                    id::SIMPLE_BLOCK,
+                    &block(2, frame * 100, 0x80, &[9; 5]),
+                ));
+            }
+            places.push((second, head + clusters.len()));
+            clusters.extend(match open {
+                true => [open_ended(id::CLUSTER), body].concat(),
+                false => element(id::CLUSTER, &body),
+            });
+        }
+        let mut index = Vec::new();
+        for (second, place) in places.iter().filter(|place| place.0 != 1) {
+            for track in [2, 1] {
+                let position = [
+                    element(0xF7, &[track]),
+                    element(0xF1, &(*place as u32).to_be_bytes()),
+                ]
+                .concat();
+                let time = element(0xB3, &(second * 1000).to_be_bytes());
+                index.extend(element(0xBB, &[time, element(0xB7, &position)].concat()));
+            }
+        }
+        if indexed {
+            let at = (head + clusters.len()) as u32;
+            let seek = [
+                element(0x53AB, &id::CUES.to_be_bytes()),
+                element(0x53AC, &at.to_be_bytes()),
+            ]
+            .concat();
+            segment.extend(element(id::SEEK_HEAD, &element(0x4DBB, &seek)));
+        }
+        let padding = head - segment.len();
+        segment.extend(match padding {
+            0 => Vec::new(),
+            padding => element(0xEC, &vec![0; padding - 9]),
+        });
+        assert_eq!(segment.len(), head);
+        segment.extend(clusters);
+        if indexed {
+            segment.extend(element(id::CUES, &index));
+        }
+        [element(id::EBML, &[]), element(id::SEGMENT, &segment)].concat()
+    }
+
+    fn packets(reader: &mut Matroska<Vec<u8>>) -> Vec<Packet> {
+        std::iter::from_fn(|| reader.next_packet(GO_ON).unwrap()).collect()
+    }
+
+    #[test]
+    fn packets_of_the_video_track_come_in_file_order() {
+        for open in [false, true] {
+            let mut reader = Matroska::open(film(&[], true, open)).unwrap();
+            let packets = packets(&mut reader);
+            let times: Vec<i64> = packets.iter().map(|packet| packet.pts_ns / MS).collect();
+            assert_eq!(times, (0..30).map(|frame| frame * 100).collect::<Vec<_>>());
+            let keys = packets.iter().filter(|packet| packet.key);
+            assert_eq!(
+                keys.map(|key| &key.data[..]).collect::<Vec<_>>(),
+                [[0, 0], [2, 0]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_seek_lands_on_the_keyframe_before_with_and_without_an_index() {
+        for (indexed, open) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut reader = Matroska::open(film(&[], indexed, open)).unwrap();
+            for (target, expected) in [
+                (2_950, 2_000),
+                (0, 0),
+                (1_999, 0),
+                (2_000, 2_000),
+                (-5, 0),
+                (i64::MAX / MS, 2_000),
+            ] {
+                reader.seek(target * MS, GO_ON).unwrap();
+                let packet = reader.next_packet(GO_ON).unwrap().unwrap();
+                assert!(packet.key);
+                assert_eq!(packet.pts_ns / MS, expected, "{target} {indexed} {open}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stripped_prefix_is_put_back_and_compression_is_refused() {
+        let encoding = |algorithm: u8| {
+            let compression = [element(0x4254, &[algorithm]), element(0x4255, &[7, 8])].concat();
+            element(0x6D80, &element(0x6240, &element(0x5034, &compression)))
+        };
+        let mut reader = Matroska::open(film(&encoding(3), true, false)).unwrap();
+        let packet = reader.next_packet(GO_ON).unwrap().unwrap();
+        assert_eq!(packet.data, [7, 8, 0, 0]);
+        let zlib = Matroska::open(film(&encoding(0), true, false));
+        assert_eq!(zlib.err(), Some(MediaError::Unsupported));
+    }
+
+    #[test]
+    fn a_file_that_was_cut_off_plays_to_its_last_whole_packet() {
+        let whole = film(&[], false, false);
+        let mut fewer = usize::MAX;
+        for end in (1..whole.len()).rev().step_by(7) {
+            let Ok(mut reader) = Matroska::open(whole[..end].to_vec()) else {
+                continue;
+            };
+            let count = std::iter::from_fn(|| reader.next_packet(GO_ON).ok().flatten()).count();
+            assert!(count <= fewer);
+            fewer = count;
+        }
+        assert_eq!(fewer, 0);
+    }
+
+    #[test]
+    fn reading_stops_when_asked() {
+        let mut reader = Matroska::open(film(&[], false, false)).unwrap();
+        assert_eq!(reader.next_packet(&|| true), Err(MediaError::Cancelled));
+        assert_eq!(
+            reader.seek(2_000 * MS, &|| true),
+            Err(MediaError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_rotation_is_read_from_the_projection() {
+        for (roll, expected) in [(-90.0_f64, 90), (90.0, 270), (180.0, 180), (f64::NAN, 0)] {
+            let projection = element(0x7670, &element(0x7675, &roll.to_be_bytes()));
+            let video = element(0xE0, &projection);
+            let entry = [
+                element(0xD7, &[1]),
+                element(0x83, &[1]),
+                element(0x86, b"V_AV1"),
+                video,
+            ]
+            .concat();
+            assert_eq!(
+                video_track(&element(0xAE, &entry)).unwrap().rotation,
+                expected
+            );
+        }
+    }
+
+    /// Damages real and synthetic files in many ways and reads all there is. The
+    /// amount of work has to stay bounded as well, which the counter shows.
+    #[test]
+    fn damage_never_panics_or_runs_away() {
+        let fixture = |name: &str| {
+            let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+            std::fs::read(format!("{folder}{name}")).unwrap()
+        };
+        let sources = [
+            film(&[], true, false),
+            film(&[], false, true),
+            fixture("h264.mkv"),
+            fixture("live.mkv"),
+            fixture("hevc10.mkv"),
+        ];
+        // xorshift, so that a failure can be repeated.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let (mut opened, mut read) = (0, 0);
+        for round in 0..10_000 {
+            let mut bytes = sources[round % sources.len()].clone();
+            // Damage in the first part is more likely to matter.
+            let area = if round % 2 == 0 {
+                bytes.len()
+            } else {
+                512.min(bytes.len())
+            };
+            for _ in 0..=random(4) {
+                let at = random(area);
+                match random(5) {
+                    0 => bytes[at] = 0xFF,
+                    1 => bytes[at] = 0,
+                    2 => bytes[at] ^= 1 << random(8),
+                    3 => bytes.truncate(at.max(1)),
+                    _ => bytes[at] = random(256) as u8,
+                }
+                if bytes.len() < area {
+                    break;
+                }
+            }
+            let size = bytes.len() as u64;
+            let Ok(mut reader) = Matroska::open(bytes) else {
+                continue;
+            };
+            opened += 1;
+            let _ = parameter_sets(reader.track.codec, &reader.track.private);
+            for target in [0, 700 * MS, i64::MAX] {
+                let _ = reader.seek(target, GO_ON);
+                for _ in 0..100 {
+                    match reader.next_packet(GO_ON) {
+                        Ok(Some(_)) => read += 1,
+                        _ => break,
+                    }
+                }
+            }
+            assert!(reader.read_bytes() < 4_000 * size, "round {round}");
+        }
+        assert!(opened > 1_000 && read > 50_000, "{opened} {read}");
+    }
+
+    #[test]
+    fn parameter_sets_outside_the_record_are_refused() {
+        let avc = [
+            1, 100, 0, 31, 0xFF, 0xE1, 0, 3, 0x67, 1, 2, 1, 0, 3, 0x68, 3, 4,
+        ];
+        let (sets, length) = parameter_sets(Codec::H264, &avc).unwrap();
+        assert_eq!((sets, length), (vec![&[0x67, 1, 2][..], &[0x68, 3, 4]], 4));
+        for end in 0..avc.len() {
+            assert_eq!(parameter_sets(Codec::H264, &avc[..end]), None);
+        }
+        assert_eq!(parameter_sets(Codec::Hevc, &[1; 22]), None);
+        assert_eq!(parameter_sets(Codec::Hevc, &[0; 23]), None);
+    }
+}
