@@ -10,11 +10,11 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use visual_manager_core::{
-    cache::{Cache, LARGEST_SIDE, Limits, OVERVIEW_SIDE, Picture},
+    cache::{Before, Cache, LARGEST_SIDE, Limits, OVERVIEW_SIDE, Picture},
     identity::Fingerprint,
     previews::{Source, TIERS},
 };
@@ -41,7 +41,13 @@ fn main() {
         for index in 0..count {
             loop {
                 let (path, dropped) = (path(index), cache.stats().dropped);
-                cache.store(&path, &source(index), side, &picture, SystemTime::now());
+                cache.store(
+                    &path,
+                    &source(index),
+                    side,
+                    &picture,
+                    Before::now(&path, None),
+                );
                 if cache.stats().dropped == dropped {
                     break;
                 }

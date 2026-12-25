@@ -29,7 +29,11 @@
 | `core/src/layout.rs` | The slot each arriving object gets |
 | `core/src/canvas.rs` | Navigation, selection and direct manipulation as one gesture state |
 | `core/src/previews.rs` | Which previews to load, in what order and resolution, and which to keep |
-| `media/src/` | Reading, checking and decoding image files with ImageIO |
+| `core/src/cache.rs` | Previews on disk: format, checks, limits and cleanup |
+| `media/src/` | Reading, checking and decoding image files with ImageIO, and the pictures embedded in HEIC and RAW files |
+| `media-linux/src/` | The same interface for JPEG and PNG on Linux |
+| `video/src/` | Reading video files, still frames, and a player that knows nothing about GPUI |
+| `video/playback/` | An experiment that plays videos in a GPUI window. It is not part of the app. |
 | `core/src/density.rs` | What to draw individually and what to merge at a given zoom |
 | `core/src/workspace.rs` | Applying batches to the catalog and scene, rejecting stale ones, and turning the contents into a document and back |
 | `core/src/history.rs` | Undo and redo, and naming the contents to tell whether they are saved |
@@ -45,6 +49,9 @@
 | `src/theme.rs` | Colors for light and dark appearance |
 | `src/workload.rs`, `src/browse.rs`, `src/reopen.rs` | Frame, preview and reopening measurements, compiled only with the `workloads` feature |
 | `src/loader.rs` | Running preview jobs, limits, and turning pixels into GPUI images |
+| `src/pictures.rs` | Choosing the crate that reads a file |
+| `src/find.rs` | Finding files by name |
+| `src/platform.rs` | What differs between macOS and Linux: folders, shortcuts and panels |
 | `src/trace.rs` | Opt-in main-thread timing for qualification runs |
 
 ```mermaid
@@ -56,7 +63,7 @@ flowchart LR
   workspace --> plan["Frame plan: what is on screen"]
   plan --> viewport["GPUI canvas"]
   plan -->|"demand, every frame"| previews["Preview scheduler"]
-  previews -->|"at most 6 wanted jobs"| media["ImageIO on system threads"]
+  previews -->|"at most 6 wanted jobs"| media["Preview cache, ImageIO and VideoToolbox on system threads"]
   media -->|"size, pixels, fingerprint"| previews
   previews -->|"at most 8 MiB of new textures per frame"| viewport
 ```
@@ -189,7 +196,7 @@ First-time images are uploaded inside `paint_image` on the main thread. A thousa
 
 1. Every frame, the view turns the frame plan into demand: each visible image with its size in physical pixels, its distance from the center and whether it is selected. When nothing on screen is missing, the 256 nearest images around the screen are added, unless they are too small to show.
 2. `Previews::want` replaces the previous demand, picks a resolution for each image and cancels jobs that no longer matter.
-3. `Previews::dispatch` hands out jobs while the limits allow. A job reads either the size of an image or its pixels.
+3. `Previews::dispatch` hands out jobs while the limits allow. A job reads stored previews, the size of an image or its pixels. Up to 32 cheap jobs share a thread, because results arrive once per frame. Their number follows the time they take, so slow files get a thread each, and a batch that hangs gives back the rest after 100 ms.
 4. `Previews::complete` checks a result against the open folder and the file's fingerprint, stores it and releases what no longer fits.
 5. `Previews::paint` picks the best preview for each object. The object shows a placeholder with its file type, or the reason for a failure, until there is one.
 
@@ -205,11 +212,11 @@ There is no stored queue. The next jobs are ranked from the current demand, so s
 | 4 | Checking files for changes |
 | 5 | Images around the screen |
 
-Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it. The exception is when a running job has not returned for three seconds, for example because a network volume does not answer. Then whatever fits may pass, so one stuck file does not stop the rest.
+Within each class, reading the cache comes before decoding. Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it. The exception is when a running job has not returned for three seconds, for example because a network volume does not answer. Then whatever fits may pass, so one stuck file does not stop the rest.
 
 ### Resolution
 
-Previews have a longest side of 64, 128, 256, 512, 1,024, 2,048 or 4,096 pixels. An image gets the smallest tier that covers its size on screen. While a sharper one loads, the previous one stays. Both stay in memory afterwards as long as there is room, so zooming back and forth does not load anything again. Beyond 4,096 pixels an image is magnified. Tiles for deep zoom are not implemented.
+Previews have a longest side of 16, 32, 64, 128, 256, 512, 1,024, 2,048 or 4,096 pixels. An image gets the smallest tier that covers its size on screen. While a sharper one loads, the previous one stays. Both stay in memory afterwards as long as there is room, so zooming back and forth does not load anything again. Pictures appear from 8 physical pixels on, and smaller objects are plain tiles. Beyond 4,096 pixels an image is magnified. Tiles for deep zoom are not implemented.
 
 If everything on screen does not fit into memory, all visible images use a lower tier. Raising it again needs a quarter of the budget to spare, which prevents loading and dropping in turns.
 
@@ -250,7 +257,11 @@ A panic is caught and becomes a failure of that file. A crash or endless loop in
 
 ### Formats
 
-JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images. RAW files are not read: ImageIO recognizes many of them, but there is no test corpus. Embedded thumbnails are not used, because they can be outdated or cropped.
+JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images.
+
+- **HEIC** previews up to 256 pixels come from the embedded thumbnail. It must belong to the main image, lie completely inside the file, and have the same proportions, rotation and color profile. Cropped and transparent images are decoded in full. Otherwise the image is decoded. An editor that changes the picture but keeps the old thumbnail would go unnoticed at these sizes.
+- **RAW** files (ARW and DNG) show the largest embedded JPEG with the proportions of the photo. They are not developed. Such a preview is its own upper limit: 1,616 pixels in the qualified ARW files and 1,024 in the DNG files. A file without one says **no preview**. Other RAW formats, such as RAF, are not read.
+- **Videos** (MP4, MOV, M4V and MKV) show a frame and a ▶ badge. See [Video](#video-vm-05).
 
 ### Decisions
 
@@ -259,8 +270,52 @@ JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientati
 | ImageIO instead of the `image` crate | JPEG is 1.2 to 3.9 times faster and previews up to 512 pixels need far less memory. It also reads HEIC. PNG is up to 1.3 times slower. |
 | Rank from demand instead of a priority queue with generations, as the Tauri app has | Obsolete requests cannot pile up, and there is one place that decides |
 | Six jobs | Eight were faster for a full overview, but leave little for the main thread and other apps |
-| Previews in memory only | A cache on disk needs a location, a size limit and cleanup. It belongs with VM-04. |
 | A separate media crate | The unsafe ImageIO calls stay in one small place that is tested without a window |
+
+### Preview cache
+
+Small previews are stored in `~/Library/Caches/com.asynthetic.visual-manager.native/previews`, or below `XDG_CACHE_HOME` on Linux. Deleting the folder is safe at any time.
+
+- **Contents.** One file per source with its size and previews of 16 to 128 pixels, and one file for each preview of 256 or 512 pixels. Larger ones are not stored.
+- **Validity.** An entry counts only if the file key, size, modification and change time equal those read in this session, and its checksum matches. FAT and exFAT record no change time of their own, so there the first and last 64 KiB of the file are compared as well. `REPRESENTATION` in `loader.rs` has to be raised whenever the same file would give other pixels. A file that changed less than three seconds before it was read is not stored, because a second change could leave the same time.
+- **Limits.** 1 GiB, of which larger previews may use half. The longest unused entries go first. About 16 MiB may wait to be written, and more is dropped.
+- **Safety.** Entries are written to a temporary file and renamed. They are not synced, because a torn entry fails its checksum. Only files with the cache's own names are ever deleted. A cache that cannot be used is not an error.
+- **Privacy.** Previews and the full paths of their sources are stored unencrypted, readable only by the user, and outlive a deleted source until they are evicted. There is no command to clear the cache yet.
+- A folder of more than about 10,000 to 20,000 files does not fit, and reading all of it pushes out its own entries.
+
+One file per source was faster than one per preview (298 against 1,144 ms to write 5,500). A single pack file saved about 30 ms of reading and would need compaction and locking.
+
+## Video (VM-05)
+
+`native/video` reads MP4 and MOV with AVFoundation, and MKV with a small bounded reader of its own, and decodes with VideoToolbox. ffmpeg is not used: it is not on every machine, and one process per seek is slow.
+
+**In the app**, a video is a picture like any other. It goes through the same scheduler, limits and cache. It is the first keyframe from a tenth into the film on that is not black or blank.
+
+**Playback stays an experiment** in `native/video/playback`. It works without dropped frames, but these questions are open before it can enter the app:
+
+- **Sound** and its clock are missing.
+- **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR. Correct HDR needs a native layer.
+- **Memory.** A 4K player holds 110 to 120 MB outside the preview budget. GPUI also keeps the textures of a closed video until another surface is drawn. The experiment draws one of a single point for that reason.
+- **Inactive windows** draw at most 30 frames per second.
+
+Images are no alternative: they took 23 to 38% of the main thread, against 3% for surfaces.
+
+## Finding and moving around
+
+**Cmd+F** searches the names of all files. Enter and **Shift+Enter** go through the matches, and each is selected and brought into view. The arrow keys select the nearest object in that direction. The field takes typed letters only. It does not support input methods for languages such as Japanese.
+
+## Linux (VM-L01)
+
+The app builds and runs on Linux with the unmodified GPUI 0.3.0. This is a feasibility result, not a supported platform.
+
+| Part | State |
+| --- | --- |
+| Core, saving, recovery, file identity | Same code. Tests pass. |
+| Images | JPEG and PNG through `native/media-linux`, with color management. HEIC, RAW and the others say **no preview**. |
+| Videos | No frame and no playback. GPUI draws surfaces only on Apple systems. |
+| Folders | `XDG_STATE_HOME` and `XDG_CACHE_HOME`, with the usual defaults |
+| Menus and panels | No menu bar. **Ctrl** replaces **Cmd**. Files and folders are opened with separate commands, because the panel cannot offer both. |
+| Not verified | A real GPU, Wayland, high-density displays, trackpads, input methods and frame times. Only software rendering on a virtual display was seen. |
 
 ## Workspace documents (VM-04)
 
@@ -345,7 +400,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplic
 
 ## GPUI selection and open questions
 
-The evaluated dependencies are the standalone, Apache-2.0 GPUI 0.3.0 and its macOS backend, with a committed lockfile. The [upstream repository](https://github.com/zed-industries/gpui) documents Metal on Apple, DirectX 11 on Windows, and wgpu-backed Linux/FreeBSD paths. This slice directly selects the macOS backend. The umbrella platform package's Linux accessibility dependency could not resolve against the local offline cache. Validate Linux and Windows separately when they are in scope. The legacy Rust pin remains 1.96.1. GPUI's macro build used unstable `trim_prefix` on that pin and compiled with stable Rust 1.100.1. Runtime Metal shader compilation uses the backend's published `runtime_shaders` feature. The `font-kit` feature is also required: without it the backend selects a no-op text system and draws no text. VM-00 omitted it, so its labels and footer were never visible.
+The evaluated dependencies are the standalone, Apache-2.0 GPUI 0.3.0 and its macOS backend, with a committed lockfile. The [upstream repository](https://github.com/zed-industries/gpui) documents Metal on Apple, DirectX 11 on Windows, and wgpu-backed Linux/FreeBSD paths. This slice directly selects the macOS backend. The umbrella platform package's Linux accessibility dependency could not resolve against the local offline cache. Linux has since been [built and started](#linux-vm-l01). Windows is untested. The legacy Rust pin remains 1.96.1. GPUI's macro build used unstable `trim_prefix` on that pin and compiled with stable Rust 1.100.1. Runtime Metal shader compilation uses the backend's published `runtime_shaders` feature. The `font-kit` feature is also required: without it the backend selects a no-op text system and draws no text. VM-00 omitted it, so its labels and footer were never visible.
 
 GPUI provides native event dispatch, window lifecycle, drawing and retained elements, text shaping, background tasks, application state updates, and AccessKit hooks. Keyboard navigation, drop targets, roles/announcements, focus, VoiceOver, and release signing remain qualification tasks. Upstream also provides custom drawing, input, drag/drop and image examples.
 

@@ -10,7 +10,7 @@
 | Cargo package `sigma`, executable `sigma`, `tauri_app_lib`, pnpm package `sigma` | Keep internal names, binary references, versions, and release triggers. Update Cargo homepage, repository, and description. | Desktop driver uses the build binary. Future packaging can change names with a documented upgrade path. No custom file association or updater configuration was found in `tauri.conf.json`. |
 | Workspace JSON, `canvas.json`, app-local keys | Preserve serialization, relative path rules and atomic replacement. Keep `sigma:canvas-session`, `sigma:screenshot-directory`, `sigma:canvas-background-pattern`, and image/video tuning keys. | Existing unit tests cover legacy relative and absolute locators. Future import needs a corpus of those files plus moved-workspace examples. Copy fixtures into an isolated profile for qualification. |
 | IPC commands, SVF1, media schemas, test environment | Keep wire names and packet format, `sigma.media-*.v1` schemas, and `SIGMA_*` test inputs. Retain test bridge names, fixture paths, and diagnostic identifiers used by the existing suites. | Old corpus manifests and machine summaries remain valid. Historical documents and old issue/action links retain their provenance. |
-| GPUI app state | Use a separate development binary with its own files. | It writes workspaces where the user saves them and recovery copies to its own folder in Application Support. It never writes a legacy canvas, preference, cache, or database, and never into a media folder by itself. Rollback consists of running the Tauri app. |
+| GPUI app state | Use a separate development binary with its own files. | It writes workspaces where the user saves them, recovery copies to its own folder in Application Support, and previews to its own folder in Caches. It never writes a legacy canvas, preference, cache, or database, and never into a media folder by itself. Rollback consists of running the Tauri app. |
 
 `sigma-final` marks the pre-transition baseline at `88e1a60cb2db848c83bc4ef826d892c111c91b02`. Benchmark output, earlier integration notes, and old issue and run links are historical records.
 
@@ -36,7 +36,7 @@
 | `viewport` | The same content in the top left corner at the same zoom, since the format does not record the window size |
 | `sourceWidth`, `sourceHeight` | Size in pixels |
 | `crop` | Kept, reported and **not applied**: the object grows by the hidden part, so the visible part stays where it was |
-| Videos | Placed and kept, reported as not playing |
+| Videos | Placed and kept, shown as a still frame, reported as not playing |
 | `settings`, `devMode`, other fields | Kept under `legacy` and not used |
 | Preview paths, `url` | Dropped. They point into the cache of the Tauri app. |
 
@@ -49,3 +49,10 @@ Before merge, close the draft or check out the original branch to use the baseli
 VM-01 changes only `native/` and documentation. To roll it back, revert its merge commit and rebuild the native binary. The app writes no files, so there is no data to restore, and the Tauri app is unaffected. The same applies to VM-02 and VM-03. VM-02 also lets the native CI workflow run for pull requests that target `feat/**` branches.
 
 VM-04 lets the native app write. To roll it back, revert its merge commit. Earlier builds cannot open `.vmanager` files, so keep them. Recovery copies in `~/Library/Application Support/com.asynthetic.visual-manager.native` are workspaces too: move one elsewhere to keep it, or delete the folder. Media and Tauri canvases were never changed.
+
+From VM-04 on, the app writes files. To roll back, revert the merge commit of the phase and rebuild:
+
+- **Workspaces** (`.vmanager`) stay where they were saved. They are readable JSON, and older builds ignore them. Nothing else depends on them.
+- **Unsaved work** may be in `~/Library/Application Support/com.asynthetic.visual-manager.native`. Open the app once and save or delete it before removing the folder.
+- **Previews** can be deleted at any time with `rm -rf ~/Library/Caches/com.asynthetic.visual-manager.native`.
+- **Media and Tauri canvases** are never written, so there is nothing to restore.

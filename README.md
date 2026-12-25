@@ -6,7 +6,7 @@ Visual Manager is Asynthetic’s local-first spatial workspace for organizing, i
 
 The working desktop preview uses Rust, Tauri, and React. Drop supported images and videos onto the canvas, arrange and crop them, loop or scrub videos, and save or load workspace JSON. Desktop media probing, previews, and export use Rust and, for video operations, FFmpeg. The experimental native video compositor has a browser-video fallback.
 
-The experimental macOS prototype uses Rust and GPUI. It opens a folder as a zoomable canvas of up to 100,000 files that can be selected, moved and resized, with read-only folder discovery and previews that load as images come into view. Arrangements are saved as workspaces, which can be undone, recovered after a crash, and imported from the Tauri app. It runs independently of the Tauri app. The native roadmap covers search, native video, and Linux.
+The experimental macOS prototype uses Rust and GPUI. It opens a folder as a zoomable canvas of up to 100,000 files that can be selected, moved and resized, with read-only folder discovery and previews of images, RAW files and videos that load as they come into view and are kept for the next start. Files can be found by name. Arrangements are saved as workspaces, which can be undone, recovered after a crash, and imported from the Tauri app. It runs independently of the Tauri app. Video playback is a separate experiment, and Linux is [feasible but not supported](docs/visual-manager/ARCHITECTURE.md#linux-vm-l01).
 
 [Product page](https://asynthetic.io/products/visual-manager/) · [GitHub Releases](https://github.com/Asynthetic/visual-manager/releases)
 

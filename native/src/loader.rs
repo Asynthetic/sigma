@@ -2,18 +2,19 @@
 //! result for GPUI.
 
 use std::{
+    collections::VecDeque,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant, SystemTime},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
+    time::{Duration, Instant},
 };
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use visual_manager_core::{
-    cache::{self, Cache, LARGEST_SIDE, OVERVIEW_SIDE, Picture},
+    cache::{self, Before, Cache, LARGEST_SIDE, OVERVIEW_SIDE, Picture},
     identity::{AssetId, Fingerprint, Locator},
-    previews::{Failure, Job, JobId, Limits, Outcome, Work},
+    previews::{BATCH_TIME, Failure, Job, JobId, Limits, Outcome, Work},
 };
 
 use crate::pictures::{self, MediaError};
@@ -64,24 +65,62 @@ pub fn cache() -> Cache {
     }
 }
 
-/// How long a thread takes up further jobs of its batch, which delays the results
-/// of the first ones.
-const BATCH_TIME: Duration = Duration::from_millis(4);
+/// After this time a batch gives back what it has not begun. Something in it is
+/// slow, or will never return.
+pub const BATCH_PATIENCE: Duration = Duration::from_millis(100);
 
-/// Does the work of jobs that share a thread, as [`run`] does.
-pub fn run_batch(
-    jobs: Vec<(Job, Locator)>,
-    cache: &Cache,
-) -> Vec<(JobId, AssetId, Outcome<Image>)> {
-    let start = Instant::now();
-    let run = |(job, locator): (Job, Locator)| {
-        let outcome = match start.elapsed() < BATCH_TIME {
-            true => run(&job, locator.as_path(), cache),
-            false => Outcome::Skipped,
-        };
-        (job.id, job.asset, outcome)
-    };
-    jobs.into_iter().map(run).collect()
+type Finished = (JobId, AssetId, Outcome<Image>);
+
+/// Jobs that share a thread. Results can be collected while one is running.
+pub struct Batch {
+    waiting: Mutex<VecDeque<(Job, Locator)>>,
+    finished: Mutex<Vec<Finished>>,
+    begun: Instant,
+}
+
+impl Batch {
+    pub fn new(jobs: Vec<(Job, Locator)>) -> Self {
+        Self {
+            waiting: Mutex::new(jobs.into()),
+            finished: Mutex::default(),
+            begun: Instant::now(),
+        }
+    }
+
+    /// Does the work as [`run`] does, until [`BATCH_TIME`] is over. Returns how
+    /// many cheap jobs were done and how long they took.
+    pub fn run(&self, cache: &Cache) -> (usize, Duration) {
+        let start = Instant::now();
+        let mut cheap = 0;
+        while cheap == 0 || start.elapsed() < BATCH_TIME {
+            let next = lock(&self.waiting).pop_front();
+            let Some((job, locator)) = next else { break };
+            let outcome = run(&job, locator.as_path(), cache);
+            lock(&self.finished).push((job.id, job.asset, outcome));
+            if matches!(job.work, Work::Decode(_)) {
+                break; // Always alone.
+            }
+            cheap += 1;
+        }
+        (cheap, start.elapsed())
+    }
+
+    /// The results so far, and whatever has not begun as skipped.
+    pub fn collect(&self) -> Vec<Finished> {
+        let skipped = |(job, _): (Job, Locator)| (job.id, job.asset, Outcome::Skipped);
+        let waiting = std::mem::take(&mut *lock(&self.waiting));
+        let mut finished = std::mem::take(&mut *lock(&self.finished));
+        finished.extend(waiting.into_iter().map(skipped));
+        finished
+    }
+
+    pub fn is_late(&self) -> bool {
+        self.begun.elapsed() >= BATCH_PATIENCE
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Does the work of a job. Blocks, so never call it on the main thread. A panic
@@ -139,7 +178,7 @@ fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaE
 
 /// Decodes the file, at no less than what makes a complete overview entry.
 fn decode(job: &Job, path: &Path, side: u32, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
-    let began = SystemTime::now();
+    let before = Before::now(path, job.source.map(|source| source.fingerprint));
     let decoded_side = side.max(OVERVIEW_SIDE);
     let pixels = pictures::decode(path, decoded_side, &job.cancelled)?;
     let fingerprint = pixels.fingerprint;
@@ -150,10 +189,10 @@ fn decode(job: &Job, path: &Path, side: u32, cache: &Cache) -> Result<Outcome<Im
     };
     if let Some(source) = job.source.filter(|s| s.fingerprint == fingerprint) {
         if decoded_side <= LARGEST_SIDE {
-            cache.store(path, &source, decoded_side, &picture, began);
-        } else if !cache.has_overview(path, fingerprint) {
+            cache.store(path, &source, decoded_side, &picture, before);
+        } else if !cache.has_overview(path, fingerprint, before) {
             let overview = picture.reduced(OVERVIEW_SIDE);
-            cache.store(path, &source, OVERVIEW_SIDE, &overview, began);
+            cache.store(path, &source, OVERVIEW_SIDE, &overview, before);
         }
     }
     if side < decoded_side {
@@ -233,7 +272,9 @@ mod tests {
         let mut work = Vec::new();
         while let Some(job) = previews.dispatch() {
             work.push(job.work);
-            for (id, _, outcome) in run_batch(vec![(job, locator.clone())], cache) {
+            let batch = Batch::new(vec![(job, locator.clone())]);
+            batch.run(cache);
+            for (id, _, outcome) in batch.collect() {
                 previews.complete(id, outcome);
             }
         }
@@ -330,5 +371,58 @@ mod tests {
         assert!(pictures::supported(&sound));
         let probed = pictures::probe(&sound, 1, &AtomicBool::new(false));
         assert_eq!(probed, Err(MediaError::Unsupported));
+    }
+
+    #[test]
+    fn a_batch_gives_back_what_is_ready_and_what_has_not_begun() {
+        let name = format!("vm-loader-batch-{}", std::process::id());
+        let directory = Directory(std::env::temp_dir().join(name));
+        fs::create_dir(&directory.0).unwrap();
+        let mut catalog = Catalog::default();
+        let mut files = Vec::new();
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            let path = directory.0.join(name);
+            fs::write(&path, "").unwrap();
+            let locator = Locator::new(path);
+            let seen = Observation {
+                locator: locator.clone(),
+                file_key: None,
+                revision: None,
+            };
+            let Reconciled::New { id, .. } = catalog.observe(seen) else {
+                panic!("a new file")
+            };
+            files.push((id, locator));
+        }
+        let mut previews = Previews::<Image>::new(LIMITS);
+        previews.pace(100, Duration::from_micros(1));
+        previews.pace(100, Duration::from_micros(1));
+        previews.want(files.iter().enumerate().map(|(index, file)| Demand {
+            asset: file.0,
+            pixels: 100.0,
+            distance: index as f64,
+            selected: false,
+            visible: true,
+        }));
+        let jobs = previews.dispatch_batch().into_iter();
+        let jobs: Vec<_> = jobs.zip(files.iter().map(|file| file.1.clone())).collect();
+        assert_eq!(jobs.len(), 4);
+        let batch = Batch::new(jobs);
+        // Stopped after two of them.
+        let first = lock(&batch.waiting).split_off(2);
+        let rest = std::mem::replace(&mut *lock(&batch.waiting), first);
+        assert_eq!(batch.run(&Cache::disabled()).0, 2);
+        *lock(&batch.waiting) = rest;
+        let outcomes: Vec<_> = batch.collect().into_iter().map(|done| done.2).collect();
+        assert!(matches!(
+            outcomes[..],
+            [
+                Outcome::Failed(_),
+                Outcome::Failed(_),
+                Outcome::Skipped,
+                Outcome::Skipped
+            ]
+        ));
+        assert!(batch.collect().is_empty(), "nothing is reported twice");
     }
 }
