@@ -19,4 +19,5 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = ["std
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFData", "CFURL"] }
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["CGImageDestination"] }

@@ -1,5 +1,8 @@
 //! Fixtures encoded with ImageIO at run time, so no binary media is committed.
 
+#[allow(dead_code)]
+pub mod raw;
+
 use std::{
     ffi::c_void,
     fs,
