@@ -18,8 +18,9 @@ pub struct Converter {
 
 impl Converter {
     /// Converts frames, or the part in `crop`, from the colors of `source` to sRGB.
-    /// Where the file says nothing, VideoToolbox takes a small picture for BT.601
-    /// and a larger one for BT.709, as players do.
+    /// Where the file says nothing, VideoToolbox takes the matrix of a small picture
+    /// for that of BT.601 and of a larger one for BT.709, as players do. Primaries
+    /// of standard definition stay as they are. See [`correct_primaries`].
     pub fn new(source: Color, crop: Option<Crop>) -> Result<Self, MediaError> {
         let mut session = ptr::null_mut();
         // SAFETY: the output pointer is writable, and a successful call hands over
@@ -133,12 +134,16 @@ fn names(color: Color) -> [Option<&'static CFString>; 3] {
     unsafe {
         [
             match color.primaries {
-                Primaries::Bt601 => Some(kCVImageBufferColorPrimaries_SMPTE_C),
-                Primaries::Bt601Pal => Some(kCVImageBufferColorPrimaries_EBU_3213),
-                Primaries::Bt709 => Some(kCVImageBufferColorPrimaries_ITU_R_709_2),
+                // What VideoToolbox does with SMPTE C, EBU 3213 and small pictures
+                // that name nothing depends on the version of macOS. No version
+                // changes BT.709.
+                Primaries::Bt601
+                | Primaries::Bt601Pal
+                | Primaries::Unspecified
+                | Primaries::Bt709 => Some(kCVImageBufferColorPrimaries_ITU_R_709_2),
                 Primaries::DisplayP3 => Some(kCVImageBufferColorPrimaries_P3_D65),
                 Primaries::Bt2020 => Some(kCVImageBufferColorPrimaries_ITU_R_2020),
-                Primaries::Unspecified | Primaries::Other => None,
+                Primaries::Other => None,
             },
             match color.transfer {
                 Transfer::Bt709 => Some(kCVImageBufferTransferFunction_ITU_R_709_2),
@@ -158,8 +163,9 @@ fn names(color: Color) -> [Option<&'static CFString>; 3] {
 }
 
 /// Moves sRGB pixels from the primaries of standard definition to those of sRGB.
-/// VideoToolbox takes both kinds for those of BT.709, which AVFoundation does not:
-/// a pure green of PAL differs by 35 levels of red.
+/// [`Converter`] leaves both kinds alone, because VideoToolbox corrects them in
+/// macOS 15 and not in macOS 27. Without this a pure green of PAL differs by 35
+/// levels of red from AVFoundation.
 pub fn correct_primaries(bgra: &mut [u8], primaries: Primaries) {
     // From linear red, green and blue to the same, with D65 as white in both.
     let rows: [[f32; 3]; 3] = match primaries {
