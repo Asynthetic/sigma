@@ -1512,7 +1512,7 @@ mod tests {
         let (view, cx) = open(media.0.clone(), cx);
         save_to(&a, cx);
         move_object(&view, 0, (300., 0.), cx);
-        cx.simulate_keystrokes("cmd-shift-s"); // The panel is on screen and not modal.
+        cx.simulate_keystrokes("secondary-shift-s"); // The panel is on screen and not modal.
         let to = b.clone();
         view.update_in(cx, |view, window, cx| {
             view.save(None, window, cx); // Command S, on a slow disk.
@@ -1546,7 +1546,7 @@ mod tests {
         let (view, cx) = open(media.0.clone(), cx);
         save_to(&a, cx);
         move_object(&view, 0, (300., 0.), cx);
-        cx.simulate_keystrokes("cmd-shift-s");
+        cx.simulate_keystrokes("secondary-shift-s");
         view.update_in(cx, |view, window, cx| view.save(None, window, cx));
         let to = b.clone();
         cx.simulate_new_path_selection(|_| Some(to));
@@ -1593,7 +1593,7 @@ mod tests {
         cx.run_until_parked();
         answer("Use Them Too", cx);
         let root = view.read_with(cx, |view, _| view.workspace.root().unwrap().path.clone());
-        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_keystrokes("secondary-s");
         cx.run_until_parked();
         let (view, cx) = open(file, cx);
         let shown: Vec<_> = arrangement(&view, cx)
@@ -1624,7 +1624,7 @@ mod tests {
         let shown = arrangement(&view, cx);
         // The consequence: the next save claims that another program interfered.
         move_object(&view, 1, (0., 300.), cx);
-        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_keystrokes("secondary-s");
         cx.run_until_parked();
         let asked = cx.pending_prompt();
         assert_eq!(shown, moved, "stale contents; the next save asks {asked:?}");
