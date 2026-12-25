@@ -56,6 +56,10 @@ const MAX_COUNT: u64 = 1 << 53;
 /// Far more slots than files can ever be placed in, and few enough to compute.
 const MAX_SLOT: usize = 1 << 36;
 
+/// Text. Anything else in its place is kept until it has been compared with all
+/// variants of [`WirePath`], so it counts like an unknown field.
+const TEXT: Shape = Shape::Record(&[]);
+const PATH: Shape = Shape::Record(&[("bytes", TEXT)]);
 /// The fields that [`File`] and what it consists of have. Reading them takes
 /// little more memory than their text.
 const SHAPE: Shape = Shape::Record(&[
@@ -75,20 +79,16 @@ const SHAPE: Shape = Shape::Record(&[
     ),
     (
         "root",
-        Shape::Record(&[
-            ("path", Shape::Plain),
-            ("relative", Shape::Plain),
-            ("scan", Shape::Plain),
-        ]),
+        Shape::Record(&[("path", PATH), ("relative", PATH), ("scan", Shape::Plain)]),
     ),
-    ("volumes", Shape::List(MAX_VOLUMES, &Shape::Plain)),
+    ("volumes", Shape::List(MAX_VOLUMES, &PATH)),
     (
         "assets",
         Shape::List(
             MAX_RECORDS,
             &Shape::Record(&[
                 ("id", Shape::Plain),
-                ("path", Shape::Plain),
+                ("path", PATH),
                 ("file", Shape::Plain),
                 ("size", Shape::Plain),
                 ("modified_ns", Shape::Plain),
