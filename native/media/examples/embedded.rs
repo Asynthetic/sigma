@@ -460,13 +460,17 @@ mod qualify {
                     .parse()
                     .unwrap();
                 peaks.push(peak / 1e6);
-                ratios.push(peak / working_bytes(&open(path), side) as f64);
+                ratios.push(peak * 100. / working_bytes(&open(path), side) as f64);
             }
+            // The estimate is for `decode` only.
+            let estimate = match how {
+                "decode" => format!("; percent of the estimate: {}", summary(ratios)),
+                _ => String::new(),
+            };
             println!(
-                "{kind}, {how} {side}, {} samples, peak MB: {}; of the estimate: {}",
+                "{kind}, {how} {side}, {} samples, peak MB: {}{estimate}",
                 peaks.len(),
                 summary(peaks),
-                summary(ratios.iter().map(|ratio| ratio * 100.).collect())
             );
         }
     }
