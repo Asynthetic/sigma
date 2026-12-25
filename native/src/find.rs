@@ -207,7 +207,7 @@ mod tests {
             })
         };
 
-        cx.simulate_keystrokes("cmd-f h a r b o r x backspace");
+        cx.simulate_keystrokes("secondary-f h a r b o r x backspace");
         cx.run_until_parked();
         assert_eq!(selected(cx).unwrap(), "zz Harbor at Dawn.jpg");
         cx.simulate_keystrokes("enter");

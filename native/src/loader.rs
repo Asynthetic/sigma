@@ -317,6 +317,7 @@ mod tests {
         assert_eq!(work, [Work::Probe, Work::Decode(32)]);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_video_shows_a_frame_and_one_without_pictures_says_so() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("video/tests/fixtures");

@@ -5,6 +5,7 @@ use std::{path::Path, sync::atomic::AtomicBool};
 
 use visual_manager_core::previews::{Source, TIERS};
 use visual_manager_media as media;
+#[cfg(target_os = "macos")]
 use visual_manager_video as video;
 
 pub use media::{MediaError, Pixels, fingerprint};
@@ -14,8 +15,16 @@ pub fn supported(path: &Path) -> bool {
     media::supported(path) || is_video(path)
 }
 
+/// Whether [`probe`] and [`decode`] show a frame of a video.
+#[cfg(target_os = "macos")]
 pub fn is_video(path: &Path) -> bool {
     video::supported(path)
+}
+
+/// There is no video decoder for this platform yet.
+#[cfg(not(target_os = "macos"))]
+pub fn is_video(_: &Path) -> bool {
+    false
 }
 
 /// Reads the size without decoding. `side` is the smallest that will be asked of
@@ -23,6 +32,7 @@ pub fn is_video(path: &Path) -> bool {
 pub fn probe(path: &Path, side: u32, cancelled: &AtomicBool) -> Result<Source, MediaError> {
     // Rounded up. The largest is far below the limit of the type.
     let mib = |bytes: u64| bytes.div_ceil(1 << 20).try_into().unwrap_or(u16::MAX);
+    #[cfg(target_os = "macos")]
     if is_video(path) {
         let probe = video::probe(path, cancelled)?;
         return Ok(Source {
@@ -43,8 +53,9 @@ pub fn probe(path: &Path, side: u32, cancelled: &AtomicBool) -> Result<Source, M
 
 /// Decodes the picture with its longest side at most `side`.
 pub fn decode(path: &Path, side: u32, cancelled: &AtomicBool) -> Result<Pixels, MediaError> {
-    match is_video(path) {
-        true => video::poster(path, side, cancelled),
-        false => media::decode(path, side, cancelled),
+    #[cfg(target_os = "macos")]
+    if is_video(path) {
+        return video::poster(path, side, cancelled);
     }
+    media::decode(path, side, cancelled)
 }

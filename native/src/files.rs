@@ -460,11 +460,13 @@ impl WorkspaceView {
         self.leave(Box::new(empty), window, cx);
     }
 
-    /// Lets the user choose a folder, a workspace or a canvas of the old app.
-    pub fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Lets the user choose a folder, a workspace or a canvas of the old app. Where
+    /// a panel cannot offer both, it shows files or folders.
+    pub fn choose(&mut self, files: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mixed = cx.can_select_mixed_files_and_dirs();
         let options = PathPromptOptions {
-            files: true,
-            directories: true,
+            files: files || mixed,
+            directories: !files || mixed,
             multiple: false,
             prompt: Some("Open".into()),
         };
@@ -918,7 +920,7 @@ mod tests {
     }
 
     fn save_to(path: &Path, cx: &mut VisualTestContext) {
-        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_keystrokes("secondary-s");
         let path = path.to_path_buf();
         cx.simulate_new_path_selection(|_| Some(path));
         cx.run_until_parked();
@@ -943,7 +945,7 @@ mod tests {
             assert!(!edited(&view, cx), "finding files is not an edit");
             move_object(&view, 1, (230., 90.), cx);
             assert!(edited(&view, cx));
-            cx.simulate_keystrokes("cmd-=");
+            cx.simulate_keystrokes("secondary-=");
             save_to(&file, cx);
             assert!(!edited(&view, cx));
             assert_eq!(cx.window_title().as_deref(), Some("My work"));
@@ -1013,12 +1015,12 @@ mod tests {
         move_object(&view, 0, (300., 200.), cx);
         let moved = arrangement(&view, cx);
         assert_ne!(moved, start);
-        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_keystrokes("secondary-z");
         assert_eq!(arrangement(&view, cx), start);
         assert!(!edited(&view, cx), "back to what was saved");
-        cx.simulate_keystrokes("cmd-shift-z");
+        cx.simulate_keystrokes("secondary-shift-z");
         assert_eq!(arrangement(&view, cx), moved);
-        cx.simulate_keystrokes("cmd-z");
+        cx.simulate_keystrokes("secondary-z");
 
         // Escape leaves nothing to undo.
         let from = center(&view, 0, cx);
@@ -1027,11 +1029,11 @@ mod tests {
         cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::default());
         assert!(!edited(&view, cx));
 
-        cx.simulate_keystrokes("cmd-a cmd-d");
+        cx.simulate_keystrokes("secondary-a secondary-d");
         assert_eq!(tiles(&view, cx), 8);
         cx.simulate_keystrokes("backspace");
         assert_eq!(tiles(&view, cx), 4);
-        cx.simulate_keystrokes("cmd-z cmd-z");
+        cx.simulate_keystrokes("secondary-z secondary-z");
         assert_eq!(arrangement(&view, cx), start);
         assert!(!edited(&view, cx));
         let files = fs::read_dir(&media.0).unwrap().count();
@@ -1046,19 +1048,19 @@ mod tests {
         move_object(&view, 0, (300., 0.), cx);
         let weak = view.downgrade();
 
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         assert!(question(cx).starts_with("Save the changes"));
         answer("Cancel", cx);
         assert!(edited(&view, cx), "still open");
 
         // Cancelling the panel cancels closing as well.
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         answer("Save", cx);
         cx.simulate_new_path_selection(|_| None);
         cx.run_until_parked();
         assert!(edited(&view, cx));
 
-        cx.simulate_keystrokes("cmd-w");
+        cx.simulate_keystrokes("secondary-w");
         answer("Save", cx);
         let to = file.clone();
         cx.simulate_new_path_selection(|_| Some(to));
@@ -1075,7 +1077,7 @@ mod tests {
         let (view, cx) = open(media.0.clone(), cx);
         move_object(&view, 0, (300., 0.), cx);
         let folder = other.0.clone();
-        cx.simulate_keystrokes("cmd-o");
+        cx.simulate_keystrokes("secondary-o");
         cx.simulate_path_prompt_response(|_| Some(vec![folder]));
         cx.run_until_parked();
         assert_eq!(tiles(&view, cx), 3, "not yet");
@@ -1084,7 +1086,7 @@ mod tests {
         assert_eq!(tiles(&view, cx), 7);
         assert!(!edited(&view, cx));
 
-        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_keystrokes("secondary-n");
         assert!(!cx.has_pending_prompt(), "nothing to lose");
         assert_eq!(tiles(&view, cx), 0);
     }
@@ -1129,14 +1131,14 @@ mod tests {
         fs::write(&file, &theirs).unwrap();
 
         move_object(&view, 0, (300., 0.), cx);
-        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_keystrokes("secondary-s");
         cx.run_until_parked();
         assert!(question(cx).contains("changed by another program"));
         answer("Cancel", cx);
         assert_eq!(fs::read(&file).unwrap(), theirs);
         assert!(edited(&view, cx));
 
-        cx.simulate_keystrokes("cmd-s");
+        cx.simulate_keystrokes("secondary-s");
         cx.run_until_parked();
         answer("Replace", cx);
         assert_ne!(fs::read(&file).unwrap(), theirs);
@@ -1145,7 +1147,7 @@ mod tests {
         // A name without the extension may stand for a file that exists.
         move_object(&view, 1, (0., 300.), cx);
         let ours = fs::read(&file).unwrap();
-        cx.simulate_keystrokes("cmd-shift-s");
+        cx.simulate_keystrokes("secondary-shift-s");
         let bare = elsewhere.0.join("a");
         cx.simulate_new_path_selection(|_| Some(bare));
         cx.run_until_parked();
@@ -1156,7 +1158,7 @@ mod tests {
         // Media is never replaced, even if the user agrees to it in the panel.
         let photo = elsewhere.0.join("photo.vmanager");
         fs::write(&photo, "pixels").unwrap();
-        cx.simulate_keystrokes("cmd-shift-s");
+        cx.simulate_keystrokes("secondary-shift-s");
         let chosen = photo.clone();
         cx.simulate_new_path_selection(|_| Some(chosen));
         cx.run_until_parked();

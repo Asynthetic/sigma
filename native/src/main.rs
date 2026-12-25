@@ -1,35 +1,42 @@
+// Each platform has its own media crate with the same functions and types. The
+// other modules know both under this name.
+#[cfg(target_os = "linux")]
+extern crate visual_manager_media_linux as visual_manager_media;
+
 #[cfg(all(target_os = "macos", feature = "workloads"))]
 mod browse;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod canvas;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod files;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod find;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod loader;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pictures;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod platform;
 #[cfg(all(target_os = "macos", feature = "workloads"))]
 mod reopen;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod theme;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod trace;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod view;
 #[cfg(all(target_os = "macos", feature = "workloads"))]
 mod workload;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() -> std::process::ExitCode {
     desktop::run()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() -> std::process::ExitCode {
-    eprintln!("The Visual Manager native prototype requires macOS.");
+    eprintln!("The Visual Manager native prototype requires macOS or Linux.");
     std::process::ExitCode::FAILURE
 }

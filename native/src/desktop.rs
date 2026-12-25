@@ -3,12 +3,15 @@
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
 
 use gpui::{
-    Application, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
     WindowOptions, actions, prelude::*, px, size,
 };
-use gpui_platform_macos::MacPlatform;
 
-use crate::{find::CONTEXT, view::WorkspaceView};
+use crate::{
+    find::CONTEXT,
+    platform::{self, shortcut},
+    view::WorkspaceView,
+};
 
 actions!(
     visual_manager,
@@ -17,6 +20,7 @@ actions!(
         CloseWindow,
         New,
         Open,
+        OpenFile,
         Save,
         SaveAs,
         RecoverWork,
@@ -54,9 +58,16 @@ pub fn run() -> ExitCode {
         eprintln!("Usage: visual-manager-native [folder or workspace]");
         return ExitCode::FAILURE;
     }
+    let application = match platform::application() {
+        Ok(application) => application,
+        Err(reason) => {
+            eprintln!("{reason}");
+            return ExitCode::FAILURE;
+        }
+    };
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
-    Application::with_platform(Rc::new(MacPlatform::new(false))).run(move |cx| {
+    application.run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
@@ -152,41 +163,43 @@ fn recovery_folder() -> Option<PathBuf> {
     if cfg!(feature = "workloads") {
         return None; // A measurement leaves nothing behind.
     }
-    let folder = "Library/Application Support/com.asynthetic.visual-manager.native/Recovery";
-    Some(std::env::home_dir()?.join(folder))
+    let app = "com.asynthetic.visual-manager.native";
+    Some(platform::data_folder()?.join(app).join("Recovery"))
 }
 
 /// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-n", New, None),
-        KeyBinding::new("cmd-o", Open, None),
-        KeyBinding::new("cmd-s", Save, None),
-        KeyBinding::new("cmd-shift-s", SaveAs, None),
-        KeyBinding::new("cmd-z", Undo, None),
-        KeyBinding::new("cmd-shift-z", Redo, None),
-        KeyBinding::new("cmd-d", Duplicate, None),
+        KeyBinding::new(shortcut!("q"), Quit, None),
+        KeyBinding::new(shortcut!("w"), CloseWindow, None),
+        KeyBinding::new(shortcut!("n"), New, None),
+        KeyBinding::new(shortcut!("o"), Open, None),
+        // For systems whose panel shows either files or folders.
+        KeyBinding::new(shortcut!("shift-o"), OpenFile, None),
+        KeyBinding::new(shortcut!("s"), Save, None),
+        KeyBinding::new(shortcut!("shift-s"), SaveAs, None),
+        KeyBinding::new(shortcut!("z"), Undo, None),
+        KeyBinding::new(shortcut!("shift-z"), Redo, None),
+        KeyBinding::new(shortcut!("d"), Duplicate, None),
         KeyBinding::new("backspace", Remove, None),
         KeyBinding::new("delete", Remove, None),
-        KeyBinding::new("cmd-shift-r", Reveal, None),
-        KeyBinding::new("cmd-r", CheckFiles, None),
-        KeyBinding::new("cmd-f", FindFile, None),
+        KeyBinding::new(shortcut!("shift-r"), Reveal, None),
+        KeyBinding::new(shortcut!("r"), CheckFiles, None),
+        KeyBinding::new(shortcut!("f"), FindFile, None),
         KeyBinding::new("left", SelectLeft, None),
         KeyBinding::new("right", SelectRight, None),
         KeyBinding::new("up", SelectUp, None),
         KeyBinding::new("down", SelectDown, None),
-        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new(shortcut!("a"), SelectAll, None),
         KeyBinding::new("escape", Cancel, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd-+", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ActualSize, None),
-        KeyBinding::new("cmd-1", FitAll, None),
-        KeyBinding::new("cmd-2", FitSelection, None),
-        KeyBinding::new("cmd-shift-d", ToggleDiagnostics, None),
+        KeyBinding::new(shortcut!("="), ZoomIn, None),
+        KeyBinding::new(shortcut!("+"), ZoomIn, None),
+        KeyBinding::new(shortcut!("-"), ZoomOut, None),
+        KeyBinding::new(shortcut!("0"), ActualSize, None),
+        KeyBinding::new(shortcut!("1"), FitAll, None),
+        KeyBinding::new(shortcut!("2"), FitSelection, None),
+        KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
         // The last one wins where several fit, so these stay at the end.
         KeyBinding::new("enter", FindNext, Some(CONTEXT)),
         KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),
