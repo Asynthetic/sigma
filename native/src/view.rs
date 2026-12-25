@@ -13,7 +13,7 @@ use gpui::{
 };
 use visual_manager_core::{
     cache::Cache,
-    canvas::{Canvas, Hint},
+    canvas::{Canvas, Hint, Side},
     density::Plan,
     discovery::{self, Discovery, Poll, Progress, QUEUE_BATCHES, ScanEnd},
     geometry::{Point, Rect},
@@ -28,10 +28,11 @@ use crate::{
     canvas::{FrameCost, canvas},
     desktop::{
         ActualSize, Cancel, CheckFiles, CloseWindow, Duplicate, FitAll, FitSelection, LocateFile,
-        New, Open, Quit, RecoverWork, Redo, Remove, Reveal, Save, SaveAs, SelectAll,
-        ToggleDiagnostics, Undo, ZoomIn, ZoomOut,
+        New, Open, Quit, RecoverWork, Redo, Remove, Reveal, Save, SaveAs, SelectAll, SelectDown,
+        SelectLeft, SelectRight, SelectUp, ToggleDiagnostics, Undo, ZoomIn, ZoomOut,
     },
     files::{self, Files, Ready},
+    find::Find,
     loader::{self, Image, LIMITS},
     theme::Theme,
     trace::Trace,
@@ -73,6 +74,8 @@ pub struct WorkspaceView {
     /// Of the workspace: its file, or the folder that it shows.
     pub name: String,
     pub files: Files,
+    /// The bar for finding files, while it is open.
+    pub finding: Option<Find>,
     /// When the open folder was asked for its first entry, until it has answered.
     asked: Option<Instant>,
     /// The folder has not answered for longer than [`PATIENCE`].
@@ -113,6 +116,7 @@ impl WorkspaceView {
             discovery: Discovery::default(),
             name: String::new(),
             files: Files::default(),
+            finding: None,
             asked: None,
             unanswered: false,
             notice: None,
@@ -176,6 +180,9 @@ impl WorkspaceView {
         self.pressed = None;
         self.hint = Hint::Background;
         self.name = name;
+        if let Some(find) = &mut self.finding {
+            find.reset();
+        }
         self.notice = None;
         self.trace = Trace::from_env();
     }
@@ -542,6 +549,11 @@ impl WorkspaceView {
         Some(self.workspace.scene().get(object)?.payload.asset)
     }
 
+    /// Size of the media that an object shows, once known.
+    pub fn pixels(&self, object: ObjectId) -> Option<(u32, u32)> {
+        self.workspace.pixels(self.asset(object)?)
+    }
+
     /// Why an object has no preview, unless it may still get one.
     pub fn remark(&self, object: ObjectId) -> Option<&'static str> {
         let asset = self.asset(object)?;
@@ -610,6 +622,12 @@ impl WorkspaceView {
         self.release();
         run(&mut self.workspace, &mut self.canvas);
         cx.notify();
+    }
+
+    /// Selects the next object on one side.
+    fn step(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.release();
+        self.command(cx, |canvas, w| canvas.step(w.scene_mut(), side));
     }
 
     fn reveal(&mut self, _: &Reveal, _: &mut Window, cx: &mut Context<Self>) {
@@ -699,6 +717,7 @@ impl WorkspaceView {
                         .on_click(cx.listener(|view, _, window, cx| view.save(None, window, cx))),
                 )
             })
+            .children(self.find_bar(theme, cx))
             .when(selected > 0, |bar| {
                 bar.child(
                     div()
@@ -786,7 +805,7 @@ impl WorkspaceView {
             return None;
         };
         let mut text = self.locator(object)?.display_name().into_owned();
-        if let Some((width, height)) = self.workspace.pixels(self.asset(object)?) {
+        if let Some((width, height)) = self.pixels(object) {
             text.push_str(&format!(" · {width} × {height}"));
         }
         if let Some(remark) = self.remark(object) {
@@ -916,6 +935,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
                 view.command(cx, |canvas, w| canvas.select_all(w.scene()));
             }))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(|view, _: &SelectLeft, _, cx| view.step(Side::Left, cx)))
+            .on_action(cx.listener(|view, _: &SelectRight, _, cx| view.step(Side::Right, cx)))
+            .on_action(cx.listener(|view, _: &SelectUp, _, cx| view.step(Side::Up, cx)))
+            .on_action(cx.listener(|view, _: &SelectDown, _, cx| view.step(Side::Down, cx)))
             .on_action(cx.listener(|view, _: &ZoomIn, _, cx| {
                 view.command(cx, |canvas, w| canvas.zoom_by(w.scene_mut(), ZOOM_STEP));
             }))

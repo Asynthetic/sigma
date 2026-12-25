@@ -131,6 +131,15 @@ enum Gesture {
     },
 }
 
+/// Where to look for the next object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// What a finished gesture changed, for undoing it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Edit {
@@ -387,6 +396,70 @@ impl Canvas {
     pub fn select_all<T>(&mut self, scene: &Scene<T>) {
         self.release(scene);
         self.selection = scene.objects().iter().map(|object| object.id).collect();
+    }
+
+    /// Selects the nearest object on one side of the selection and shows it.
+    /// Without a selection, starts in the middle of the screen.
+    pub fn step<T>(&mut self, scene: &mut Scene<T>, side: Side) {
+        let middle = |bounds: Rect| Point {
+            x: bounds.origin.x + bounds.width / 2.0,
+            y: bounds.origin.y + bounds.height / 2.0,
+        };
+        let selected = self.selected_bounds(scene).map(middle);
+        let from = selected.unwrap_or_else(|| self.camera.to_world(self.center()));
+        // Distance along the direction, and across it with twice the weight.
+        // Whatever is more to another side does not count.
+        let cost = |bounds: Rect| {
+            let to = middle(bounds);
+            let (x, y) = (to.x - from.x, to.y - from.y);
+            let (along, across) = match side {
+                Side::Left => (-x, y),
+                Side::Right => (x, y),
+                Side::Up => (-y, x),
+                Side::Down => (y, x),
+            };
+            match selected {
+                Some(_) => {
+                    (along > 0.0 && across.abs() <= along).then(|| along + 2.0 * across.abs())
+                }
+                None => Some(x.hypot(y)),
+            }
+        };
+        let others = scene.objects().iter();
+        let others = others.filter(|object| !self.selection.contains(object.id));
+        let costs = others.filter_map(|object| Some((cost(object.bounds)?, object.id)));
+        if let Some((_, id)) = costs.min_by(|a, b| a.0.total_cmp(&b.0)) {
+            self.selection = [id].into_iter().collect();
+            self.show_selection(scene);
+        }
+    }
+
+    /// Moves the camera no more than necessary to show the whole selection. If
+    /// it is too large or too small to look at, zooms to it.
+    pub fn show_selection<T>(&mut self, scene: &mut Scene<T>) {
+        /// Smaller objects say nothing.
+        const SMALLEST: f64 = 48.0;
+        let Some((frame, _)) = self.frame(scene) else {
+            return;
+        };
+        let room = Size {
+            width: self.viewport.width - 2.0 * FIT_MARGIN,
+            height: self.viewport.height - 2.0 * FIT_MARGIN,
+        };
+        if frame.width.max(frame.height) < SMALLEST
+            || frame.width > room.width
+            || frame.height > room.height
+        {
+            return self.fit_selection(scene);
+        }
+        let shift = |start: f64, length: f64, room: f64| {
+            (FIT_MARGIN - start).max(0.0) + (FIT_MARGIN + room - start - length).min(0.0)
+        };
+        let delta = Point {
+            x: shift(frame.origin.x, frame.width, room.width),
+            y: shift(frame.origin.y, frame.height, room.height),
+        };
+        self.pan(scene, delta);
     }
 
     /// Fits an object to the proportions of its media once they are known. The
@@ -975,5 +1048,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn arrow_keys_walk_over_a_grid_and_keep_the_selection_in_sight() {
+        let mut scene = Scene::default();
+        for index in 0..400 {
+            let (x, y) = (f64::from(index % 20) * 200., f64::from(index / 20) * 200.);
+            scene.insert(Rect::new(x, y, 160., 160.), ());
+        }
+        let ids: Vec<_> = scene.objects().iter().map(|object| object.id).collect();
+        let mut canvas = Canvas::default();
+        canvas.set_viewport(Size {
+            width: 800.,
+            height: 600.,
+        });
+        let index = |canvas: &Canvas| {
+            let &[id] = canvas.selection().ids() else {
+                panic!("one object");
+            };
+            ids.binary_search(&id).unwrap()
+        };
+        canvas.step(&mut scene, Side::Down);
+        assert_eq!(index(&canvas), 22, "the one in the middle of the screen");
+        for (side, expected) in [
+            (Side::Right, 23),
+            (Side::Down, 43),
+            (Side::Left, 42),
+            (Side::Up, 22),
+        ] {
+            canvas.step(&mut scene, side);
+            assert_eq!(index(&canvas), expected);
+        }
+        for _ in 0..30 {
+            canvas.step(&mut scene, Side::Right);
+            let (frame, _) = canvas.frame(&scene).unwrap();
+            assert!(frame.origin.x >= 0. && frame.right() <= 800.);
+        }
+        assert_eq!(index(&canvas), 39, "stops at the edge");
+        assert_eq!(canvas.camera().zoom(), 1.0);
+        assert!(canvas.take_edits().is_empty());
     }
 }

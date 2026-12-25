@@ -144,7 +144,11 @@ fn paint(
     let (mut rest, mut images) = (plan.drawn.as_slice(), pictures);
     while let Some(first) = rest.first() {
         if let Some(image) = &images[0] {
-            let (area, corners) = (place(first.bounds), gpui::Corners::default());
+            let shown = contain(first.bounds, view.pixels(first.id));
+            if shown != first.bounds {
+                window.paint_quad(fill(place(first.bounds), theme.tile));
+            }
+            let (area, corners) = (place(shown), gpui::Corners::default());
             // The only failure is a full image atlas; the tile stays empty.
             if window
                 .paint_image(area, area, corners, image.clone(), 0, false)
@@ -168,6 +172,30 @@ fn paint(
 
     paint_text(view, plan, pictures, &theme, bounds, window, cx);
     paint_selection(view, plan, &theme, bounds, window);
+}
+
+/// Where a picture goes in bounds that need not have its proportions: a file can
+/// be replaced by another one after its object was arranged.
+fn contain(bounds: Rect, pixels: Option<(u32, u32)>) -> Rect {
+    let Some((width, height)) = pixels else {
+        return bounds;
+    };
+    let aspect = f64::from(width) / f64::from(height);
+    let (width, height) = (bounds.height * aspect, bounds.width / aspect);
+    let (width, height) = match width < bounds.width {
+        true => (width, bounds.height),
+        false => (bounds.width, height),
+    };
+    // Dragging a corner leaves differences too small to see.
+    if bounds.width - width < 1.0 && bounds.height - height < 1.0 {
+        return bounds;
+    }
+    Rect::new(
+        bounds.origin.x + (bounds.width - width) / 2.0,
+        bounds.origin.y + (bounds.height - height) / 2.0,
+        width,
+        height,
+    )
 }
 
 /// Captions below objects, and the file type on those without an image. Text is
@@ -438,5 +466,21 @@ fn to_pixels(rect: Rect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
     Bounds {
         origin: origin + point(px(rect.origin.x as f32), px(rect.origin.y as f32)),
         size: size(px(rect.width as f32), px(rect.height as f32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_its_proportions_in_any_bounds() {
+        let square = Rect::new(10., 20., 100., 100.);
+        assert_eq!(contain(square, None), square);
+        let shown = contain(square, Some((3000, 1500)));
+        assert_eq!(shown, Rect::new(10., 45., 100., 50.));
+        let shown = contain(square, Some((10, 40)));
+        assert_eq!(shown, Rect::new(47.5, 20., 25., 100.));
+        assert_eq!(contain(square, Some((1000, 1005))), square);
     }
 }

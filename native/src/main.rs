@@ -7,6 +7,8 @@ mod desktop;
 #[cfg(target_os = "macos")]
 mod files;
 #[cfg(target_os = "macos")]
+mod find;
+#[cfg(target_os = "macos")]
 mod loader;
 #[cfg(all(target_os = "macos", feature = "workloads"))]
 mod reopen;

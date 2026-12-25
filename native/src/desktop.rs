@@ -8,7 +8,7 @@ use gpui::{
 };
 use gpui_platform_macos::MacPlatform;
 
-use crate::view::WorkspaceView;
+use crate::{find::CONTEXT, view::WorkspaceView};
 
 actions!(
     visual_manager,
@@ -28,6 +28,15 @@ actions!(
         Reveal,
         LocateFile,
         CheckFiles,
+        FindFile,
+        FindNext,
+        FindPrevious,
+        StopFinding,
+        EraseLetter,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
         Cancel,
         ZoomIn,
         ZoomOut,
@@ -75,6 +84,8 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Duplicate", Duplicate),
                 MenuItem::action("Remove from Workspace", Remove),
                 MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Find by Name…", FindFile),
             ]),
             Menu::new("View").items([
                 MenuItem::action("Zoom In", ZoomIn),
@@ -162,6 +173,15 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("delete", Remove, None),
         KeyBinding::new("cmd-shift-r", Reveal, None),
         KeyBinding::new("cmd-r", CheckFiles, None),
+        KeyBinding::new("cmd-f", FindFile, None),
+        KeyBinding::new("enter", FindNext, Some(CONTEXT)),
+        KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),
+        KeyBinding::new("escape", StopFinding, Some(CONTEXT)),
+        KeyBinding::new("backspace", EraseLetter, Some(CONTEXT)),
+        KeyBinding::new("left", SelectLeft, None),
+        KeyBinding::new("right", SelectRight, None),
+        KeyBinding::new("up", SelectUp, None),
+        KeyBinding::new("down", SelectDown, None),
         KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("escape", Cancel, None),
         KeyBinding::new("cmd-=", ZoomIn, None),

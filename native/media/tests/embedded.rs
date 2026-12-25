@@ -324,6 +324,7 @@ fn load(path: &Path, pixels: f64) -> (Vec<u32>, (u32, u32)) {
     let observation = Observation {
         locator,
         file_key: None,
+        revision: None,
     };
     let Reconciled::New { id: asset, .. } = catalog.observe(observation) else {
         panic!("a new asset");
@@ -358,6 +359,7 @@ fn load(path: &Path, pixels: f64) -> (Vec<u32>, (u32, u32)) {
                         decode_mib: TIERS.map(mib),
                     })
                 }
+                Work::Load(_) => Outcome::Missing,
                 Work::Decode(side) => {
                     decoded.push(side);
                     assert!(decoded.len() < 10, "asks again and again");

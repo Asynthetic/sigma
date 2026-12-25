@@ -35,7 +35,7 @@ pub const LIMITS: Limits = Limits {
 /// Raise this with any change to the pixels that the media crate makes from the
 /// same file, or to its estimates: decoder, color conversion, orientation. What
 /// was stored before is then decoded again.
-const REPRESENTATION: u32 = 1;
+const REPRESENTATION: u32 = 2;
 
 const CACHE_LIMITS: cache::Limits = cache::Limits {
     // An overview entry takes about 40 KiB, so half of this holds 13,000.
@@ -227,6 +227,7 @@ mod tests {
         let observed = Catalog::default().observe(Observation {
             locator: locator.clone(),
             file_key: None,
+            revision: None,
         });
         let Reconciled::New { id: asset, .. } = observed else {
             panic!("{observed:?}");
