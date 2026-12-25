@@ -22,6 +22,15 @@
 //!   seek clears them and tries again, unless the file could not be opened.
 //! - **Closing** is dropping the player. It never waits. The decoding thread ends
 //!   after the call it is in and releases the session and both pools.
+//!
+//! # Known limits
+//!
+//! - Four frames are held back to sort them by time. A stream that reorders over
+//!   more loses those that come out too late, which [`Stats::unordered`] counts.
+//! - A decompression session that the system has invalidated is not replaced. All
+//!   samples fail then, also after a seek, until the file is opened again.
+//! - VideoToolbox takes the primaries of PAL and NTSC for those of BT.709, and
+//!   only posters correct that. Saturated colors of such videos differ from them.
 
 use std::{
     collections::VecDeque,

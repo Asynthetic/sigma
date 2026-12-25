@@ -5,6 +5,8 @@
 //! read from positions inside the file, buffers have fixed limits, and each loop
 //! either moves forward or gives up. Damage ends in an error, never in a panic.
 
+use std::ops::Range;
+
 use visual_manager_media::MediaError;
 
 type Result<T> = std::result::Result<T, MediaError>;
@@ -35,8 +37,10 @@ const MAX_HEADERS: u32 = 1_000;
 const MAX_SEARCH: u64 = 8 << 20;
 /// Elements passed without finding a packet before the file counts as damaged.
 const MAX_ELEMENTS: u32 = 100_000;
-/// Clusters visited by a seek in a file without an index.
+/// Clusters searched for a keyframe by a seek in a file without an index.
 const MAX_CLUSTERS: usize = 4_096;
+/// The part of such a file that a seek passes cluster by cluster.
+const REACH: u64 = 4 << 20;
 
 mod id {
     pub const EBML: u32 = 0x1A45_DFA3;
@@ -263,8 +267,8 @@ impl<I: Input> Matroska<I> {
     }
 
     /// Moves to the last keyframe at or before `pts_ns`, so that the next packet
-    /// is that keyframe. Without an index it walks from cluster to cluster and
-    /// stops early after [`MAX_CLUSTERS`].
+    /// is that keyframe. Without an index it searches the file, and starts at the
+    /// beginning if there is no keyframe in [`MAX_CLUSTERS`] before the target.
     pub fn seek(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<()> {
         self.load_cues();
         self.window_size = SKIM_WINDOW;
@@ -365,19 +369,74 @@ impl<I: Input> Matroska<I> {
         Ok(())
     }
 
+    /// Finds the keyframe without an index: first the place in the file, and from
+    /// there back until there is a keyframe.
     fn walk(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<()> {
+        let mut from = self.cluster_near(pts_ns, stop)?;
+        let (mut end, mut back, mut tried) = (self.end, REACH, 0);
+        loop {
+            let clusters = self.clusters(from..end, pts_ns, stop)?;
+            for cluster in clusters.into_iter().rev() {
+                if self.keyframe_in(cluster, i64::MAX, pts_ns, stop)? {
+                    return Ok(());
+                }
+                tried += 1;
+            }
+            if from <= self.first_cluster || tried > MAX_CLUSTERS {
+                break;
+            }
+            end = from;
+            from = match from.saturating_sub(back) {
+                earlier if earlier > self.first_cluster => self.find_cluster(earlier, stop)?,
+                _ => None,
+            }
+            .unwrap_or(self.first_cluster);
+            back = back.saturating_mul(4);
+        }
+        self.rewind();
+        Ok(())
+    }
+
+    /// A cluster that starts at or before `pts_ns`, with about [`REACH`] or less up
+    /// to the last such one. Halves the file, whose clusters are in order of time.
+    fn cluster_near(&mut self, pts_ns: i64, stop: &dyn Fn() -> bool) -> Result<u64> {
+        let (mut low, mut high) = (self.first_cluster, self.end);
+        while high - low > REACH {
+            let middle = low + (high - low) / 2;
+            let found = self.find_cluster(middle, stop)?.filter(|at| *at < high);
+            let time = match found.map(|at| self.element(at)).transpose()?.flatten() {
+                Some(cluster) => self.cluster_time(cluster)?,
+                None => None,
+            };
+            match (found, time) {
+                (Some(at), Some(time)) if self.nanoseconds(time) <= pts_ns => low = at,
+                _ => high = middle,
+            }
+        }
+        Ok(low)
+    }
+
+    /// The clusters in a part of the file up to the last one that starts at or
+    /// before `pts_ns`.
+    fn clusters(
+        &mut self,
+        part: Range<u64>,
+        pts_ns: i64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<u64>> {
         let mut clusters = Vec::new();
-        let mut at = self.first_cluster;
-        let mut elements = 0;
-        while clusters.len() < MAX_CLUSTERS && elements < MAX_ELEMENTS {
+        let mut at = part.start;
+        for _ in 0..MAX_ELEMENTS {
             if stop() {
                 return Err(MediaError::Cancelled);
+            }
+            if at >= part.end {
+                break;
             }
             // Damage ends the search, because all in front of it is still good.
             let Some(element) = or_damaged(self.element(at))? else {
                 break;
             };
-            elements += 1;
             if element.id != id::CLUSTER {
                 // A child of a cluster of unknown size is passed the same way.
                 let Ok(next) = self.after(element) else {
@@ -397,14 +456,7 @@ impl<I: Input> Matroska<I> {
                 None => element.body,
             };
         }
-        // Keyframes are seldom more than a few clusters apart.
-        for cluster in clusters.into_iter().rev().take(64) {
-            if self.keyframe_in(cluster, i64::MAX, pts_ns, stop)? {
-                return Ok(());
-            }
-        }
-        self.rewind();
-        Ok(())
+        Ok(clusters)
     }
 
     /// The timestamp is the first element of a cluster, or the second after a
@@ -1248,6 +1300,50 @@ mod tests {
             reader.seek(2_000 * MS, &|| true),
             Err(MediaError::Cancelled)
         );
+    }
+
+    #[test]
+    fn a_seek_in_a_long_recording_without_an_index_stays_near_the_target() {
+        let track = [
+            element(0xD7, &[1]),
+            element(0x83, &[1]),
+            element(0x86, b"V_AV1"),
+            element(0xE0, &[]),
+        ]
+        .concat();
+        // Three hours with one frame a second and a keyframe every 100 seconds.
+        for open in [false, true] {
+            let mut film = [element(id::EBML, &[]), open_ended(id::SEGMENT)].concat();
+            film.extend(element(id::TRACKS, &element(0xAE, &track)));
+            for second in 0..10_800_u32 {
+                let flags = if second % 100 == 0 { 0x80 } else { 0 };
+                let time = element(id::TIMESTAMP, &(second * 1000).to_be_bytes());
+                let frame = element(id::SIMPLE_BLOCK, &block(1, 0, flags, &[7; 1500]));
+                let body = [time, frame].concat();
+                film.extend(match open {
+                    true => [open_ended(id::CLUSTER), body].concat(),
+                    false => element(id::CLUSTER, &body),
+                });
+            }
+            let mut reader = Matroska::open(film, GO_ON).unwrap();
+            for (target, expected) in [
+                (10_799, 10_700),
+                (10_000, 10_000),
+                (5_099, 5_000),
+                (99, 0),
+                (0, 0),
+                (1_000_000, 10_700),
+            ] {
+                let before = reader.read_bytes();
+                reader.seek(target * 1000 * MS, GO_ON).unwrap();
+                let packet = reader.next_packet(GO_ON).unwrap().unwrap();
+                assert!(packet.key);
+                assert_eq!(packet.pts_ns / MS, expected * 1000, "{target} {open}");
+                let read = reader.read_bytes() - before;
+                assert!(read < 16 << 20, "{read} for {target}");
+            }
+            assert_eq!(reader.seek(MS, &|| true), Err(MediaError::Cancelled));
+        }
     }
 
     #[test]
