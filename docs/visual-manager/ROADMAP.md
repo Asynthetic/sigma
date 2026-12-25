@@ -110,7 +110,7 @@ Every video in the app shows a frame. [Playback](ARCHITECTURE.md#video-vm-05) is
 | First frame, seeking, delivery, copies, memory, several streams | [Measured](BENCHMARKS.md#video) on one Apple M5 |
 | Decoder and surface | Selected: AVFoundation or the own MKV reader, VideoToolbox, `paint_surface` after one conversion per frame |
 | Sound, HDR, playback in the app | Open |
-| Defects found by the independent review | **Open.** Seeking and ending are wrong in videos with long frames, cut clips and damaged recordings. Still frames can show a part that was cut away, or squeeze cropped videos. |
+| Defects found by the independent review | All 15 fixed, each with a generated clip. They were wrong frames after a seek or at a cut, still frames of hidden or cropped parts, and damaged recordings. [Known limits](ARCHITECTURE.md#video-vm-05) remain. |
 
 ### Linux
 

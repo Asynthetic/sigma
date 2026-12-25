@@ -635,7 +635,7 @@ cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --
 
 ### Video
 
-**Still frames.** 48 of 48 files of two folders and of the generated fixtures. 11.5 ms median once the process has decoded its first video, which takes about 75 ms. At most 2.4 MB were read, also from a file of 5.4 GB.
+**Still frames.** 48 of 48 real files in three folders and all generated clips, checked again after the review fixes. 11.5 ms median once the process has decoded its first video, which takes about 75 ms. At most 2.4 MB were read, also from a file of 5.4 GB.
 
 **Playback**, one run of 6.3 s each in the experiment, at 60 frames per second in a 120 Hz window:
 
@@ -648,6 +648,8 @@ cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --
 | 4K drawn as images | 102 ms | 29 / 79 ms | 1 | 50%, 38% on the main thread | 469 MB |
 
 An empty window has 80 MB. Frames stayed on the display for 16.67 ms at p50 and p95. Four 4K videos at once dropped nothing, with 33% of a core and 507 MB. Of 14 real files played, one dropped one frame. Their first frame took 16 to 93 ms, and 1.57 s for the very first file. Seeking in a film of 5.4 GB took 61 ms, at most 120 ms.
+
+After the review fixes, only the three generated clips were played again: nothing was dropped, and seeking took 12.5 to 13.8 ms at p50. Finding a place in a Matroska file without an index fell from 1.08 s to 2.5 ms.
 
 Not covered: sound, playing for longer than 17 seconds, battery, Intel Macs and a cold disk.
 

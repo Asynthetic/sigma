@@ -238,7 +238,7 @@ GPUI keeps the pixels of each image in memory after uploading them, so a visible
 
 A preview belongs to the fingerprint of the file it was read from. The media crate compares the fingerprint before and after reading and discards the result if it changed.
 
-- When the window becomes active again, files on screen are checked. A changed file keeps its old preview until the new one is ready.
+- When the window becomes active again, or with **Look for Files Again**, files on screen are checked. A changed file keeps its old preview until the new one is ready.
 - An object whose image changed its proportions keeps its center and its longest side.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
 - Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
@@ -297,6 +297,8 @@ One file per source was faster than one per preview (298 against 1,144 ms to wri
 - **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR. Correct HDR needs a native layer.
 - **Memory.** A 4K player holds 110 to 120 MB outside the preview budget. GPUI also keeps the textures of a closed video until another surface is drawn. The experiment draws one of a single point for that reason.
 - **Inactive windows** draw at most 30 frames per second.
+- **Old color standards.** Videos tagged as PAL or NTSC have slightly different saturated colors in the player than in their still frame, which is right. Small videos without a tag are taken for BT.709 in both, while QuickTime assumes NTSC.
+- **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, the file has to be opened again.
 
 Images are no alternative: they took 23 to 38% of the main thread, against 3% for surfaces.
 
