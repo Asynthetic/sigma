@@ -5,15 +5,15 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use visual_manager_core::{
     cache::{self, Cache, LARGEST_SIDE, OVERVIEW_SIDE, Picture},
-    identity::Fingerprint,
-    previews::{Failure, Job, Limits, Outcome, Source, TIERS, Work},
+    identity::{AssetId, Fingerprint, Locator},
+    previews::{Failure, Job, JobId, Limits, Outcome, Source, TIERS, Work},
 };
 use visual_manager_media::{self as media, MediaError};
 
@@ -61,6 +61,26 @@ pub fn cache() -> Cache {
         Some(folder) => Cache::open(folder, REPRESENTATION, CACHE_LIMITS),
         None => Cache::disabled(),
     }
+}
+
+/// How long a thread takes up further jobs of its batch, which delays the results
+/// of the first ones.
+const BATCH_TIME: Duration = Duration::from_millis(4);
+
+/// Does the work of jobs that share a thread, as [`run`] does.
+pub fn run_batch(
+    jobs: Vec<(Job, Locator)>,
+    cache: &Cache,
+) -> Vec<(JobId, AssetId, Outcome<Image>)> {
+    let start = Instant::now();
+    let run = |(job, locator): (Job, Locator)| {
+        let outcome = match start.elapsed() < BATCH_TIME {
+            true => run(&job, locator.as_path(), cache),
+            false => Outcome::Skipped,
+        };
+        (job.id, job.asset, outcome)
+    };
+    jobs.into_iter().map(run).collect()
 }
 
 /// Does the work of a job. Blocks, so never call it on the main thread. A panic

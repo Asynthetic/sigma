@@ -295,21 +295,32 @@ impl WorkspaceView {
 
     /// Starts as many jobs as the limits allow.
     fn load_previews(&mut self, cx: &mut Context<Self>) {
-        while let Some(job) = self.previews.dispatch() {
-            let Some(asset) = self.workspace.catalog().get(job.asset) else {
-                self.previews
-                    .complete(job.id, Outcome::Failed(Failure::Unavailable));
-                continue;
-            };
-            let (locator, id, asset) = (asset.locator.clone(), job.id, job.asset);
+        loop {
+            let mut jobs = Vec::new();
+            for job in self.previews.dispatch_batch() {
+                match self.workspace.catalog().get(job.asset) {
+                    Some(asset) => jobs.push((job, asset.locator.clone())),
+                    None => {
+                        let failed = Outcome::Failed(Failure::Unavailable);
+                        self.previews.complete(job.id, failed);
+                    }
+                }
+            }
+            if jobs.is_empty() {
+                break;
+            }
             let cache = self.cache.clone();
             let work = cx
                 .background_executor()
-                .spawn(async move { loader::run(&job, locator.as_path(), &cache) });
+                .spawn(async move { loader::run_batch(jobs, &cache) });
             cx.spawn(async move |view, cx| {
-                let outcome = work.await;
+                let outcomes = work.await;
                 // Without a view there is nobody to show it to.
-                let _ = view.update(cx, |view, cx| view.finish_preview(id, asset, outcome, cx));
+                let _ = view.update(cx, |view, cx| {
+                    for (id, asset, outcome) in outcomes {
+                        view.finish_preview(id, asset, outcome, cx);
+                    }
+                });
             })
             .detach();
         }
