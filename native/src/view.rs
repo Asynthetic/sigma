@@ -1,6 +1,10 @@
 //! The workspace window: its state, commands, toolbar and status bar.
 
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
@@ -35,6 +39,8 @@ const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
 /// Interval between checks for discovered files. Each check takes at most one
 /// full queue, which bounds the work added to a frame.
 const INGEST_INTERVAL: Duration = Duration::from_millis(16);
+/// How long a folder may take to answer before the window says what may be wrong.
+const PATIENCE: Duration = Duration::from_secs(2);
 /// Smaller objects are drawn as plain tiles.
 const MIN_PREVIEW_PIXELS: f64 = 16.0;
 /// Files around the screen that are read ahead at a time. None are when even
@@ -59,6 +65,10 @@ pub struct WorkspaceView {
     show_diagnostics: bool,
     discovery: Discovery,
     folder_name: String,
+    /// When the open folder was asked for its first entry, until it has answered.
+    asked: Option<Instant>,
+    /// The folder has not answered for longer than [`PATIENCE`].
+    unanswered: bool,
     /// A problem outside discovery itself, shown until the next folder opens.
     notice: Option<String>,
     /// Files in the open folder that may have a preview, by their extension.
@@ -88,6 +98,8 @@ impl WorkspaceView {
             show_diagnostics: false,
             discovery: Discovery::default(),
             folder_name: String::new(),
+            asked: None,
+            unanswered: false,
             notice: None,
             images: HashSet::new(),
             previews: Previews::new(LIMITS),
@@ -139,6 +151,8 @@ impl WorkspaceView {
         self.hint = Hint::Background;
         self.folder_name = Locator::new(directory.clone()).display_name().into_owned();
         self.notice = None;
+        self.asked = Some(Instant::now());
+        self.unanswered = false;
         self.trace = Trace::from_env();
         match self.discovery.start(directory, DISCOVERY_LIMITS) {
             Ok(generation) => {
@@ -182,9 +196,28 @@ impl WorkspaceView {
                 }
             }
         }
+        self.watch(cx);
         match &mut self.trace {
             Some(trace) => trace.applied(self.workspace.catalog().len(), running),
             None => running,
+        }
+    }
+
+    /// Notices a folder that does not answer. The system call that opens it waits
+    /// for as long as macOS asks the user whether the app may read the disk.
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        let Some(asked) = self.asked else { return };
+        let silent = matches!(
+            self.workspace.ingestion(),
+            Ingestion::Running(progress) if progress.entries == 0
+        );
+        if !silent {
+            self.asked = None;
+        }
+        let unanswered = silent && asked.elapsed() >= PATIENCE;
+        if self.unanswered != unanswered {
+            self.unanswered = unanswered;
+            cx.notify();
         }
     }
 
@@ -617,6 +650,13 @@ impl WorkspaceView {
             Ingestion::None => (
                 "Open a folder to see its files",
                 "Press ⌘O. Files are only read, never changed.".into(),
+            ),
+            Ingestion::Running(_) if self.unanswered => (
+                "Waiting for the disk",
+                format!(
+                    "{} has not answered yet. macOS may be asking for permission to read it.",
+                    self.folder_name
+                ),
             ),
             Ingestion::Running(_) => ("Reading…", String::new()),
             Ingestion::Ended(_, ScanEnd::RootUnavailable(_)) => {
@@ -1455,6 +1495,37 @@ mod tests {
         assert_eq!(zoom(cx), fitted, "everything is selected");
         cx.simulate_keystrokes("escape");
         assert_eq!(selected(&view, cx), 0);
+    }
+
+    #[gpui::test]
+    fn a_folder_that_does_not_answer_is_explained(cx: &mut TestAppContext) {
+        let (view, cx) = open_view(None, cx);
+        let first = Fixture::new(1);
+        view.update(cx, |view, cx| {
+            view.open(first.0.clone(), cx);
+            view.watch(cx);
+            assert!(!view.unanswered, "just asked");
+
+            // As if the first entry were still on its way.
+            view.asked = Instant::now().checked_sub(PATIENCE);
+            view.watch(cx);
+            assert!(view.unanswered);
+            view.watch(cx);
+            assert!(view.unanswered, "goes on until there is an answer");
+        });
+        finish(&view, cx);
+        view.read_with(cx, |view, _| {
+            assert!(!view.unanswered, "it has answered");
+            assert!(view.asked.is_none(), "keeps watching");
+        });
+
+        view.update(cx, |view, cx| {
+            view.open(first.0.clone(), cx);
+            view.asked = Instant::now().checked_sub(PATIENCE);
+            view.watch(cx);
+            view.open(first.0.clone(), cx);
+            assert!(!view.unanswered, "another folder starts over");
+        });
     }
 
     #[gpui::test]
