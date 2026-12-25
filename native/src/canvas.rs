@@ -26,9 +26,13 @@ use crate::{theme::Theme, view::WorkspaceView};
 /// `docs/visual-manager/BENCHMARKS.md` before raising it.
 const DRAW_BUDGET: usize = 12_000;
 const CAPTION_SIZE: Pixels = px(11.0);
-const CAPTION_LINE: Pixels = px(16.0);
+const CAPTION_LINE_HEIGHT: f64 = 16.0;
+const CAPTION_LINE: Pixels = px(CAPTION_LINE_HEIGHT as f32);
 /// Objects narrower than this on screen have no text.
 const MIN_TEXT_WIDTH: f64 = 40.0;
+/// The topmost objects that can have text or hide the text of others.
+const MAX_LABELS: usize = 1_000;
+const CAPTION_GAP: f64 = 4.0;
 const HANDLE: f64 = 7.0;
 /// Lines that one notch of a mouse wheel stands for.
 const WHEEL_LINE: Pixels = px(18.0);
@@ -109,9 +113,6 @@ fn paint(
         for &rect in &plan.coverage {
             window.paint_quad(fill(place(rect), theme.tile));
         }
-        for &rect in &plan.selected_coverage {
-            window.paint_quad(fill(place(rect), theme.accent));
-        }
     });
     let mut rest = plan.drawn.as_slice();
     while let Some(first) = rest.first() {
@@ -143,7 +144,8 @@ fn paint(
     paint_selection(view, plan, &theme, bounds, window);
 }
 
-/// Captions below objects, and the file type on those without an image.
+/// Captions below objects, and the file type on those without an image. Text is
+/// painted last, so whatever lies under another object has to be left out.
 fn paint_text(
     view: &WorkspaceView,
     plan: &Plan,
@@ -164,13 +166,27 @@ fn paint_text(
     let captions = layout::CAPTION * view.canvas.camera().zoom() >= CAPTION_LINE.as_f32().into();
     let mut wrapper = cx.text_system().line_wrapper(font.clone(), CAPTION_SIZE);
     let text = window.text_system().clone();
-    let wide_enough = |drawn: &&Drawn| drawn.bounds.width >= MIN_TEXT_WIDTH;
-    for drawn in plan.drawn.iter().filter(wide_enough) {
+    let mut above: Vec<Rect> = Vec::new();
+    for drawn in plan.drawn.iter().rev().take(MAX_LABELS) {
+        let hidden = |label: Rect| above.iter().any(|object| object.intersects(label));
+        let (label, caption) = label_areas(drawn);
+        let (label_hidden, caption_hidden) = match drawn.bounds.width >= MIN_TEXT_WIDTH {
+            true => (hidden(label), hidden(caption)),
+            false => (true, true),
+        };
+        above.push(drawn.bounds);
+        if label_hidden && caption_hidden {
+            continue;
+        }
         let Some(locator) = view.locator(drawn.id) else {
             continue;
         };
         let area = to_pixels(drawn.bounds, bounds.origin);
         let mut line = |label: SharedString, color, top, window: &mut Window| {
+            let label: SharedString = match label.contains(char::is_control) {
+                true => label.replace(char::is_control, " ").into(),
+                false => label,
+            };
             let runs = [run(&label, color)];
             let (label, runs) =
                 wrapper.truncate_line(label, area.size.width, "…", &runs, TruncateFrom::Middle);
@@ -186,7 +202,8 @@ fn paint_text(
                 cx,
             );
         };
-        if view.preview(drawn.id).is_none()
+        if !label_hidden
+            && view.preview(drawn.id).is_none()
             && drawn.bounds.height >= f64::from(CAPTION_LINE.as_f32())
             && let Some(kind) = locator.as_path().extension()
         {
@@ -194,17 +211,25 @@ fn paint_text(
             let kind = kind.to_string_lossy().to_uppercase();
             line(kind.into(), theme.muted, middle, window);
         }
-        if captions {
+        if captions && !caption_hidden {
             let color = if drawn.selected {
                 theme.text
             } else {
                 theme.muted
             };
-            let below = area.bottom() + px(4.0);
+            let below = area.bottom() + px(CAPTION_GAP as f32);
             let name = locator.display_name().into_owned();
             line(name.into(), color, below, window);
         }
     }
+}
+
+/// Screen areas of the file type in the middle of an object and of its caption.
+fn label_areas(drawn: &Drawn) -> (Rect, Rect) {
+    let bounds = drawn.bounds;
+    let line = |top| Rect::new(bounds.origin.x, top, bounds.width, CAPTION_LINE_HEIGHT);
+    let middle = bounds.origin.y + (bounds.height - CAPTION_LINE_HEIGHT) / 2.0;
+    (line(middle), line(bounds.bottom() + CAPTION_GAP))
 }
 
 fn paint_selection(
@@ -228,6 +253,10 @@ fn paint_selection(
         quad
     };
     window.paint_layer(|window| {
+        // Above everything, so that a larger object cannot hide what is selected.
+        for &rect in &plan.selected_coverage {
+            window.paint_quad(fill(place(rect), theme.accent));
+        }
         for drawn in plan.drawn.iter().filter(|drawn| drawn.selected) {
             window.paint_quad(border(drawn.bounds, 2.0));
         }
@@ -309,7 +338,10 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             return;
         }
         target.update(cx, |view, cx| {
-            if view.pressed == Some(event.button) {
+            if view
+                .pressed
+                .is_some_and(|pressed| same(pressed, event.button))
+            {
                 view.release();
                 view.point_at(to_canvas(event.position));
                 cx.notify();
@@ -351,6 +383,13 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             cx.notify();
         });
     });
+}
+
+/// macOS reports the left button as the right one while Control is held, which
+/// can change between press and release.
+fn same(a: MouseButton, b: MouseButton) -> bool {
+    let primary = |button| matches!(button, MouseButton::Left | MouseButton::Right);
+    a == b || (primary(a) && primary(b))
 }
 
 fn cursor(hint: Hint, space_held: bool) -> CursorStyle {

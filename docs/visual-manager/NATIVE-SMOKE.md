@@ -8,11 +8,14 @@ cargo +1.100.1 build --locked --release --manifest-path native/Cargo.toml
 native/target/release/visual-manager-native public/fixtures
 ```
 
-1. Check that the window shows six synthetic tiles, one file tile for `mock-image.png`, and a rendered preview after discovery. The footer should read `fixtures · 1 files in 1 folders`, and every tile should show its name. Missing text means the `font-kit` feature is off.
-2. Start with the pointer over a visible tile corner and scroll to zoom in and out. The corner should stay near the pointer. Drag empty space to pan. Click a tile to select it, drag it, and check that geometry changes while the filename and selection stay with that tile. Click empty space to clear selection.
-3. Inspect the same image tile near 50%, 100%, and 200% zoom. Record the tile size and visible image rectangle independently. At a projected tile width below 50 points, the current prototype hides the label and preview together. Record clipping, jumps, or direction changes separately for VM-02.
-4. Select **Visual Manager → Quit Visual Manager**, then relaunch and press **Cmd+Q**. On separate launches, use **File → Close Window**, **Cmd+W**, and the red window control. In this single-window prototype, each action should return control to the foreground shell and leave no process for that launch. Check the exit code immediately with `echo $?`. With the app focused, the menus should display their keyboard shortcuts.
-5. Launch against a missing directory and repeat zoom, movement, and Quit. The footer should say the folder is unavailable and why, while the synthetic tiles stay usable. A temporary directory with a broken `.png` and a valid PNG should still show both filename tiles and a preview for the valid PNG. Quit or close immediately after starting a directory with many supported images. Verify there is no hang or crash and that reopening starts fresh.
+1. The window should show `mock-image.png` with its name below it and `fixtures · 1 file in 1 folder` in the status bar. Missing text means the `font-kit` feature is off.
+2. Scroll with two fingers to pan and pinch to zoom. **Cmd**+scroll and a mouse wheel also zoom. The point under the pointer should stay there. Check 50%, 100% and 200%: the image keeps its proportions, and its name keeps its size.
+3. Open a folder with several images. Click one, **Shift**-click another, then drag from the background to select a rectangle. Drag the selection to move it and drag a corner to resize it. Press **Escape** during each drag: everything should return to where it was.
+4. Drag with the space bar, the middle button and the right button. Each should pan, also over an image. Try **Cmd+A**, **Cmd+0**, **Cmd+1**, **Cmd+2**, **Cmd+plus** and **Cmd+minus**, and the toolbar buttons.
+5. During a drag, switch to another app with **Cmd+Tab** and come back. The dragged images should stay where they were, and moving the pointer should not move them.
+6. Switch macOS between light and dark appearance. The app should follow.
+7. Quit with **Visual Manager → Quit Visual Manager**, then relaunch and press **Cmd+Q**. On separate launches, use **File → Close Window**, **Cmd+W** and the red window control. Each should end the process. Check the exit code immediately with `echo $?`.
+8. Launch with no directory: the window should invite you to open a folder. Launch against a missing directory: it should say why the folder could not be read. A folder with a broken `.png` and a valid one should show both names and one image.
 
 ```sh
 smoke_root="$(mktemp -d /tmp/vm-native-smoke.XXXXXX)"
@@ -39,10 +42,10 @@ cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml \
 VISUAL_MANAGER_TRACE=1 native/target/release/visual-manager-native "$smoke_root/large"
 ```
 
-1. During the first two seconds the footer should count up from `Reading large`. Pan, zoom and drag a sample tile while it does. Nothing should jump, and the tile should stay where it was dropped.
-2. Press **Cmd+O**, or use **File → Open Folder…**, and choose `mixed`. The large folder's tiles should disappear. The footer should end at `mixed · 3 files in 3 folders · 1 links skipped · 1 unreadable (locked: permission denied)`, with previews on `inner.png` and `valid.png` only.
+1. During the first two seconds the status bar should count up from `Reading large`. Pan, zoom and drag an object while it does. Nothing should jump, and the object should stay where it was dropped.
+2. Press **Cmd+O**, or use **File → Open Folder…**, and choose `mixed`. The large folder's objects should disappear. The status bar should end at `mixed · 3 files in 3 folders · 1 skipped link · 1 unreadable (locked: permission denied)`, with previews on `inner.png` and `valid.png` only.
 3. Open the picker again and cancel. Nothing should change.
-4. Open `large` and choose another folder before it finishes. No tile from `large` may appear afterwards.
+4. Open `large` and choose another folder before it finishes. No object from `large` may appear afterwards.
 5. Relaunch on `large` and quit within a second. The process should exit at once with status 0.
 
 Remove the fixture with `chmod 700 "$smoke_root/mixed/locked" && rm -rf "$smoke_root"`.
@@ -59,7 +62,22 @@ native/scripts/measure-discovery.sh 10000
 native/scripts/measure-discovery.sh 100000
 ```
 
+## VM-02 record
+
+2026-12-24, same machine as the VM-01 record below, release binary in a temporary app bundle, generated images only. An agent sent pointer events to the window in the background. They are not physical input.
+
+| Step | Result |
+| --- | --- |
+| Proportions of landscape, portrait, square and panorama images, names, placeholders for other files | Seen as described |
+| Rectangle selection of six objects, moving them together, **Fit All** | Worked |
+| Dragging one image over others | It stayed on top |
+| Light and dark appearance | Both readable |
+| Pinch, two-finger scrolling, **Cmd+Tab** during a drag, all shortcuts | Covered by headless tests only. An operator should try them. |
+
 ## VM-01 record
+
+This record describes the prototype before VM-02, with its sample tiles and older gestures.
+
 
 2026-12-24, macOS 27.3.1 (26C91), Apple M5, 16 GB. An agent drove the release binary in a temporary app bundle through background window control. Key chords were synthetic events sent to the app's window, not presses on a physical keyboard.
 
@@ -83,7 +101,7 @@ Rapid replacement was driven by a [self-cycling build](BENCHMARKS.md#repeated-fo
 
 ## Release startup and RSS
 
-Compile the macOS observer once, then run workloads separately. It times process launch to the first on-screen normal window owned by that process and samples `ps` RSS five seconds later. It operates on its own child process and uses a temporary directory containing 24 copies of the tracked 640 × 360 PNG for the populated workload. Idle means the six synthetic tiles with no directory argument. Visually verify the populated scene in a separate interactive smoke run before interpreting RSS.
+Compile the macOS observer once, then run workloads separately. It times process launch to the first on-screen normal window owned by that process and samples `ps` RSS five seconds later. It operates on its own child process and uses a temporary directory containing 24 copies of the tracked 640 × 360 PNG for the populated workload. Idle means no directory argument. Visually verify the populated scene in a separate interactive smoke run before interpreting RSS.
 
 ```sh
 profile_dir="$(mktemp -d /tmp/vm-native-profile.XXXXXX)"

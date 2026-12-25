@@ -3,8 +3,8 @@
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
 
 use gpui::{
-    Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions,
-    actions, prelude::*, px, size,
+    Application, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, prelude::*, px, size,
 };
 use gpui_platform_macos::MacPlatform;
 
@@ -38,6 +38,8 @@ pub fn run() -> ExitCode {
     let window_opened = opened.clone();
     Application::with_platform(Rc::new(MacPlatform::new(false))).run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // The space bar and shortcuts are used together with the pointer.
+        cx.set_cursor_hide_mode(CursorHideMode::Never);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", CloseWindow, None),

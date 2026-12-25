@@ -16,7 +16,7 @@
 | External integrations · export implemented, ComfyUI proposed | `useVideoExportStore`, `configure_tauri_builder`, `export_video_blocking` | Export owns FFmpeg subprocesses, progress and destination validation. Retain existing export in Tauri and qualify native export after playback. The former README described ComfyUI, with no current implementation found under `src/` or `src-tauri/src/`. |
 | Verification · implemented | `src/bench/`, `e2e/`, `desktop-tests/`, `src-tauri/tests/`, `scripts/media/`, `fixtures/`, `.github/workflows/` | Vitest checks state/math and benchmarks. Playwright covers browser interaction. Desktop WebDriver exercises the Tauri boundary. Corpus tests aggregate runtime, correctness, and performance diagnostics. Keep the commands as legacy qualification gates and add native workload fixtures before comparing runtimes. |
 
-## Native workspace (VM-01)
+## Native workspace
 
 `native/core` has no dependencies and no GPUI types. `native/src` turns its state into pixels and input into calls.
 
@@ -24,9 +24,17 @@
 | --- | --- |
 | `core/src/discovery.rs` | Traversal, limits, batching, backpressure, cancellation and reader threads |
 | `core/src/identity.rs` | Locators, file keys, logical assets, resource identity and reconciliation |
-| `core/src/spatial.rs` | Geometry, camera, scene objects and the linear visibility reference |
+| `core/src/geometry.rs` | Points, rectangles and the camera |
+| `core/src/scene.rs` | Objects, paint order, selection, the linear visibility query and hit testing |
+| `core/src/layout.rs` | The slot each arriving object gets |
+| `core/src/canvas.rs` | Navigation, selection and direct manipulation as one gesture state |
+| `core/src/density.rs` | What to draw individually and what to merge at a given zoom |
 | `core/src/workspace.rs` | Applying batches to the catalog and scene, and rejecting stale ones |
-| `src/desktop.rs` | GPUI view, gestures, folder picker, ingestion timer, preview scheduling and status text |
+| `src/desktop.rs` | Application start, actions, key bindings, menus and the window |
+| `src/view.rs` | The window's state: folder picker, ingestion timer, previews, toolbar and status |
+| `src/canvas.rs` | Painting the canvas and routing pointer input to the core |
+| `src/theme.rs` | Colors for light and dark appearance |
+| `src/workload.rs` | Frame measurements, compiled only with the `workloads` feature |
 | `src/thumbnail.rs` | Bounded PNG/JPEG preview decoding |
 | `src/trace.rs` | Opt-in main-thread timing for qualification runs |
 
@@ -87,7 +95,7 @@ A scan cannot tell a rename from a hard link, because the old name may still exi
 
 ### Workspace integration
 
-Opening a folder replaces the scene and catalog, resets the camera and selection, and releases the previous previews from GPUI's atlas. While a folder is being read, new tiles are only appended: camera, selection, positions and object IDs do not change. The six sample tiles remain.
+Opening a folder replaces the scene and catalog, resets the camera and selection, ends any gesture, and releases the previous previews from GPUI's atlas. While a folder is being read, new objects are only appended: camera, selection, positions and object IDs do not change.
 
 The view polls every 16 ms while a traversal is active and takes at most one queue (1,024 files) per tick. This bounds the work added to a frame and limits ingestion to about 60,000 files per second. A stalled traversal costs an empty poll per tick. Paths are hashed on the reader thread; hashing them on the UI thread caused an 18 ms stall when the catalog grew.
 
@@ -97,18 +105,86 @@ Previews keep their VM-00 bounds: the first 24 supported files, decoded serially
 
 **Decoder panics.** GPUI runs the decoder on a system dispatch queue, where a panic aborts the app. The corrupt files tested return errors and are skipped, but the decoders have not been fuzzed. VM-03 owns containment.
 
+## Spatial engine (VM-02)
+
+### Coordinates
+
+| Space | Unit | Used for |
+| --- | --- | --- |
+| World | `f64`, 1 unit is 1 point at 100% zoom | Object bounds, layout, gesture anchors |
+| Screen | `f64` points from the canvas's top left corner | Pointer input, handles, captions, thresholds |
+| Window | GPUI `Pixels`, screen plus the canvas origin | Painting |
+
+`Camera` is the only conversion between world and screen. An object's box is its image: both scale by the zoom and nothing else. Captions, borders and handles have a constant screen size and never take space from the image. This replaces the VM-00 tile, whose image height was a world length minus a screen constant, so images changed proportions while zooming.
+
+An object starts as a 160-unit square. When the size of its image is known, it shrinks to that aspect ratio around the center of its box. This also works while the object is being moved or resized.
+
+### Invariants
+
+- Zooming at a point keeps the world position under it. Zoom stays between 1/512 and 16. A camera change with a result that is not finite is ignored.
+- Objects never move unless the user moves them. A slot depends only on arrival order.
+- Paint order is insertion order, then objects brought to the front by a move. Hit testing uses the same order, so a press takes what is visibly on top.
+- Selection holds sorted, unique IDs.
+- One pointer gesture exists at a time. Its anchors are world positions, so scrolling or zooming during a drag keeps the grabbed point under the pointer.
+
+### Gestures
+
+| Event during a gesture | Result |
+| --- | --- |
+| Button released, or found to be up already | Keeps what is on screen |
+| Window loses focus | Same as a release |
+| **Escape** | Restores bounds, paint order and selection from before the press |
+| Another folder opens | The gesture ends with its scene |
+| Files or image sizes arrive | The gesture continues |
+
+Gestures follow the shipped Tauri app: dragging the background selects, two-finger scrolling pans, and a pinch or **Cmd**+scroll zooms. A wheel with notches zooms, because it cannot pan in two directions. The VM-01 prototype panned on a background drag. Panning by drag is now on the space bar and the middle and right buttons.
+
+### Layout
+
+Objects fill pages of 8 × 6 slots, and pages fill a square that grows in rings. Existing objects keep their place when more arrive, and 100,000 files form a roughly square field instead of a strip 20,000 rows long. Name order is lost at the scale of pages. Sorting is a view option for a later phase.
+
+### Drawing
+
+`density::Plan` turns the scene into a frame. Objects above a minimum screen size are drawn one by one, and the rest are merged into 4-point coverage cells. The minimum starts at 4 points and doubles up to 32 until at most 12,000 objects remain. If that is not enough, the topmost ones win. Coverage cells are anchored in the world, so they do not flicker while panning. Coverage is painted below everything else. A small object on top of a much larger one therefore disappears when zoomed far out, unless it is selected.
+
+The canvas is one custom GPUI element that paints quads, images and text directly. The first version used one GPUI element per object. With 11,088 objects on screen it needed 18.1 ms per frame against 3.5 ms for direct painting.
+
+### Frame pipeline
+
+This describes GPUI 0.3.0 on macOS, read from the pinned source.
+
+| Stage | Where | Measured by |
+| --- | --- | --- |
+| Input delivery | AppKit calls `Window::dispatch_event` on the main thread | Not measured. Hardware and WindowServer delay is invisible to the app. |
+| State update | The handler changes the core at once. Redraw requests before the next frame merge. | Part of `dirty_at` to draw |
+| Layout and paint | On a display link tick, `Window::draw` runs request-layout, prepaint and paint | Workload runner, `plan` and `paint` in diagnostics |
+| Submission | `MetalRenderer::draw` waits for a drawable, encodes, commits and returns | Workload runner |
+| GPU execution | Metal | Instruments only. GPUI does not expose it. |
+| Presentation | WindowServer | Instruments only |
+
+GPUI does not coalesce input itself, but draws at most once per display tick. The renderer keeps three drawables, so a frame reaches the screen about 32 ms after its CPU work. Shortening that queue needs a GPUI fork.
+
+First-time images are uploaded inside `paint_image` on the main thread. A thousand new images in one frame took 64 ms. VM-03 limits uploads per frame.
+
+**Diagnostics.** **Cmd+Option+D** shows object counts and plan and paint time in the status bar. The `workloads` feature adds the runner described in [Benchmarks](BENCHMARKS.md#vm-02-spatial-engine) and is absent from normal builds.
+
+### Decisions
+
+| Decision | Reason |
+| --- | --- |
+| Keep the linear visibility scan | It takes 0.07–0.16 ms at 100,000 objects. A grid saved at most 0.07 ms of an 8.3 ms frame and was about ten times slower when objects overlap. The grid remains in the `baseline` example. |
+| One custom element | Five times faster than an element per object at the drawing budget |
+| Resize is always uniform | Media keeps its proportions. Cropping is a separate feature. |
+| Release keeps, Escape restores | An interrupted drag should not lose work |
+
 ## GPUI selection and open questions
 
 The evaluated dependencies are the standalone, Apache-2.0 GPUI 0.3.0 and its macOS backend, with a committed lockfile. The [upstream repository](https://github.com/zed-industries/gpui) documents Metal on Apple, DirectX 11 on Windows, and wgpu-backed Linux/FreeBSD paths. This slice directly selects the macOS backend. The umbrella platform package's Linux accessibility dependency could not resolve against the local offline cache. Validate Linux and Windows separately when they are in scope. The legacy Rust pin remains 1.96.1. GPUI's macro build used unstable `trim_prefix` on that pin and compiled with stable Rust 1.100.1. Runtime Metal shader compilation uses the backend's published `runtime_shaders` feature. The `font-kit` feature is also required: without it the backend selects a no-op text system and draws no text. VM-00 omitted it, so its labels and footer were never visible.
 
-GPUI provides native event dispatch, window lifecycle, drawing and retained elements, text shaping, background tasks, application state updates, and AccessKit hooks. The slice exercises pointer and scroll input at the API boundary and uses GPUI elements for the visible tiles. Keyboard navigation, drop targets, roles/announcements, focus, VoiceOver, and release signing remain qualification tasks. Upstream also provides custom drawing, input, drag/drop and image examples. Clip large collections before constructing elements and measure submission, UI responsiveness and memory before deciding whether a custom canvas renderer is needed.
+GPUI provides native event dispatch, window lifecycle, drawing and retained elements, text shaping, background tasks, application state updates, and AccessKit hooks. Keyboard navigation, drop targets, roles/announcements, focus, VoiceOver, and release signing remain qualification tasks. Upstream also provides custom drawing, input, drag/drop and image examples.
 
 Keep GPUI for the macOS slice because it provides a native interaction loop with a small application boundary. Keep Tauri as the qualified feature reference and fallback during the transition. GPUI's image and texture facilities do not establish native video throughput. Compare a Metal/CoreVideo shared surface with a bounded CPU upload against identical legacy decode workloads. Require measured pixel ownership, upload/copy cost, seek behavior, clock synchronization, and dropped-frame recovery before selecting an approach. Evaluate a separate platform video surface if GPUI texture handoff or synchronization cannot meet that gate.
 
-### VM-00.1 thumbnail scaling and task lifetime
-
-`Camera::project` treats tile position and dimensions as world-space values. `Workspace::viewport` then assigns the image a width of 100% of its padded parent and a height of `max(88 × zoom − 26, 0)` points. The 26-point reserve, border, label text, and padding are screen-space quantities. Before flex allocation, the image-height allowance occupies about 41% of the tile at 50% zoom, 70% at 100%, and 85% at 200%. GPUI's `ImageStyle::default` uses `ObjectFit::Contain`, so aspect ratio and the smaller fit dimension determine the visible image inside that allowance. Below 50 projected points in tile width, both the label and image are removed. These mixed coordinates explain non-proportional scaling. They do not establish that absolute image dimensions reverse direction under a specific gesture.
-
-VM-02 should define a world-space image rectangle that tracks the tile, separate constant-size labels or handles from that rectangle, and make zoom-dependent detail and thresholds explicit. The cached preview is a fixed 128 × 56 maximum BGRA raster. Zoom changes its displayed size and can magnify it, while decode resolution and preview residency are independent. Measure thresholds and aspect-ratio fixtures at each zoom before choosing any LOD or hysteresis policy.
+### Task lifetime
 
 The workspace retains the foreground GPUI task handle so dropping the view cancels its coordinator and drops any awaited background task handle. App quit and view drop stop discovery and set the preview cancellation flag. The serial thumbnail loop checks that flag before each decode, and the foreground task checks it again before publishing. A synchronous filesystem call or decoder already in flight may finish its current operation. Teardown never waits for that work. At most 24 previews are requested. Those downscaled previews retain at most 672 KiB of BGRA pixel payload before GPUI atlas allocation and bookkeeping. Each decode reads at most 8 MiB plus one overflow byte, rejects dimensions above 4,096 on either axis, and requests a 64 MiB decoder allocation limit. Decoder overhead and GPU memory are outside the preview payload bound.

@@ -192,3 +192,95 @@ Run alternately with the baseline, the unchanged linear query took 57.6 µs befo
 | `pnpm bench:check` | Passed with committed thresholds unchanged |
 | `pnpm test:media:smoke` | 24 passed, 0 failed, 4 not run (external corpus and desktop) |
 | `pnpm test:desktop` | Not run. No legacy source changed. |
+
+## VM-02 spatial engine
+
+Measured on 2026-12-24: Apple M5 (10 cores), 16 GB, macOS 27.3.1 (26C91), Rust 1.100.1 release build. Ordinary desktop apps were open. Input was generated inside the process, so hardware and system input delay are excluded.
+
+### Domain queries at 100,000 objects
+
+p50 / p99 in µs for a 1,680 × 945 viewport. `laid out` is the app's own layout. `overlapping` stacks every object in one place.
+
+| Query | Laid out | Overlapping |
+| --- | ---: | ---: |
+| Visible, linear | 67 / 71 | 160 / 341 |
+| Visible, grid | 0.8 | 1,564 / 1,690 |
+| Drawing plan, at 100% | 140 / 149 | 869 / 1,145 |
+| Drawing plan, everything in view | 627 / 659 | |
+| Hit test that finds nothing | 32 / 37 | |
+| Rectangle selection | 206 / 226 | |
+| Moving all objects | 91 / 100 | |
+
+Building the grid takes 2.8 ms. The 1 ms target is missed by the plan for fully overlapping objects, with a maximum of 1.25 ms. One earlier run on a busy machine had single samples of 1.1 ms for the overview plan and 3.2 ms for a linear query.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example baseline
+```
+
+### Frames in the real app
+
+100,000 objects in a 1,200 × 800 window at 2× scale on a 120 Hz display, 240 frames per phase. `Draw` is main-thread time for layout and paint. The interval budget is 8.33 ms.
+
+| Phase, 64 images | Draw p50 | Draw p99 | Draw max | Missed of 240 |
+| --- | ---: | ---: | ---: | ---: |
+| Pan at 100%, 32 objects drawn | 0.7 ms | 1.7 ms | 1.8 ms | 0 |
+| Zoom sweep | 1.1 ms | 5.7 ms | 8.4 ms | 1 |
+| Pan with 11,088 objects drawn | 3.7 ms | 5.7 ms | 7.1 ms | 1 |
+| Pan with everything in view | 2.0 ms | 4.1 ms | 4.2 ms | 1 |
+| Rectangle selection | 2.7 ms | 3.7 ms | 3.9 ms | 1 |
+| Move everything | 2.7 ms | 3.4 ms | 3.5 ms | 0 |
+
+An earlier run with 1,000 different images gave the same results except for the zoom sweep, where uploading them all in one frame took 64 ms.
+
+```sh
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml --features workloads
+VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64 native/target/release/visual-manager-native
+```
+
+**One element per object against direct painting**, two interleaved runs each with 11,088 objects drawn:
+
+| Version | Draw p50 | Missed of 240 |
+| --- | ---: | ---: |
+| GPUI elements | 18.1 ms | 239 |
+| Direct painting | 3.5 ms | 1 |
+
+### Frames on screen
+
+From one Metal System Trace of the 64-image workload, 1,504 frames, recorded before the review fixes.
+
+| Measure | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| Time each frame stayed on screen | 8.33 ms | 8.33 ms | 8.33 ms | 25 ms, at startup |
+| CPU work to display | 32.0 ms | | 32.5 ms | 44 ms |
+| GPU time | 0.42 ms | 4.98 ms | 5.99 ms | 8.16 ms |
+
+After startup, about 0.5% of frames stayed for two intervals. Time from a physical touch to the display was not measured.
+
+```sh
+xcrun xctrace record --template 'Metal System Trace' --time-limit 14s --output app.trace \
+  --env VISUAL_MANAGER_OBJECTS=100000 --env VISUAL_MANAGER_IMAGES=64 \
+  --launch -- native/target/release/visual-manager-native
+native/scripts/display-trace.py app.trace visual-manager-native
+```
+
+### Startup and memory
+
+Same harness as VM-01, no reboot before it. The release binary is 13,361,904 bytes. Launches were timed on the build before the review fixes, which only touch input and text.
+
+| Workload | First launch | Warm launches | RSS after 5 s, six launches |
+| --- | ---: | ---: | ---: |
+| Idle | 714 ms | 187–251 ms | 77–86 MiB |
+| Populated, 24 previews | 195 ms | 191–233 ms | 78–94 MiB |
+
+These ranges overlap with VM-01.
+
+### Gates
+
+| Check | Result |
+| --- | --- |
+| Native core, Rust 1.100.1 and 1.96.1 | 46 unit and 14 ingestion tests passed |
+| GPUI target | 16 tests passed, 13 of them driving the real view headlessly |
+| Native formatting, Clippy with `-D warnings`, locked release build | Passed, also with `workloads` |
+| Biome, Vitest, production build | Passed, 188 tests |
+| Playwright | 29 passed, 7 skipped |
+| Legacy Rust, media smoke and desktop suites | Not run. No legacy source changed. |

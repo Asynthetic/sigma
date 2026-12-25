@@ -11,8 +11,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, PathPromptOptions,
-    Render, RenderImage, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, FocusHandle, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
+    PathPromptOptions, Render, RenderImage, SharedString, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use visual_manager_core::{
     canvas::{Canvas, Hint},
@@ -58,6 +59,9 @@ pub struct WorkspaceView {
     pub pressed: Option<MouseButton>,
     /// While the space bar is down, dragging pans no matter what it starts on.
     pub space_held: bool,
+    /// Escape ended a gesture and is still down. Its repeats must not go on to
+    /// clear the selection.
+    escape_spent: bool,
     /// What the pointer was last seen over.
     pub hint: Hint,
     pub cost: FrameCost,
@@ -89,6 +93,7 @@ impl WorkspaceView {
             canvas: Canvas::default(),
             pressed: None,
             space_held: false,
+            escape_spent: false,
             hint: Hint::Background,
             cost: FrameCost::default(),
             show_diagnostics: false,
@@ -116,6 +121,7 @@ impl WorkspaceView {
                     if !window.is_window_active() {
                         view.release();
                         view.space_held = false;
+                        view.escape_spent = false;
                         cx.notify();
                     }
                 }),
@@ -378,6 +384,10 @@ impl WorkspaceView {
     }
 
     fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.canvas.is_idle() && self.escape_spent {
+            return;
+        }
+        self.escape_spent = !self.canvas.is_idle();
         self.canvas.cancel(self.workspace.scene_mut());
         self.pressed = None;
         cx.notify();
@@ -390,15 +400,34 @@ impl WorkspaceView {
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "space" && !std::mem::replace(&mut self.space_held, true) {
+        // macOS does not report the release of a key while Command is down.
+        if event.keystroke.key == "space"
+            && !event.keystroke.modifiers.platform
+            && !std::mem::replace(&mut self.space_held, true)
+        {
+            cx.notify();
+        }
+    }
+
+    fn modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.modifiers.platform && std::mem::take(&mut self.space_held) {
             cx.notify();
         }
     }
 
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "space" {
-            self.space_held = false;
-            cx.notify();
+        match event.keystroke.key.as_str() {
+            "space" => {
+                self.space_held = false;
+                cx.notify();
+            }
+            "escape" => self.escape_spent = false,
+            _ => {}
         }
     }
 
@@ -554,6 +583,7 @@ impl Render for WorkspaceView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(cx.listener(Self::pick_folder))
             .on_action(cx.listener(Self::cancel))
@@ -613,13 +643,15 @@ fn summary(progress: &Progress) -> String {
         plural(progress.directories, "folder")
     );
     for (count, label) in [
-        (progress.skipped_links, "links skipped"),
-        (progress.depth_limited, "folders too deep"),
-        (progress.errors, "unreadable"),
+        (progress.skipped_links, "skipped link"),
+        (progress.depth_limited, "skipped deep folder"),
     ] {
         if count > 0 {
-            text.push_str(&format!(" · {count} {label}"));
+            text.push_str(&format!(" · {}", plural(count, label)));
         }
+    }
+    if progress.errors > 0 {
+        text.push_str(&format!(" · {} unreadable", progress.errors));
     }
     if let Some((locator, kind)) = &progress.first_error {
         text.push_str(&format!(" ({}: {kind})", locator.display_name()));
@@ -843,6 +875,9 @@ mod tests {
         assert_eq!(moved[9].origin.y, start[9].origin.y - 400.);
         assert_eq!(moved[2], start[2]);
         cx.simulate_keystrokes("escape");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+        });
         assert_eq!(bounds(&view, cx), start);
         cx.simulate_mouse_up(first, MouseButton::Left, none);
         assert_eq!(selected(&view, cx), 4);
@@ -913,11 +948,13 @@ mod tests {
     fn losing_the_window_or_the_button_ends_a_drag_where_it_is(cx: &mut TestAppContext) {
         let (view, cx) = opened(3, cx);
         let first = center(&view, 0, cx);
+        cx.update(|window, _| window.activate_window());
         for lose_window in [true, false] {
             drag(cx, MouseButton::Left, first, (10., 0.));
             assert!(view.read_with(cx, |view, _| !view.canvas.is_idle()));
             if lose_window {
                 cx.deactivate_window();
+                assert!(view.read_with(cx, |view, _| view.canvas.is_idle()));
             }
             // Moving without a button must not continue the drag.
             cx.simulate_mouse_move(first + point(px(500.), px(0.)), None, Modifiers::default());
@@ -927,6 +964,49 @@ mod tests {
             let moved = view.workspace.scene().objects()[0].bounds.origin.x;
             assert_eq!(moved, layout::slot(0).origin.x + 20.);
         });
+    }
+
+    #[gpui::test]
+    fn control_and_repeated_keys_do_not_leave_a_gesture_behind(cx: &mut TestAppContext) {
+        let (view, cx) = opened(3, cx);
+        let first = center(&view, 0, cx);
+        let idle = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.canvas.is_idle());
+        // Control was pressed during the drag, so another button is released.
+        drag(cx, MouseButton::Left, first, (10., 0.));
+        cx.simulate_mouse_up(first, MouseButton::Right, Modifiers::control());
+        assert!(idle(cx));
+
+        // Holding Escape cancels the drag but keeps the restored selection.
+        drag(cx, MouseButton::Left, first, (30., 0.));
+        cx.dispatch_action(Cancel);
+        assert!(idle(cx));
+        cx.dispatch_action(Cancel);
+        assert_eq!(selected(&view, cx), 1);
+        let key = |key: &'static str| gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyUpEvent {
+            keystroke: key("escape"),
+        });
+        cx.dispatch_action(Cancel);
+        assert_eq!(selected(&view, cx), 0);
+
+        // The release of the space bar is not reported while Command is down.
+        cx.simulate_event(KeyDownEvent {
+            keystroke: key("space"),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert!(view.read_with(cx, |view, _| view.space_held));
+        cx.simulate_modifiers_change(Modifiers::command());
+        assert!(!view.read_with(cx, |view, _| view.space_held));
+    }
+
+    #[gpui::test]
+    fn unusual_file_names_can_be_drawn(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        std::fs::write(fixture.0.join("two\nlines.a\tb"), []).unwrap();
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        finish(&view, cx);
+        assert_eq!(tiles(&view, cx), 1);
     }
 
     #[gpui::test]

@@ -368,21 +368,24 @@ impl Canvas {
     }
 
     fn target<T>(&self, scene: &Scene<T>, at: Point) -> Target {
+        let hit = scene.hit_test(self.camera.to_world(at));
         if let Some(world) = self.selected_bounds(scene) {
             let screen = self.camera.project(world);
             let near = |corner: &Corner| {
                 let point = corner.of(screen);
                 (point.x - at.x).abs() <= CORNER_REACH && (point.y - at.y).abs() <= CORNER_REACH
             };
+            // A corner reaches outside the frame, but not over a neighbor.
+            let neighbor =
+                hit.is_some_and(|id| !screen.contains(at) && !self.selection.contains(id));
             if screen.width.min(screen.height) >= MIN_RESIZABLE
+                && !neighbor
                 && let Some(corner) = Corner::ALL.into_iter().find(near)
             {
                 return Target::Corner(corner, world);
             }
         }
-        scene
-            .hit_test(self.camera.to_world(at))
-            .map_or(Target::Background, Target::Object)
+        hit.map_or(Target::Background, Target::Object)
     }
 
     /// Turns a press into the drag that its target calls for.
@@ -445,10 +448,12 @@ impl Canvas {
             Gesture::Idle | Gesture::Pressed { .. } => {}
             Gesture::Panning { held } => self.camera.hold(*held, self.pointer),
             Gesture::Selecting { from, kept, .. } => {
-                let touched = scene
-                    .visible(Rect::between(*from, pointer))
-                    .map(|object| object.id)
-                    .collect();
+                // A straight line still selects what it crosses.
+                let mut area = Rect::between(*from, pointer);
+                let hairline = 0.01 / self.camera.zoom();
+                area.width = area.width.max(hairline);
+                area.height = area.height.max(hairline);
+                let touched = scene.visible(area).map(|object| object.id).collect();
                 self.selection = kept.symmetric_difference(&touched);
             }
             Gesture::Moving {
@@ -753,8 +758,32 @@ mod tests {
         assert_eq!(canvas.camera().zoom(), 1.0);
     }
 
+    #[test]
+    fn a_straight_line_selects_what_it_crosses() {
+        let (mut canvas, mut scene, [_, b, _]) = row();
+        let middle = scene.get(b).unwrap().bounds;
+        let y = middle.origin.y + middle.height / 2.0;
+        let from = at(middle.origin.x - 5.0, y);
+        canvas.press(&scene, from, Press::default());
+        canvas.drag(&mut scene, at(middle.origin.x + 5.0, y));
+        assert_eq!(canvas.selection().ids(), [b]);
+    }
+
+    #[test]
+    fn a_press_near_a_corner_takes_the_neighbor_under_it() {
+        let (mut canvas, mut scene, [a, b, _]) = row();
+        let first = scene.get(a).unwrap().bounds;
+        scene.set_bounds(b, first.translated(at(first.width + 2.0, 0.0)));
+        canvas.selection = Selection::from_iter([a]);
+        let near = at(first.right() + 4.0, first.origin.y + 2.0);
+        assert!(matches!(canvas.target(&scene, near), Target::Object(id) if id == b));
+        let gap = at(first.right() + 1.0, first.origin.y + 2.0);
+        assert!(matches!(canvas.target(&scene, gap), Target::Corner(..)));
+    }
+
     /// Any sequence of input leaves finite geometry, a sorted selection of live
-    /// objects and unchanged proportions, and cancelling restores the scene.
+    /// objects and unchanged proportions. Cancelling restores bounds, paint
+    /// order and selection.
     #[test]
     fn random_input_never_breaks_the_canvas() {
         for seed in 0..200_u64 {
@@ -766,11 +795,20 @@ mod tests {
                 (state >> 33) % limit
             };
             let (mut canvas, mut scene, _) = row();
-            let mut settled = bounds(&scene);
+            let state_of = |canvas: &Canvas, scene: &Scene<_>| {
+                (
+                    bounds(scene),
+                    scene.raised().to_vec(),
+                    canvas.selection().clone(),
+                )
+            };
+            let mut settled = state_of(&canvas, &scene);
             for _ in 0..400 {
                 let point = at(random(900) as f64 - 50., random(700) as f64 - 50.);
                 match random(14) {
                     0..3 => {
+                        canvas.release();
+                        settled = state_of(&canvas, &scene);
                         canvas.press(
                             &scene,
                             point,
@@ -779,16 +817,22 @@ mod tests {
                                 pan: random(5) == 0,
                             },
                         );
-                        settled = bounds(&scene);
                     }
                     3..8 => canvas.drag(&mut scene, point),
                     8 => {
                         canvas.release();
-                        settled = bounds(&scene);
+                        settled = state_of(&canvas, &scene);
                     }
                     9 => {
+                        let panning = matches!(canvas.gesture, Gesture::Panning { .. });
+                        if canvas.is_idle() || panning {
+                            settled.2 = Selection::default();
+                        }
                         canvas.cancel(&mut scene);
-                        assert_eq!(bounds(&scene), settled);
+                        if !panning {
+                            assert_eq!(state_of(&canvas, &scene), settled);
+                        }
+                        settled = state_of(&canvas, &scene);
                     }
                     10 => canvas.zoom_at(
                         &mut scene,
