@@ -17,7 +17,7 @@
 //! of running decoders, and bytes handed to the GPU in one frame.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -43,6 +43,11 @@ const FAIR_SHARE: u64 = 8;
 /// How many of the next jobs are ranked at a time. Ranking looks at everything
 /// that is wanted, which would be too slow for every single job.
 const SHORTLIST: usize = 64;
+/// The most files that one thread probes or loads in a row. Their results reach
+/// the main thread together. While it draws every frame it may look at results
+/// only once per frame, and one per thread would then take seconds for thousands
+/// of files.
+const BATCH: usize = 32;
 /// Attempts at a file that is unavailable or keeps changing.
 const ATTEMPTS: u8 = 3;
 
@@ -56,10 +61,10 @@ pub struct Limits {
     /// How long a job may run before others stop waiting for a large one that
     /// needs its memory. It may be stuck on a volume that does not answer.
     pub patience: Duration,
-    /// Jobs whose results are wanted.
+    /// Threads that run jobs whose results are wanted.
     pub jobs: usize,
-    /// Jobs in total, including cancelled ones that have not returned. A read
-    /// from an unreachable volume can hold its thread for minutes.
+    /// Threads in total, including those with only cancelled jobs that have not
+    /// returned. A read from an unreachable volume can hold one for minutes.
     pub threads: usize,
     /// Pixels handed to the GPU in one frame. A larger preview goes alone.
     pub upload_bytes: u64,
@@ -125,6 +130,8 @@ pub enum Outcome<T> {
     },
     Failed(Failure),
     Cancelled,
+    /// Not begun, because others of its batch took long.
+    Skipped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -152,7 +159,7 @@ pub struct Job {
     pub cancelled: Arc<AtomicBool>,
 }
 
-/// Totals since the start, and the state at this moment.
+/// Totals since the start, of jobs when they return, and the state at this moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub probes: u64,
@@ -351,6 +358,8 @@ fn tier_for(pixels: f64) -> usize {
 
 struct Running {
     asset: AssetId,
+    /// The first job of those that share a thread.
+    batch: JobId,
     work: Work,
     working_bytes: u64,
     /// Value of [`Previews::check`] when it began to read.
@@ -652,10 +661,44 @@ impl<T> Previews<T> {
         }
     }
 
+    /// The next jobs, for one thread to run in this order: one that decodes, or
+    /// several cheap ones. None if the limits do not allow any.
+    pub fn dispatch_batch(&mut self) -> Vec<Job> {
+        let mut jobs = Vec::from_iter(self.dispatch());
+        let Some(first) = jobs.first() else {
+            return jobs;
+        };
+        let batch = first.id;
+        let is_cheap = |work| !matches!(work, Work::Decode(_));
+        if is_cheap(first.work) {
+            while jobs.len() < BATCH
+                && self.blocked.is_none()
+                && let Some((asset, work)) = self.take()
+            {
+                if !is_cheap(work) || !self.fits(asset, work) {
+                    self.shortlist.push(asset);
+                    break;
+                }
+                jobs.push(self.start(asset, work, Some(batch)));
+            }
+        }
+        jobs
+    }
+
+    /// Threads in use, and those of them with a job that is not cancelled.
+    fn threads(&self) -> (usize, usize) {
+        let count = |abandoned: bool| {
+            let jobs = self.running.values();
+            let jobs = jobs.filter(|job| abandoned || !job.abandoned);
+            jobs.map(|job| job.batch).collect::<HashSet<_>>().len()
+        };
+        (count(true), count(false))
+    }
+
     /// The next job to run now, if the limits allow one.
     pub fn dispatch(&mut self) -> Option<Job> {
-        let active = self.running.values().filter(|job| !job.abandoned).count();
-        if active >= self.limits.jobs || self.running.len() >= self.limits.threads {
+        let (threads, active) = self.threads();
+        if active >= self.limits.jobs || threads >= self.limits.threads {
             return None;
         }
         let (mut asset, mut work) = self.take()?;
@@ -672,6 +715,10 @@ impl<T> Previews<T> {
             }
             (asset, work) = self.take_fitting()?;
         }
+        Some(self.start(asset, work, None))
+    }
+
+    fn start(&mut self, asset: AssetId, work: Work, batch: Option<JobId>) -> Job {
         let entry = &self.entries[&asset];
         let working_bytes = entry.working_bytes(work);
         let source = entry.source;
@@ -685,6 +732,7 @@ impl<T> Previews<T> {
             id,
             Running {
                 asset,
+                batch: batch.unwrap_or(id),
                 work,
                 working_bytes,
                 check: self.check,
@@ -693,19 +741,14 @@ impl<T> Previews<T> {
                 abandoned: false,
             },
         );
-        match work {
-            Work::Probe => self.stats.probes += 1,
-            Work::Load(_) => self.stats.loads += 1,
-            Work::Decode(_) => self.stats.decodes += 1,
-        }
-        Some(Job {
+        Job {
             id,
             asset,
             work,
             side,
             source,
             cancelled,
-        })
+        }
     }
 
     /// Takes the result of a job. Returns whether something wanted changed.
@@ -713,8 +756,16 @@ impl<T> Previews<T> {
         let Some(job) = self.running.remove(&id) else {
             return false;
         };
+        if !matches!(outcome, Outcome::Skipped) {
+            match job.work {
+                Work::Probe => self.stats.probes += 1,
+                Work::Load(_) => self.stats.loads += 1,
+                Work::Decode(_) => self.stats.decodes += 1,
+            }
+        }
+        let has_result = !matches!(outcome, Outcome::Cancelled | Outcome::Skipped);
         let Some(entry) = self.entries.get_mut(&job.asset) else {
-            self.stats.stale += u64::from(!matches!(outcome, Outcome::Cancelled));
+            self.stats.stale += u64::from(has_result);
             return false;
         };
         if job.abandoned {
@@ -727,7 +778,7 @@ impl<T> Previews<T> {
                 _ => false,
             };
             if !current {
-                self.stats.stale += u64::from(!matches!(outcome, Outcome::Cancelled));
+                self.stats.stale += u64::from(has_result);
                 return false;
             }
         } else {
@@ -735,6 +786,10 @@ impl<T> Previews<T> {
         }
         match outcome {
             Outcome::Cancelled => return false,
+            Outcome::Skipped => {
+                self.relist(job.asset);
+                return false;
+            }
             Outcome::Missing => {
                 if let Work::Load(side) = job.work {
                     entry.stored &= match side <= OVERVIEW_SIDE {
