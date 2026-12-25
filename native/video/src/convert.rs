@@ -84,6 +84,11 @@ impl Converter {
                     frame.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
                 }
             }
+            // It also attaches a color space made from its own labels. macOS 15
+            // believes that one, and macOS 27 the labels.
+            if self.colors.iter().any(Option::is_some) {
+                frame.remove_attachment(kCVImageBufferCGColorSpaceKey);
+            }
             if let Some(aperture) = &self.aperture {
                 let key = kCVImageBufferCleanApertureKey;
                 frame.set_attachment(key, aperture, CVAttachmentMode::ShouldPropagate);
@@ -134,9 +139,9 @@ fn names(color: Color) -> [Option<&'static CFString>; 3] {
     unsafe {
         [
             match color.primaries {
-                // What VideoToolbox does with SMPTE C, EBU 3213 and small pictures
-                // that name nothing depends on the version of macOS. No version
-                // changes BT.709.
+                // What VideoToolbox does with SMPTE C and EBU 3213, which it also
+                // guesses for small pictures that name nothing, depends on the
+                // version of macOS. BT.709 has nothing to convert.
                 Primaries::Bt601
                 | Primaries::Bt601Pal
                 | Primaries::Unspecified
