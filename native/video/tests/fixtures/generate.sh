@@ -46,4 +46,5 @@ ff -i pq.mkv -c copy -tag:v hvc1 pq.mp4
 ff -i hlg.mkv -c copy -tag:v hvc1 hlg.mp4
 ff -f lavfi -i "$(quarters 320x192 24 1),$(to709)" -c:v libsvtav1 -preset 6 -crf 30 -svtav1-params "lp=1" av1.mkv 2>/dev/null
 ff -f lavfi -i "sine=d=0.2" -c:a aac sound-only.mp4
+ff -i sound-only.mp4 -c copy sound-only.mkv
 ls -l

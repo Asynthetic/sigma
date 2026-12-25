@@ -720,16 +720,20 @@ fn float(bytes: &[u8]) -> Option<f64> {
 
 /// The default video track, or the first one.
 fn video_track(tracks: &[u8]) -> Result<Track> {
-    let videos = || {
+    let entries = || {
         children(tracks)
             .filter(|child| child.0 == 0xAE)
-            .map(|child| child.1)
-            .filter(|entry| find(entry, 0x83).map(unsigned) == Some(1))
+            .filter_map(|child| Some((child.1, unsigned(find(child.1, 0x83)?))))
     };
+    let videos = || entries().filter(|entry| entry.1 == 1).map(|entry| entry.0);
     let entry = videos()
         .find(|entry| find(entry, 0x88).map(unsigned) != Some(0))
         .or_else(|| videos().next())
-        .ok_or(MediaError::Unsupported)?;
+        // A file with only sound is fine. Without any track it is damaged.
+        .ok_or_else(|| match entries().next() {
+            Some(_) => MediaError::Unsupported,
+            None => MediaError::Corrupt,
+        })?;
     let codec = match find(entry, 0x86).unwrap_or_default() {
         b"V_MPEG4/ISO/AVC" => Codec::H264,
         b"V_MPEGH/ISO/HEVC" => Codec::Hevc,
@@ -1012,6 +1016,15 @@ mod tests {
         assert_eq!(packet.data, [7, 8, 0, 0]);
         let zlib = Matroska::open(film(&encoding(0), true, false));
         assert_eq!(zlib.err(), Some(MediaError::Unsupported));
+    }
+
+    #[test]
+    fn only_sound_is_unsupported_and_no_track_is_damage() {
+        let sound = element(0xAE, &[element(0xD7, &[1]), element(0x83, &[2])].concat());
+        assert_eq!(video_track(&sound).err(), Some(MediaError::Unsupported));
+        for damaged in [&[][..], &[0xAE, 0xFF], &element(0xAE, &[])] {
+            assert_eq!(video_track(damaged).err(), Some(MediaError::Corrupt));
+        }
     }
 
     #[test]

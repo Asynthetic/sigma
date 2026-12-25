@@ -179,13 +179,15 @@ fn failures_are_told_apart() {
     let missing = MediaError::Unavailable(std::io::ErrorKind::NotFound);
     assert_eq!(poster(&fixture("missing.mp4"), 64).err(), Some(missing));
     assert_eq!(poster(&fixture("missing.mkv"), 64).err(), Some(missing));
-    for name in ["sound-only.mp4", "generate.sh"] {
-        let error = match name {
-            "generate.sh" => MediaError::Unsupported,
-            _ => MediaError::Corrupt,
-        };
-        assert_eq!(probe(name).err(), Some(error), "{name}");
+    // Files with only sound are not damaged.
+    for name in ["sound-only.mp4", "sound-only.mkv", "generate.sh"] {
+        let unsupported = Some(MediaError::Unsupported);
+        assert_eq!(probe(name).err(), unsupported, "{name}");
+        assert_eq!(poster(&fixture(name), 64).err(), unsupported, "{name}");
     }
+    let whole = fs::read(fixture("sound-only.mp4")).unwrap();
+    let cut = Copy::with("cut.mp4", &whole[..whole.len() / 2]);
+    assert_eq!(poster(&cut.0, 64).err(), Some(MediaError::Corrupt));
     // Neither is what its name says.
     let text = Copy::with("not-a-movie.mkv", b"plain text, and long enough to look at");
     assert_eq!(poster(&text.0, 64).err(), Some(MediaError::Unsupported));
