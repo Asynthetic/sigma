@@ -18,6 +18,15 @@ const MAX_ENCODED_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Longest side of a preview, for a full slot on a Retina display.
+const PREVIEW_SIDE: u32 = 320;
+
+pub struct Preview {
+    pub image: Arc<RenderImage>,
+    /// Width divided by height of the source, which the preview only rounds.
+    pub aspect: f64,
+}
+
 pub fn format(path: &Path) -> Option<ImageFormat> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some(ImageFormat::Png),
@@ -29,7 +38,7 @@ pub fn format(path: &Path) -> Option<ImageFormat> {
 pub fn load_batch(
     sources: Vec<(MediaResourceId, Locator)>,
     cancelled: &AtomicBool,
-) -> HashMap<MediaResourceId, Arc<RenderImage>> {
+) -> HashMap<MediaResourceId, Preview> {
     sources
         .into_iter()
         .take_while(|_| !cancelled.load(Ordering::Relaxed))
@@ -39,7 +48,7 @@ pub fn load_batch(
         .collect()
 }
 
-fn load(path: &Path) -> Option<Arc<RenderImage>> {
+fn load(path: &Path) -> Option<Preview> {
     let format = format(path)?;
     // Recheck the opened file, since the entry can change after discovery.
     let file = OpenOptions::new()
@@ -65,11 +74,16 @@ fn load(path: &Path) -> Option<Arc<RenderImage>> {
     limits.max_image_height = Some(MAX_DIMENSION);
     limits.max_alloc = Some(MAX_DECODE_BYTES);
     reader.limits(limits);
-    let mut thumbnail = reader.decode().ok()?.thumbnail(128, 56).into_rgba8();
+    let source = reader.decode().ok()?;
+    let aspect = f64::from(source.width()) / f64::from(source.height());
+    let mut thumbnail = source.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE).into_rgba8();
     for pixel in thumbnail.pixels_mut() {
         pixel.0.swap(0, 2); // GPUI's RenderImage expects BGRA bytes.
     }
-    Some(Arc::new(RenderImage::new([Frame::new(thumbnail)])))
+    Some(Preview {
+        image: Arc::new(RenderImage::new([Frame::new(thumbnail)])),
+        aspect,
+    })
 }
 
 #[cfg(test)]
@@ -80,11 +94,12 @@ mod tests {
     #[test]
     fn decodes_the_checked_in_png_to_a_bounded_thumbnail() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures/mock-image.png");
-        let image = load(&path).expect("tracked PNG fixture");
+        let Preview { image, aspect } = load(&path).expect("tracked PNG fixture");
         let size = image.size(0);
-        assert_eq!(i32::from(size.width), 100);
-        assert_eq!(i32::from(size.height), 56);
-        assert_eq!(image.as_bytes(0).unwrap().len(), 100 * 56 * 4);
+        assert_eq!(i32::from(size.width), 320);
+        assert_eq!(i32::from(size.height), 180);
+        assert_eq!(image.as_bytes(0).unwrap().len(), 320 * 180 * 4);
+        assert_eq!(aspect, 640. / 360.);
     }
 
     #[test]

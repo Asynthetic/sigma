@@ -18,7 +18,7 @@ use std::{
 
 use visual_manager_core::{
     discovery::{Batch, Discovery, Limits, Poll, QUEUE_BATCHES, ScanEnd},
-    spatial::{Point, Rect},
+    geometry::Rect,
     workspace::Workspace,
 };
 
@@ -117,14 +117,7 @@ fn ingest_paced(discovery: &mut Discovery, root: &Path) -> Paced {
             running = batch.end.is_none();
             black_box(workspace.apply(batch));
         }
-        let viewport = Rect {
-            origin: Point {
-                x: 0.,
-                y: ticks.len() as f32 * 8.,
-            },
-            width: 940.,
-            height: 584.,
-        };
+        let viewport = Rect::new(0., ticks.len() as f64 * 8., 940., 584.);
         let query = Instant::now();
         black_box(workspace.scene().visible(black_box(viewport)).count());
         queries.push(query.elapsed());

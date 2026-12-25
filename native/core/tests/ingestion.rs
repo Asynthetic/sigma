@@ -12,8 +12,8 @@ use std::{
 use visual_manager_core::{
     discovery::{BATCH_SIZE, Batch, Discovery, Limits, Poll, Progress, QUEUE_BATCHES, ScanEnd},
     identity::Observation,
-    spatial::Point,
-    workspace::{Ingestion, Tile, Workspace},
+    layout,
+    workspace::{Ingestion, Workspace},
 };
 
 const LIMITS: Limits = Limits {
@@ -369,17 +369,14 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     second.file("current");
     let mut discovery = Discovery::default();
     let mut workspace = Workspace::default();
-    let samples = workspace.scene().len();
 
     let first_generation = discovery.start(first.0.clone(), LIMITS).unwrap();
     workspace.begin(first_generation);
     let added = workspace.apply(next(&mut discovery).unwrap()).unwrap();
-    let id = workspace
-        .scene()
-        .hit_test(Point { x: 40., y: 40. })
-        .unwrap();
-    workspace.move_object(id, Point { x: -500., y: 7. });
-    let moved = workspace.scene().get(id).unwrap().bounds;
+    let id = workspace.object_of(added[7]).unwrap();
+    assert_eq!(workspace.scene().get(id).unwrap().bounds, layout::slot(7));
+    let moved = layout::slot(BATCH_SIZE * 9);
+    workspace.scene_mut().set_bounds(id, moved);
     let held = next(&mut discovery).unwrap();
     let late = Batch {
         generation: held.generation,
@@ -391,7 +388,12 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     let more = workspace.apply(held).unwrap();
     assert_eq!(added.len() + more.len(), BATCH_SIZE + 1);
     let object = workspace.scene().get(id).unwrap();
-    assert_eq!((object.bounds, object.payload), (moved, Tile::Sample(1)));
+    assert_eq!((object.bounds, object.payload), (moved, added[7]));
+    let last = workspace.object_of(*more.last().unwrap()).unwrap();
+    assert_eq!(
+        workspace.scene().get(last).unwrap().bounds,
+        layout::slot(BATCH_SIZE)
+    );
     assert!(matches!(
         workspace.ingestion(),
         Ingestion::Ended(_, ScanEnd::Exhausted)
@@ -411,7 +413,7 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     };
     assert!(stale.generation < current);
     assert!(workspace.apply(stale).is_none(), "from an older generation");
-    assert_eq!(workspace.scene().len(), samples);
+    assert!(workspace.scene().objects().is_empty());
 
     let batch = next(&mut discovery).unwrap();
     let duplicated = Batch {
@@ -423,5 +425,5 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     };
     assert_eq!(workspace.apply(duplicated).unwrap().len(), 1);
     assert_eq!(workspace.apply(batch).unwrap().len(), 0);
-    assert_eq!(workspace.scene().len(), samples + 1);
+    assert_eq!(workspace.scene().objects().len(), 1);
 }

@@ -3,7 +3,7 @@
 //! Five identities stay distinct:
 //!
 //! - [`AssetId`]: the logical asset. Never reused by a [`Catalog`].
-//! - [`crate::spatial::ObjectId`]: one placement on the canvas, which refers to an asset.
+//! - [`crate::scene::ObjectId`]: one placement on the canvas, which refers to an asset.
 //! - [`Locator`]: where the asset was observed, as a lossless native path.
 //! - [`FileKey`]: the platform's optional identity for the file behind a locator.
 //! - [`MediaResourceId`]: data derived from one revision of an asset's file.
@@ -102,6 +102,12 @@ pub struct Observation {
 pub struct MediaResourceId {
     asset: AssetId,
     revision: u32,
+}
+
+impl MediaResourceId {
+    pub fn asset(self) -> AssetId {
+        self.asset
+    }
 }
 
 #[derive(Debug)]
