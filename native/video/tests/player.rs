@@ -90,7 +90,8 @@ fn first(player: &mut Player, now: Instant) -> Picture {
 
 #[test]
 fn every_frame_is_shown_once_and_in_order() {
-    for name in ["h264.mkv", "h264.mp4"] {
+    // The trimmed file has 36 samples, and the first six are only for others.
+    for (name, frames) in [("h264.mkv", 48), ("h264.mp4", 48), ("trimmed.mp4", 30)] {
         let mut player = open(name);
         let start = Instant::now();
         player.play(start);
@@ -101,11 +102,12 @@ fn every_frame_is_shown_once_and_in_order() {
             times.extend(player.advance(now).map(|picture| picture.time));
         }
         assert!(player.has_ended());
-        assert_eq!(times.len(), 48, "{name}");
+        assert_eq!(times.len(), frames, "{name}");
+        assert_eq!(times[0], Duration::ZERO, "{name}");
         assert!(times.is_sorted_by(|a, b| a < b), "{name}: {times:?}");
         let stats = player.stats();
         assert_eq!((stats.dropped, stats.unordered, stats.failed), (0, 0, 0));
-        assert_eq!((stats.shown, stats.stalls), (48, 0));
+        assert_eq!((stats.shown, stats.stalls), (frames as u64, 0));
     }
 }
 

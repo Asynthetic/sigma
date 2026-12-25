@@ -53,6 +53,9 @@ fn both_containers_describe_a_stream_the_same_way() {
         assert_eq!(probe.duration, Some(Duration::from_secs(2)));
         assert!((probe.frame_rate.unwrap() - 24.0).abs() < 0.001);
     }
+    // Only what the edit list shows counts.
+    let trimmed = probe("trimmed.mp4").unwrap().duration.unwrap();
+    assert!(trimmed.abs_diff(Duration::from_millis(1_250)) < Duration::from_millis(2));
     // Nobody knows how long a recording is that was never finished.
     assert_eq!(probe("live.mkv").unwrap().duration, None);
 }
@@ -134,6 +137,7 @@ fn wide_pixels_become_square() {
 fn posters_look_like_those_of_avfoundation() {
     for name in [
         "h264.mp4",
+        "trimmed.mp4",
         "turned-90.mov",
         "turned-180.mov",
         "turned-270.mov",

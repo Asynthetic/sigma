@@ -23,6 +23,8 @@ use visual_manager_video::player::{Options, Picture, Player};
 use crate::measure::own;
 
 const FRAMES: usize = 100;
+/// Enough to see whether memory grows while a video plays.
+const MANY: usize = 1_000;
 
 /// Opens and closes the file again and again with the same texture cache.
 pub fn follow(path: &Path, options: Options) {
@@ -61,12 +63,14 @@ fn play(path: &Path, options: Options, cache: &CVMetalTextureCache, report: bool
     let mut player = Player::open(path.to_owned(), options);
     let mut now = Instant::now();
     player.play(now);
+    let limit = if report { MANY } else { FRAMES };
+    let mut early = 0;
     let (mut frames, mut surfaces) = (0, BTreeSet::new());
     let (mut formats, mut making) = (BTreeSet::new(), Duration::ZERO);
     // GPUI keeps the scenes of the last frames.
     let mut held: Vec<Picture> = Vec::new();
     let opened = Instant::now();
-    while frames < FRAMES && !player.has_ended() && opened.elapsed() < Duration::from_secs(20) {
+    while frames < limit && !player.has_ended() && opened.elapsed() < Duration::from_secs(20) {
         if let Some(error) = player.failure() {
             println!("failed: {error:?}");
             return;
@@ -81,6 +85,9 @@ fn play(path: &Path, options: Options, cache: &CVMetalTextureCache, report: bool
             continue;
         };
         frames += 1;
+        if frames == FRAMES {
+            early = own().footprint;
+        }
         let buffer = &picture.surface;
         let surface = CVPixelBufferGetIOSurface(Some(buffer)).expect("shared memory");
         surfaces.insert(surface.id());
@@ -105,12 +112,14 @@ fn play(path: &Path, options: Options, cache: &CVMetalTextureCache, report: bool
         println!(
             "{frames} frames in {formats:?}: {} surfaces in turn, textures in {:.1} µs per frame, all \
          on the memory of the surface; decoder's own pool {}, converted {:.2} ms per frame, \
-         waited {:.1} ms",
+         waited {:.1} ms; footprint {} MB after {FRAMES} frames and {} MB at the end",
             surfaces.len(),
             making.as_secs_f64() * 1e6 / frames.max(1) as f64,
             stats.shared_pool,
             stats.converting.as_secs_f64() * 1e3 / stats.decoded.max(1) as f64,
             stats.starved.as_secs_f64() * 1e3,
+            early / 1_000_000,
+            own().footprint / 1_000_000,
         );
     }
     drop(held);
