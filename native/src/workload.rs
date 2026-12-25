@@ -85,7 +85,7 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
         view.synthesize(options.objects, options.images)
     });
     println!(
-        "phase,objects,images,active,scale,frames,visible,drawn,areas,refresh_ms,\
+        "phase,objects,images,active,scale,frames,visible,drawn,pictures,areas,refresh_ms,\
          draw_p50,draw_p95,draw_p99,draw_max,submit_p50,submit_p99,\
          input_to_submit_p50,input_to_submit_p99,interval_p50,interval_p95,interval_p99,\
          interval_max,missed"
@@ -248,7 +248,7 @@ impl Session {
         let mut frames = Frames::collect(&mut self.collector, window);
         let cost = self.view.read(cx).cost;
         println!(
-            "{phase:?},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
+            "{phase:?},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
              {:.2},{:.2},{:.2},{:.2},{:.2},{missed}",
             self.view.read(cx).workspace.scene().objects().len(),
             self.images,
@@ -257,6 +257,7 @@ impl Session {
             frames.draws.len(),
             cost.visible,
             cost.drawn,
+            cost.pictures,
             cost.covered,
             frames.refresh.as_secs_f64() * 1e3,
             at(&mut frames.draws, 50),

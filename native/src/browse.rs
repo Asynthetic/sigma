@@ -3,6 +3,10 @@
 //!
 //! A preview is on time when it is in memory at the frame that first shows its
 //! object. Otherwise the wait is counted from that frame, in steps of one frame.
+//!
+//! `VISUAL_MANAGER_PHASES=Overview,Again` runs these phases instead of the usual
+//! ones. `VISUAL_MANAGER_CACHE` names the folder of the preview cache, or is
+//! `off`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +20,7 @@ use gpui::{
     profiler::{FrameTimingCollector, set_trace_enabled},
     px,
 };
-use visual_manager_core::{identity::AssetId, previews::Stats, workspace::Ingestion};
+use visual_manager_core::{cache, identity::AssetId, previews::Stats, workspace::Ingestion};
 
 use crate::{
     view::WorkspaceView,
@@ -33,35 +37,71 @@ enum Phase {
     Rush,
     /// The rest after the rush.
     Arrive,
-    /// Everything at once.
+    /// Everything at once, as soon as the folder has been read.
     Overview,
     /// Into one image in half a second.
     ZoomIn,
     /// Opens the folder again every 100 ms.
     Reopen,
+    /// Closes the folder, opens it again and shows everything at once.
+    Again,
+    /// The same while the user keeps moving the canvas.
+    Stir,
+    /// The window becomes active: every file on screen is checked for changes.
+    Recheck,
     /// Another empty look at the last folder, to see what remains in memory.
     Rest,
 }
 
-const PHASES: [(Phase, usize); 8] = [
-    (Phase::Open, 0),
-    (Phase::Browse, 360),
-    (Phase::Rush, 200),
-    (Phase::Arrive, 0),
-    (Phase::Overview, 0),
-    (Phase::ZoomIn, 60),
-    (Phase::Reopen, 240),
-    (Phase::Rest, 0),
+/// The usual phases.
+const PHASES: [Phase; 8] = [
+    Phase::Open,
+    Phase::Browse,
+    Phase::Rush,
+    Phase::Arrive,
+    Phase::Overview,
+    Phase::ZoomIn,
+    Phase::Reopen,
+    Phase::Rest,
 ];
+
+impl Phase {
+    /// Number of frames, or 0 to wait until nothing is missing.
+    fn steps(self) -> usize {
+        match self {
+            Self::Browse => 360,
+            Self::Rush => 200,
+            Self::ZoomIn => 60,
+            Self::Reopen => 240,
+            _ => 0,
+        }
+    }
+
+    fn selected() -> Vec<Self> {
+        let Ok(names) = std::env::var("VISUAL_MANAGER_PHASES") else {
+            return PHASES.into();
+        };
+        let all = PHASES
+            .into_iter()
+            .chain([Self::Again, Self::Stir, Self::Recheck]);
+        let find = |name| all.clone().find(|phase| format!("{phase:?}") == name);
+        let phases = names.split(',').map(|name| find(name).expect("a phase"));
+        phases.collect()
+    }
+}
 
 struct Session {
     view: Entity<WorkspaceView>,
     folder: PathBuf,
+    phases: Vec<Phase>,
     phase: usize,
+    /// The step at which the phase began to show everything.
+    fitted: Option<usize>,
     step: usize,
     started: Instant,
     collector: FrameTimingCollector,
     before: Stats,
+    stored_before: cache::Stats,
     seen: Seen,
 }
 
@@ -92,17 +132,21 @@ pub fn start(view: &Entity<WorkspaceView>, window: &mut Window) {
     println!(
         "phase,ms,frames,missed,draw_p50,draw_p99,draw_max,first_ms,shown,on_time,\
          blank_p50,blank_p95,blank_max,sharp_p50,sharp_p95,sharp_max,waiting_max,abandoned_ms,\
-         probes,decodes,cancelled,stale,failed,evicted,held,held_mib,peak_mib,footprint_mib,active"
+         probes,found,loads,missing,decodes,cancelled,stale,failed,evicted,held,held_mib,peak_mib,\
+         written,written_mib,dropped,removed,footprint_mib,active"
     );
     set_trace_enabled(true);
     let session = Session {
         view: view.clone(),
         folder,
+        phases: Phase::selected(),
         phase: 0,
+        fitted: None,
         step: 0,
         started: Instant::now(),
         collector: FrameTimingCollector::new(),
         before: Stats::default(),
+        stored_before: cache::Stats::default(),
         seen: Seen::default(),
     };
     window.on_next_frame(move |window, cx| session.step(window, cx));
@@ -110,10 +154,12 @@ pub fn start(view: &Entity<WorkspaceView>, window: &mut Window) {
 
 impl Session {
     fn step(mut self, window: &mut Window, cx: &mut App) {
-        let (phase, steps) = PHASES[self.phase];
+        let phase = self.phases[self.phase];
+        let steps = phase.steps();
+        self.fit(phase, cx);
         self.observe(cx);
         // The window is not active yet when it appears.
-        let appearing = phase == Phase::Open && self.step <= 10;
+        let appearing = self.phase == 0 && self.step <= 10;
         self.seen.inactive |= !appearing && !window.is_window_active();
         let settled = self.view.read_with(cx, |view, _| {
             matches!(view.workspace.ingestion(), Ingestion::Ended(..))
@@ -125,10 +171,15 @@ impl Session {
             0 => {
                 // The rush can end beyond the last image of a small folder, and in
                 // an overview of a large one every image is too small to show.
-                let shown =
-                    !self.seen.shown.is_empty() || matches!(phase, Phase::Arrive | Phase::Overview);
+                let shown = match phase {
+                    Phase::Overview | Phase::Again | Phase::Stir => {
+                        self.fitted.is_some_and(|since| self.step > since + 3)
+                    }
+                    Phase::Arrive => true,
+                    _ => !self.seen.shown.is_empty(),
+                };
                 settled && shown && self.step > 10
-                    || self.started.elapsed() > Duration::from_secs(30)
+                    || self.started.elapsed() > Duration::from_secs(120)
             }
             _ => self.step >= steps,
         };
@@ -136,11 +187,12 @@ impl Session {
             self.report(phase, window, cx);
             self.phase += 1;
             self.step = 0;
-            let Some(&(next, _)) = PHASES.get(self.phase) else {
+            let Some(&next) = self.phases.get(self.phase) else {
                 return cx.quit();
             };
             self.prepare(next, cx);
             self.seen = Seen::default();
+            self.fitted = None;
             self.collector = FrameTimingCollector::new();
             self.started = Instant::now();
         } else {
@@ -152,11 +204,29 @@ impl Session {
     }
 
     fn prepare(&self, phase: Phase, cx: &mut App) {
-        self.view.update(cx, |view, _| match phase {
+        let folder = self.folder.clone();
+        self.view.update(cx, |view, cx| match phase {
             Phase::Browse => view.canvas.reset(),
-            Phase::Overview => view.canvas.fit_all(view.workspace.scene_mut()),
+            Phase::Again | Phase::Stir => view.open(folder, cx),
+            Phase::Recheck => view.previews.recheck(),
             _ => {}
         });
+    }
+
+    /// Shows everything once the folder has been read.
+    fn fit(&mut self, phase: Phase, cx: &mut App) {
+        let fits = matches!(phase, Phase::Overview | Phase::Again | Phase::Stir);
+        if self.fitted.is_some() || !fits {
+            return;
+        }
+        let read = self.view.update(cx, |view, _| {
+            let read = matches!(view.workspace.ingestion(), Ingestion::Ended(..));
+            if read {
+                view.canvas.fit_all(view.workspace.scene_mut());
+            }
+            read
+        });
+        self.fitted = read.then_some(self.step);
     }
 
     fn drive(&self, phase: Phase, window: &mut Window, cx: &mut App) {
@@ -181,6 +251,7 @@ impl Session {
         let event = match phase {
             Phase::Browse => scroll(0.0125),
             Phase::Rush => scroll(0.125),
+            Phase::Stir => scroll(0.002),
             Phase::ZoomIn => {
                 let event = PinchEvent {
                     position: point(position.x + px(20.), position.y + px(20.)),
@@ -241,10 +312,12 @@ impl Session {
         let elapsed = self.started.elapsed().as_secs_f64() * 1e3;
         let mut frames = Frames::collect(&mut self.collector, window);
         let stats = self.view.read(cx).previews.stats();
+        let stored = self.view.read(cx).cache.stats();
+        let stored_before = std::mem::replace(&mut self.stored_before, stored);
         let (seen, before) = (&mut self.seen, &self.before);
         println!(
             "{phase:?},{elapsed:.0},{},{},{:.2},{:.2},{:.2},{:.0},{},{},{:.0},{:.0},{:.0},{:.0},\
-             {:.0},{:.0},{},{:.0},{},{},{},{},{},{},{},{},{},{},{}",
+             {:.0},{:.0},{},{:.0},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             frames.draws.len(),
             frames.missed(),
             at(&mut frames.draws, 50),
@@ -262,6 +335,9 @@ impl Session {
             seen.most_waiting,
             seen.longest_abandoned.as_secs_f64() * 1e3,
             stats.probes - before.probes,
+            stats.found - before.found,
+            stats.loads - before.loads,
+            stats.missing - before.missing,
             stats.decodes - before.decodes,
             stats.cancelled - before.cancelled,
             stats.stale - before.stale,
@@ -270,6 +346,10 @@ impl Session {
             stats.held,
             stats.held_bytes >> 20,
             stats.peak_bytes >> 20,
+            stored.written - stored_before.written,
+            (stored.written_bytes - stored_before.written_bytes) >> 20,
+            stored.dropped - stored_before.dropped,
+            stored.evicted - stored_before.evicted,
             footprint(),
             !seen.inactive,
         );

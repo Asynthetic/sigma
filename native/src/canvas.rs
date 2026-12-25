@@ -46,6 +46,8 @@ const WHEEL_LINE: Pixels = px(18.0);
 pub struct FrameCost {
     pub visible: usize,
     pub drawn: usize,
+    /// How many of these had a preview.
+    pub pictures: usize,
     pub covered: usize,
     pub plan_micros: u128,
     pub paint_micros: u128,
@@ -83,11 +85,12 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
             painted.read_with(cx, |view, _| {
                 window.set_cursor_style(cursor(view.hint, view.space_held), &hitbox);
             });
-            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            let shown = window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                 painted.update(cx, |view, cx| {
                     let pictures = pictures(view, &plan, window.scale_factor().into());
                     paint(view, &plan, &pictures, bounds, window, cx);
-                });
+                    pictures.iter().flatten().count()
+                })
             });
             if painted.read(cx).previews.postponed() {
                 let view = painted.clone();
@@ -97,6 +100,7 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
                 view.cost = FrameCost {
                     visible: plan.visible,
                     drawn: plan.drawn.len(),
+                    pictures: shown,
                     covered: plan.coverage.len() + plan.selected_coverage.len(),
                     paint_micros: start.elapsed().as_micros(),
                     ..view.cost
