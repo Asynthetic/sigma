@@ -582,18 +582,18 @@ Measured on 2026-12-24 and 25 on the machine described in [VM-03](#vm-03-image-s
 
 ### The whole app with real folders
 
-The combined build with every change of this phase and an empty preview cache, one run each, with the window active. Compare with [VM-Q1](#browsing-1), where the same external folder showed no pictures.
+The combined build with every change of this phase and an empty preview cache, one run each, with the window active. The external folder was measured again after the review fixes. Two earlier runs with an empty cache took 15.4 s, with an inactive window, and 18.5 s. Compare with [VM-Q1](#browsing-1), where the same external folder showed no pictures.
 
 | | Internal, 26 pictures | External, 5,394 pictures |
 | --- | ---: | ---: |
-| First opening until the screen is filled | 294 ms | 493 ms |
-| After a restart | 159 ms | 222 ms |
-| Everything on screen at once, first time | — | **18.5 s** |
-| The same after a restart | — | **0.33 s** |
-| Missed frames in the overview, first time and restart | 0 and 1 | 5 and 1 |
-| Longest drawing time in the overview | 1.4 ms | 5.7 ms |
-| Footprint at the end, first time and restart | 225 and 163 MiB | 350 and 203 MiB |
-| Cache on disk | 13 MiB | 242 MiB |
+| First opening until the screen is filled | 294 ms | 428 ms |
+| After a restart | 159 ms | 190 ms |
+| Everything on screen at once, first time | — | **17.2 s** |
+| The same after a restart | — | **0.29 s** |
+| Missed frames in the overview, first time and restart | 0 and 1 | 9 of 2,059 and 0 of 35 |
+| Longest drawing time in the overview | 1.4 ms | 5.8 ms |
+| Footprint at the end, first time and restart | 225 and 163 MiB | 385 and 196 MiB |
+| Cache on disk | 13 MiB | 245 MiB |
 
 Since VM-Q1 the external folder also counts 1,110 videos and 309 RAW files, which showed nothing before. Thirty files have no picture and say why.
 
