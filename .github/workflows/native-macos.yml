@@ -5,7 +5,7 @@ permissions:
 on:
   pull_request:
     # Native work is stacked: a pull request may target another feature branch.
-    branches: [main, 'feat/**']
+    branches: [main, 'feat/**', 'qual/**']
     paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
   push:
     branches: [main]
