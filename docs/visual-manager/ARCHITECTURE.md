@@ -116,7 +116,7 @@ The view polls every 16 ms while a traversal is active and takes at most one que
 
 `Camera` is the only conversion between world and screen. An object's box is its image: both scale by the zoom and nothing else. Captions, borders and handles have a constant screen size and never take space from the image. This replaces the VM-00 tile, whose image height was a world length minus a screen constant, so images changed proportions while zooming.
 
-An object starts as a 160-unit square. When the size of its image is known, it shrinks to that aspect ratio around the center of its box. This also works while the object is being moved or resized.
+An object starts as a 160-unit square. When the size of its image is known, it shrinks to that aspect ratio around the center of its box, keeping its longest side. This also works while the object is being moved or resized.
 
 ### Invariants
 
@@ -198,7 +198,7 @@ There is no stored queue. The next jobs are ranked from the current demand, so s
 | 4 | Checking files for changes |
 | 5 | Images around the screen |
 
-Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it.
+Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it. The exception is when a running job has not returned for three seconds, for example because a network volume does not answer. Then whatever fits may pass, so one stuck file does not stop the rest.
 
 ### Resolution
 
@@ -214,6 +214,7 @@ If everything on screen does not fit into memory, all visible images use a lower
 | Estimated memory of running decoders | 256 MiB, or one larger job alone | Dispatch |
 | Jobs with wanted results | 6 | Dispatch |
 | Jobs in total, with cancelled ones that have not returned | 12 | Dispatch |
+| Reading a whole file over 16 MiB to find its size | One at a time, up to 256 MiB, outside the estimate above | Media crate |
 | New textures per frame | 8 MiB, or one larger preview | `paint`, which falls back to a preview the GPU has |
 | Encoded file, source pixels | 256 MiB, 128 megapixels | Media crate |
 
@@ -224,6 +225,7 @@ GPUI keeps the pixels of each image in memory after uploading them, so a visible
 A preview belongs to the fingerprint of the file it was read from. The media crate compares the fingerprint before and after reading and discards the result if it changed.
 
 - When the window becomes active again, files on screen are checked. A changed file keeps its old preview until the new one is ready.
+- An object whose image changed its proportions keeps its center and its longest side.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
 - Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
 
@@ -231,13 +233,13 @@ A preview belongs to the fingerprint of the file it was read from. The media cra
 
 | Failure | Behavior |
 | --- | --- |
-| Unsupported, damaged, too large, decoder panic | Named on the placeholder. Tried again only after the window was inactive. |
-| Unavailable, or changing while it is read | Three attempts, then as above. A previous preview stays. |
+| Unsupported, damaged, too large, decoder panic | Named on the placeholder, and a preview of the previous content is dropped. Tried again only after the window was inactive. |
+| Unavailable, or changing while it is read | Three attempts in total, then named. A previous preview stays. |
 | Cancelled | Not a failure |
 
 ImageIO fills in the missing part of a truncated file without reporting it, so the media crate checks the file structure itself. It detects missing data, not altered data.
 
-A panic is caught and becomes a failure of that file. A crash or endless loop inside ImageIO is not contained. That needs a separate process.
+A panic is caught and becomes a failure of that file. A crash or endless loop inside ImageIO is not contained. That needs a separate process. Six visible files on a volume that does not answer occupy all six jobs until the user scrolls away from them, and twelve occupy every thread.
 
 ### Formats
 
@@ -247,7 +249,7 @@ JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientati
 
 | Decision | Reason |
 | --- | --- |
-| ImageIO instead of the `image` crate | Up to 2.7 times faster and a sixth of the memory for JPEG, plus HEIC. PNG is up to 1.5 times slower. |
+| ImageIO instead of the `image` crate | JPEG is 1.2 to 3.9 times faster and previews up to 512 pixels need far less memory. It also reads HEIC. PNG is up to 1.3 times slower. |
 | Rank from demand instead of a priority queue with generations, as the Tauri app has | Obsolete requests cannot pile up, and there is one place that decides |
 | Six jobs | Eight were faster for a full overview, but leave little for the main thread and other apps |
 | Previews in memory only | A cache on disk needs a location, a size limit and cleanup. It belongs with VM-04. |

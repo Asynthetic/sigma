@@ -117,7 +117,9 @@ impl Session {
         // A phase without steps lasts until nothing is missing.
         let done = match steps {
             0 => {
-                settled && !self.seen.shown.is_empty() && self.step > 10
+                // The rush can end beyond the last image of a small folder.
+                let shown = !self.seen.shown.is_empty() || phase == Phase::Arrive;
+                settled && shown && self.step > 10
                     || self.started.elapsed() > Duration::from_secs(30)
             }
             _ => self.step >= steps,

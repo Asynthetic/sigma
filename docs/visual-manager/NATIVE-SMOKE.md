@@ -92,6 +92,8 @@ native/scripts/measure-discovery.sh 100000
 | **Fit All** | Everything filled in |
 | Damaged, empty and unsupported files | Placeholders name the reason |
 | Quit about 0.4 s after launch, while loading | Exited with status 0 within 0.3 s |
+| **View > Show Diagnostics** with an image selected | Named the preview it had and the one it wanted. The shortcut did not arrive as synthetic background input, so check it by hand. |
+| Dark and light appearance | Both readable |
 | Replacing, editing and deleting files | Covered by headless tests with real files |
 
 ## VM-02 record
