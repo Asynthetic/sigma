@@ -20,10 +20,10 @@ use objc2_core_video::{
 
 use crate::{
     Codec, Color, Container, Fingerprint, MAX_FRAME_PIXELS, Matrix, MediaError, Primaries, Probe,
-    Transfer, container,
-    matroska::{self, Matroska},
-    movie::Movie,
+    Transfer, container, movie::Movie,
 };
+
+use visual_manager_matroska::{self as matroska, Matroska};
 
 /// Something that can interrupt a longer read.
 pub type Stop<'a> = &'a dyn Fn() -> bool;
@@ -94,6 +94,16 @@ impl matroska::Input for Input {
     }
 }
 
+fn media_error(error: matroska::Error) -> MediaError {
+    match error {
+        matroska::Error::Unavailable(kind) => MediaError::Unavailable(kind),
+        matroska::Error::Unsupported => MediaError::Unsupported,
+        matroska::Error::Corrupt => MediaError::Corrupt,
+        matroska::Error::TooLarge => MediaError::TooLarge,
+        matroska::Error::Cancelled => MediaError::Cancelled,
+    }
+}
+
 impl Source {
     pub fn open(path: &Path, stop: Stop) -> Result<Self, MediaError> {
         Ok(match container(path).ok_or(MediaError::Unsupported)? {
@@ -134,7 +144,7 @@ impl Source {
                     .open(path)
                     .map_err(unavailable)?;
                 let size = file.metadata().map_err(unavailable)?.len();
-                let reader = Matroska::open(Input { file, size }, stop)?;
+                let reader = Matroska::open(Input { file, size }, stop).map_err(media_error)?;
                 let track = &reader.track;
                 let format = describe(track)?;
                 let coded = dimensions(&format)?;
@@ -197,7 +207,7 @@ impl Source {
         self.tail = Tail::default();
         match &mut self.reader {
             Reader::Movie(movie) => movie.seek(pts_ns, stop),
-            Reader::Matroska(reader) => reader.seek(pts_ns, stop),
+            Reader::Matroska(reader) => reader.seek(pts_ns, stop).map_err(media_error),
         }
     }
 
@@ -207,7 +217,7 @@ impl Source {
         match (self.duration, &mut self.reader) {
             (None, Reader::Matroska(reader)) => {
                 self.tail = Tail::default();
-                reader.seek_part(part, stop)
+                reader.seek_part(part, stop).map_err(media_error)
             }
             (duration, _) => {
                 let length = duration.map_or(0, |duration| duration.as_nanos() as i64);
@@ -224,7 +234,7 @@ impl Source {
         }
         let sample = match &mut self.reader {
             Reader::Movie(movie) => movie.next()?,
-            Reader::Matroska(reader) => match reader.next_packet(stop)? {
+            Reader::Matroska(reader) => match reader.next_packet(stop).map_err(media_error)? {
                 Some(packet) => Some(wrap(&packet, &self.format)?),
                 None => None,
             },

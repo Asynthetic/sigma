@@ -5574,6 +5574,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "visual-manager-matroska"
+version = "0.1.0"
+
+[[package]]
 name = "visual-manager-media"
 version = "0.1.0"
 dependencies = [
@@ -5625,6 +5629,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-video-toolbox",
  "visual-manager-media",
+ "visual-manager-matroska",
 ]
 
 [[package]]
