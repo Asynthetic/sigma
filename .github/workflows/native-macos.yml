@@ -4,7 +4,8 @@ permissions:
 
 on:
   pull_request:
-    branches: [main]
+    # Native work is stacked: a pull request may target another feature branch.
+    branches: [main, 'feat/**']
     paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
   push:
     branches: [main]
@@ -33,6 +34,7 @@ jobs:
         run: |
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/core/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets --features workloads -- -D warnings
 
       - name: Test native core and GPUI target
         run: |
