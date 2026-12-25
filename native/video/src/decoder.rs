@@ -38,12 +38,29 @@ unsafe impl Send for Frame {}
 /// engine faster and each holds a surface.
 pub const IN_FLIGHT: usize = 4;
 
+/// Samples that could not be decoded.
+#[derive(Clone, Copy, Default)]
+pub struct Failures {
+    /// Since they were last taken.
+    pub count: u64,
+    /// Without a success after them.
+    pub in_a_row: u32,
+}
+
 #[derive(Default)]
 struct State {
     frames: Vec<Frame>,
     error: Option<i32>,
+    failures: Failures,
     /// Samples without a callback yet.
     pending: usize,
+}
+
+impl State {
+    fn fail(&mut self) {
+        self.failures.count += 1;
+        self.failures.in_a_row += 1;
+    }
 }
 
 #[derive(Default)]
@@ -164,6 +181,7 @@ impl Decoder {
                 // No callback follows.
                 let mut state = self.lock();
                 state.pending = state.pending.saturating_sub(1);
+                state.fail();
                 Err(failure(status))
             }
         }
@@ -185,6 +203,23 @@ impl Decoder {
     /// The frames that are finished, in decoding order.
     pub fn take(&self) -> Vec<Frame> {
         mem::take(&mut self.lock().frames)
+    }
+
+    /// Failures of finished samples. Most are only known here, because decoding goes
+    /// on after [`decode`](Self::decode) has returned.
+    pub fn failures(&self) -> Failures {
+        let failures = &mut self.lock().failures;
+        let result = *failures;
+        failures.count = 0;
+        result
+    }
+
+    /// Forgets frames and failures of what came before, and returns how many frames
+    /// that were.
+    pub fn restart(&self) -> usize {
+        let _ = self.wait();
+        self.lock().failures = Failures::default();
+        self.take().len()
     }
 
     /// Whether the media engine decodes this stream, and whether its surfaces are
@@ -254,11 +289,15 @@ unsafe extern "C-unwind" fn decoded(
     state.pending = state.pending.saturating_sub(1);
     if status != 0 {
         state.error.get_or_insert(status);
-    } else if let Some(image) = NonNull::new(image) {
-        // SAFETY: the image is valid during the call and retained beyond it.
-        let buffer = unsafe { CFRetained::retain(image) };
-        let pts_ns = pts_ns.addr() as i64;
-        state.frames.push(Frame { pts_ns, buffer });
+        state.fail();
+    } else {
+        state.failures.in_a_row = 0;
+        if let Some(image) = NonNull::new(image) {
+            // SAFETY: the image is valid during the call and retained beyond it.
+            let buffer = unsafe { CFRetained::retain(image) };
+            let pts_ns = pts_ns.addr() as i64;
+            state.frames.push(Frame { pts_ns, buffer });
+        }
     }
     // Under the lock, so that the decoder is still there.
     output.finished.notify_one();
