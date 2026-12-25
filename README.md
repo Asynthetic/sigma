@@ -6,7 +6,7 @@ Visual Manager is Asynthetic’s local-first spatial workspace for organizing, i
 
 The working desktop preview uses Rust, Tauri, and React. Drop supported images and videos onto the canvas, arrange and crop them, loop or scrub videos, and save or load workspace JSON. Desktop media probing, previews, and export use Rust and, for video operations, FFmpeg. The experimental native video compositor has a browser-video fallback.
 
-The experimental macOS prototype uses Rust and GPUI. It opens a folder as a zoomable canvas of up to 100,000 files that can be selected, moved and resized, with read-only folder discovery and previews that load as images come into view. It runs independently of the Tauri app and uses its own transient state. The native roadmap covers progressive media ingestion, persistent workspaces, and native video processing.
+The experimental macOS prototype uses Rust and GPUI. It opens a folder as a zoomable canvas of up to 100,000 files that can be selected, moved and resized, with read-only folder discovery and previews that load as images come into view. Arrangements are saved as workspaces, which can be undone, recovered after a crash, and imported from the Tauri app. It runs independently of the Tauri app. The native roadmap covers search, native video, and Linux.
 
 [Product page](https://asynthetic.io/products/visual-manager/) · [GitHub Releases](https://github.com/Asynthetic/visual-manager/releases)
 
@@ -33,7 +33,7 @@ cargo +1.100.1 build --locked --manifest-path native/Cargo.toml
 cargo +1.100.1 run --locked --manifest-path native/Cargo.toml -- public/fixtures
 ```
 
-Scroll with two fingers to pan and pinch to zoom. Click or drag a rectangle to select, drag a selected image to move it, and drag a corner to resize it. **Cmd+1** fits everything in the window and **Escape** cancels a drag. The directory argument is optional, and **Cmd+O** opens another folder. Use the [macOS smoke procedure](docs/visual-manager/NATIVE-SMOKE.md) to verify menus, gestures, and image display. The core has no GPUI dependency and can be tested on its own with `cargo test --locked --manifest-path native/core/Cargo.toml`.
+Scroll with two fingers to pan and pinch to zoom. Click or drag a rectangle to select, drag a selected image to move it, and drag a corner to resize it. **Cmd+1** fits everything in the window and **Escape** cancels a drag. The argument is optional and can be a folder or a workspace. **Cmd+O** opens another one, and **Cmd+S** saves the arrangement. Use the [macOS smoke procedure](docs/visual-manager/NATIVE-SMOKE.md) to verify menus, gestures, and image display. The core has no GPUI dependency and can be tested on its own with `cargo test --locked --manifest-path native/core/Cargo.toml`.
 
 ## Verification and architecture
 

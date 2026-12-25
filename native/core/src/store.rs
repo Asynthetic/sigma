@@ -27,6 +27,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use crate::{
@@ -42,6 +43,8 @@ const HEAD: u64 = 4096;
 /// Temporary files with fixed names for each target, so that ones left behind
 /// by a crash are found and used again instead of piling up.
 const TEMPORARIES: u32 = 8;
+/// Locking a file that was just created takes far less time than this.
+const NEW: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -356,6 +359,7 @@ impl Temporary {
                     // one gets once it is locked. Without support for locks,
                     // leftovers are not cleaned up.
                     let _ = file.lock();
+                    file.set_len(1)?;
                     return Ok(Self {
                         path,
                         file,
@@ -396,8 +400,14 @@ fn remove_leftover(path: &Path) {
         current.file_key.is_some() && current.file_key == opened.file_key
     };
     // An empty one may have been created just now, and not be locked yet.
-    let is_empty = || file.metadata().map_or(true, |metadata| metadata.len() == 0);
-    if file.try_lock().is_ok() && !is_empty() && same() {
+    let is_new = || {
+        let Ok(metadata) = file.metadata() else {
+            return true;
+        };
+        let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
+        metadata.len() == 0 && age.is_none_or(|age| age < NEW)
+    };
+    if file.try_lock().is_ok() && !is_new() && same() {
         let _ = fs::remove_file(path);
     }
 }

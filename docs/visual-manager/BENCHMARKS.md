@@ -528,3 +528,50 @@ Apple's ImageIO, one file at a time, p50:
 ### Not covered
 
 TIFF and BMP, which the folders did not contain. A network volume, a disk unplugged while reading, a physical trackpad and keyboard, and color or sharpness as judged by eye.
+
+## Workspaces (VM-04)
+
+Measured on 2026-12-24 on the machine described in [VM-03](#vm-03-image-system), on power, with nothing else measured at the same time. All files were generated.
+
+### Saving and opening
+
+Median of 15 rounds in ms. Each object has its own file with a 26-character path. Only the first row runs on the main thread.
+
+| | 1,000 | 10,000 | 100,000 |
+| --- | ---: | ---: | ---: |
+| Copy the contents for saving | 0.01 | 0.06 | 0.85 |
+| Turn them into JSON | 0.27 | 1.5 | 15.5 |
+| Save, with both syncs | 8.1 | 11.0 | 41.7 |
+| Save, slowest | 8.5 | 12.0 | 52.5 |
+| Read the file | 0.07 | 0.21 | 2.4 |
+| Parse and check it | 1.2 | 6.9 | 74.6 |
+| Build the workspace | 0.17 | 1.1 | 12.5 |
+| Size | 0.23 MiB | 2.4 MiB | 24 MiB |
+| Peak memory of one save and one opening | 3 MiB | 16 MiB | 139 MiB |
+
+A sync asks the disk to empty its cache, which takes most of the time of a small save. Records are written one at a time. Building the whole file in memory first had raised the peak of 15 saves in a row from 131 to 716 MiB, because the allocator keeps large blocks.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example documents
+```
+
+### Reopening in the app
+
+Seven rounds each with folders of empty files, after the system had read them once. The window was active.
+
+| Files | First frame with everything in place | All files looked for | Longest gap between frames |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 8 ms | 42 ms | 8 ms, 48 ms in the first round |
+| 10,000 | 17–25 ms | 358–367 ms | 9 ms |
+| 99,800 | 100–125 ms | 3.5–4.6 s | 9–30 ms |
+
+The display refreshes every 8.3 ms, so the first column is that coarse. Files on a disk that sleeps or was not read before take longer to look for, but the arrangement does not wait for them.
+
+```sh
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml --features workloads
+VISUAL_MANAGER_REOPEN=1 native/target/release/visual-manager-native FOLDER
+```
+
+### Interrupted saves
+
+`core/tests/interruption.rs` kills a process with `SIGKILL` at 40 different moments while it saves and writes recovery copies. The file and the copy were whole every time. The test found that eight kills before the first write blocked saving to that name, which is fixed. A power failure was not tested.

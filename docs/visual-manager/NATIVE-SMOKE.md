@@ -45,9 +45,23 @@ native/target/release/visual-manager-native "$library"
 
 Remove the folder with `rm -rf "$(dirname "$library")"`.
 
+## Workspaces
+
+Use a copy of some images, because a few steps rename files. Save workspaces to another folder.
+
+1. Open the folder, move and resize some images, and press **Cmd+Z** and **Shift+Cmd+Z**. The title shows the edited marker, and undoing everything clears it.
+2. Press **Cmd+S** and choose a name. Quit, start the app with the path of the workspace, and compare: positions, overlap, zoom and place should be the same. Repeat with a window of another size.
+3. Quit, then rename one image in the Finder, delete another and add a third. Open the workspace. The renamed one is in its place, the deleted one says **missing**, and the new one covers nothing.
+4. Select the missing one and use **File → Locate Missing File…**.
+5. Edit, then try **Cmd+W**, **Cmd+Q**, **Cmd+N** and the red window control. Each should ask. Try all three answers, and cancel the save panel once.
+6. Edit, wait ten seconds, and end the process with `kill -9`. Start the app without a path. It should offer the work, marked as edited.
+7. Edit and log out of macOS. After logging in, the app should offer the work.
+8. Save a workspace of an external disk, disconnect it, and open the workspace. The images should say **disk not connected**. Connect the disk and press **Cmd+R**.
+9. Open a canvas of the Tauri app and compare. Its file should be unchanged.
+
 ## Evaluation with a real library
 
-Everything so far used generated images. This is the operator's check before VM-04. The app opens files read-only and writes nothing. Results stay on your machine: do not add names or screenshots of private photos to the repository.
+Everything so far used generated images. This is the operator's check. The app opens media read-only. Results stay on your machine: do not add names or screenshots of private photos to the repository.
 
 1. Open a folder you know with a few hundred photos, then your largest one. Note the number of files and how long the first screen takes.
 2. Scroll and zoom with the trackpad for a few minutes, as you would when choosing photos. Look for stutter, blank images that stay, and pictures that are too soft for their size.

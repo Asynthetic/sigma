@@ -18,7 +18,7 @@
 
 ## Native workspace
 
-`native/core` has no dependencies and no GPUI types. `native/src` turns its state into pixels and input into calls.
+`native/core` has no GPUI types and depends only on `serde` and `serde_json`. `native/src` turns its state into pixels and input into calls.
 
 | Module | Owns |
 | --- | --- |
@@ -31,12 +31,19 @@
 | `core/src/previews.rs` | Which previews to load, in what order and resolution, and which to keep |
 | `media/src/` | Reading, checking and decoding image files with ImageIO |
 | `core/src/density.rs` | What to draw individually and what to merge at a given zoom |
-| `core/src/workspace.rs` | Applying batches to the catalog and scene, and rejecting stale ones |
+| `core/src/workspace.rs` | Applying batches to the catalog and scene, rejecting stale ones, and turning the contents into a document and back |
+| `core/src/history.rs` | Undo and redo, and naming the contents to tell whether they are saved |
+| `core/src/document.rs` | The file format: reading, checking and writing it |
+| `core/src/store.rs` | Reading and atomically replacing workspace files |
+| `core/src/survey.rs` | What became of the files that a saved workspace knows |
+| `core/src/recovery.rs` | Copies of unsaved work for the time after a crash |
+| `core/src/legacy.rs` | Reading canvases of the Tauri app |
 | `src/desktop.rs` | Application start, actions, key bindings, menus and the window |
-| `src/view.rs` | The window's state: folder picker, ingestion timer, previews, toolbar and status |
+| `src/view.rs` | The window's state: ingestion timer, previews, toolbar and status |
+| `src/files.rs` | Opening, saving, leaving and recovering workspaces, and their questions |
 | `src/canvas.rs` | Painting the canvas and routing pointer input to the core |
 | `src/theme.rs` | Colors for light and dark appearance |
-| `src/workload.rs`, `src/browse.rs` | Frame and preview measurements, compiled only with the `workloads` feature |
+| `src/workload.rs`, `src/browse.rs`, `src/reopen.rs` | Frame, preview and reopening measurements, compiled only with the `workloads` feature |
 | `src/loader.rs` | Running preview jobs, limits, and turning pixels into GPUI images |
 | `src/trace.rs` | Opt-in main-thread timing for qualification runs |
 
@@ -96,7 +103,7 @@ The locator decides identity. A shared file key is reported and never merges ass
 | Non-UTF-8 names | Separate locators even when they display identically. Tested end to end on Linux, since macOS volumes reject such names. |
 | Rename known to the caller | `Catalog::relocate` keeps the asset and refuses a locator that another asset owns |
 
-A scan cannot tell a rename from a hard link, because the old name may still exist. Persistence and watching (VM-04 and later) can supply that evidence. The app does not call `relocate` yet.
+A scan cannot tell a rename from a hard link, because the old name may still exist. Opening a saved workspace supplies that evidence, as [described below](#finding-the-files-again).
 
 ### Workspace integration
 
@@ -254,6 +261,85 @@ JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientati
 | Six jobs | Eight were faster for a full overview, but leave little for the main thread and other apps |
 | Previews in memory only | A cache on disk needs a location, a size limit and cleanup. It belongs with VM-04. |
 | A separate media crate | The unsafe ImageIO calls stay in one small place that is tested without a window |
+
+## Workspace documents (VM-04)
+
+A workspace is one JSON file with the extension `.vmanager`, wherever the user saves it. It refers to media and never contains or changes it.
+
+### Format, version 1
+
+| Field | Content |
+| --- | --- |
+| `format`, `version` | `"visual-manager-workspace"` and `1`. A newer version is refused with a reason and never overwritten. |
+| `id`, `next_key`, `next_slot` | Random identity of the document, the next unused key, and the next layout slot for new files |
+| `paths` | `"unix"`. Names the rules that paths follow, so that another system can add its own. |
+| `root` | The folder that is shown: absolute, and relative to the document. `scan` says whether new files in it are added. |
+| `volumes` | Mount points that held the files, as evidence that a disk is absent |
+| `assets` | `id`, `path` (below the root, else absolute), and what identified the file: number, size, modification time. Also its size in pixels once known. A path that is not UTF-8 is `{"bytes": "hex"}`. |
+| `objects` | **Every** object from back to front: `id`, `asset`, `x`, `y`, `width`, `height`, `settled` |
+| `view` | World position in the middle of the window, and zoom |
+| `links` | Files that belong together, such as HEIC with MOV or RAW with JPEG, each member with a role. Reserved: nothing creates them yet, and a name alone never will. |
+
+- **Unknown fields** of the document, assets, objects and links are kept and written back. Those inside `root` and `view` are not.
+- **Limits:** 256 MiB and a million records. Every number, key and reference is checked before anything is shown.
+- **`st_dev` is not stored.** It changes when a disk is connected again.
+- **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know.
+
+### Rules
+
+| Rule | Reason |
+| --- | --- |
+| Keys belong to the document and are never reused | Session IDs depend on the order of discovery |
+| The view is a center and a zoom | It survives another window size |
+| `settled` bounds never change by themselves | Learning the size of an image must not undo a resize |
+| New files go to free slots after the survey, sorted by path | They never cover a restored object, and the result does not depend on the disk |
+| Finding files, learning sizes and moving the view are not edits | They come back by themselves. Anything else would ask to save after every look at a folder. |
+| Removing an object keeps its asset in the document | Otherwise the file would return as new |
+
+### Finding the files again
+
+If the document has moved, its media may have too. The folder relative to the document and the absolute one are both tried with up to 32 of the files, and the one with more hits wins.
+
+The folder is then read as usual. Files that did not turn up are looked at one by one. What was found arrives through the discovery queue, so the window stays usable.
+
+| Result | Condition |
+| --- | --- |
+| Renamed | The old path is gone, and exactly one new file has the same number, size and modification time. No other missing file may match it. |
+| Missing | The disk that held it is there and says that the file is not |
+| Disk not connected | A recorded or usual mount point (`/Volumes/…`, `/media/…`) is not a mount point now |
+| No permission, unreadable | Any other error, which says nothing about the file |
+
+An object whose file is absent keeps its place and says why. **Locate Missing File…** points it to another file. If other missing files have the same name and size in the same new folder, the app offers them and changes them only on agreement. Previews are read again when a path or file number has changed.
+
+### Saving
+
+1. Check that the target is a workspace, and the version that was opened or saved last.
+2. Write a temporary file beside it, lock it, and sync it.
+3. Check the target again, rename, and sync the folder.
+
+An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, the app says that a power failure could undo the save.
+
+Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved.
+
+### Recovery
+
+Five seconds after an edit that has no copy yet, the app writes one to `~/Library/Application Support/com.asynthetic.visual-manager.native/Recovery`, never during a gesture. It holds one copy per session, readable only by the user. Saving or discarding the work removes it.
+
+Each running app keeps a lock file open. A copy whose lock is free belongs to an app that crashed, and is offered at the next start without a path argument, or with **File → Recover Unsaved Work…**. A recovered workspace counts as edited, and only the user can save it over the original. The ten newest copies of the last 30 days are kept.
+
+macOS can end the app without asking, for example at logout. GPUI 0.3 cannot delay that, so the app writes a copy and offers it at the next start.
+
+### Undo
+
+A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplicating and removing can be undone, up to 1,000 steps or 64 MiB. Pointing an asset to another file cannot. Each step has a name, so undoing back to the saved contents clears the edited marker.
+
+### Known limits
+
+- Another disk that is mounted under the same name makes its files look missing.
+- A program that writes the workspace in the instant between the last check and the rename loses its version.
+- The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
+- Two windows of the app can open one workspace. The second to save is told that the file has changed.
+- The build is not an app bundle, so the Finder cannot open `.vmanager` files with it.
 
 ## GPUI selection and open questions
 
