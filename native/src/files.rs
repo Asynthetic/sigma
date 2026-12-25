@@ -1154,7 +1154,7 @@ mod tests {
         assert_eq!(remark(&view, cx), Some("missing"));
 
         fs::rename(away, at).unwrap();
-        cx.simulate_keystrokes("cmd-r");
+        cx.simulate_keystrokes("secondary-r");
         finish(&view, cx);
         settle(&view, cx);
         assert_eq!(remark(&view, cx), None);
