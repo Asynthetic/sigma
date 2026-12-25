@@ -10,6 +10,8 @@ mod files;
 mod find;
 #[cfg(target_os = "macos")]
 mod loader;
+#[cfg(target_os = "macos")]
+mod pictures;
 #[cfg(all(target_os = "macos", feature = "workloads"))]
 mod reopen;
 #[cfg(target_os = "macos")]

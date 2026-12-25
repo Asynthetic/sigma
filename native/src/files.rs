@@ -27,7 +27,7 @@ use visual_manager_core::{
     workspace::{Presence, Workspace},
 };
 
-use crate::view::WorkspaceView;
+use crate::{pictures, view::WorkspaceView};
 
 /// Unsaved work is copied this long after the first change that has no copy.
 pub const BACKUP_DELAY: Duration = Duration::from_secs(5);
@@ -212,7 +212,7 @@ impl Ready {
         let view = document.view;
         workspace.restore(document);
         let images = workspace.catalog().iter();
-        let images = images.filter(|(_, asset)| is_image(&asset.locator));
+        let images = images.filter(|(_, asset)| has_pictures(&asset.locator));
         Self {
             known: workspace.known(),
             images: images.map(|(id, _)| id).collect(),
@@ -226,8 +226,8 @@ impl Ready {
     }
 }
 
-pub fn is_image(locator: &Locator) -> bool {
-    visual_manager_media::supported(locator.as_path())
+pub fn has_pictures(locator: &Locator) -> bool {
+    pictures::supported(locator.as_path())
 }
 
 /// The name of a workspace without its extension.

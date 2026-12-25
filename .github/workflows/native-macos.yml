@@ -42,19 +42,24 @@ jobs:
         run: |
           cargo +"$NATIVE_RUST" fmt --manifest-path native/core/Cargo.toml -- --check
           cargo +"$NATIVE_RUST" fmt --manifest-path native/media/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/video/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/video/playback/Cargo.toml -- --check
           cargo +"$NATIVE_RUST" fmt --manifest-path native/Cargo.toml -- --check
 
       - name: Run Clippy
         run: |
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/core/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/media/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/video/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/video/playback/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets --features workloads -- -D warnings
 
-      - name: Test native core, media crate and GPUI target
+      - name: Test native core, media crates and GPUI target
         run: |
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/core/Cargo.toml
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/media/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/video/Cargo.toml
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/Cargo.toml
 
       - name: Typecheck macOS measurement harness

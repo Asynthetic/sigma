@@ -1,4 +1,4 @@
-//! Runs preview jobs with the media crate and the cache on disk, and prepares the
+//! Runs preview jobs and the cache on disk, and prepares the
 //! result for GPUI.
 
 use std::{
@@ -13,9 +13,10 @@ use image::{Frame, RgbaImage};
 use visual_manager_core::{
     cache::{self, Cache, LARGEST_SIDE, OVERVIEW_SIDE, Picture},
     identity::{AssetId, Fingerprint, Locator},
-    previews::{Failure, Job, JobId, Limits, Outcome, Source, TIERS, Work},
+    previews::{Failure, Job, JobId, Limits, Outcome, Work},
 };
-use visual_manager_media::{self as media, MediaError};
+
+use crate::pictures::{self, MediaError};
 
 const MIB: u64 = 1 << 20;
 
@@ -32,7 +33,7 @@ pub const LIMITS: Limits = Limits {
     patience: Duration::from_secs(3),
 };
 
-/// Raise this with any change to the pixels that the media crate makes from the
+/// Raise this with any change to the pixels that `pictures` makes from the
 /// same file, or to its estimates: decoder, color conversion, orientation. What
 /// was stored before is then decoded again.
 const REPRESENTATION: u32 = 2;
@@ -93,7 +94,7 @@ pub fn run(job: &Job, path: &Path, cache: &Cache) -> Outcome<Image> {
     let work = AssertUnwindSafe(|| match job.work {
         Work::Probe => probe(job, path, cache),
         Work::Load(side) => {
-            let fingerprint = media::fingerprint(path)?;
+            let fingerprint = pictures::fingerprint(path)?;
             proceed(job)?;
             let stored = cache.picture(path, fingerprint, side);
             Ok(stored.map_or(Outcome::Missing, |picture| decoded(picture, fingerprint)))
@@ -117,7 +118,7 @@ pub fn run(job: &Job, path: &Path, cache: &Cache) -> Outcome<Image> {
 /// Finds out as little as necessary about a file: that it is the same as before,
 /// or what an earlier session knew about it, or what its header says.
 fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
-    let fingerprint = media::fingerprint(path)?;
+    let fingerprint = pictures::fingerprint(path)?;
     if job.source.is_some_and(|s| s.fingerprint == fingerprint) {
         return Ok(Outcome::Unchanged);
     }
@@ -133,14 +134,14 @@ fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaE
             preview,
         });
     }
-    media::probe(path, &job.cancelled).map(|probe| Outcome::Probed(source(&probe)))
+    pictures::probe(path, OVERVIEW_SIDE, &job.cancelled).map(Outcome::Probed)
 }
 
 /// Decodes the file, at no less than what makes a complete overview entry.
 fn decode(job: &Job, path: &Path, side: u32, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
     let began = SystemTime::now();
     let decoded_side = side.max(OVERVIEW_SIDE);
-    let pixels = media::decode(path, decoded_side, &job.cancelled)?;
+    let pixels = pictures::decode(path, decoded_side, &job.cancelled)?;
     let fingerprint = pixels.fingerprint;
     let mut picture = Picture {
         width: pixels.width,
@@ -178,17 +179,6 @@ pub fn decoded(picture: Picture, fingerprint: Fingerprint) -> Outcome<Image> {
         fingerprint,
         bytes,
         preview: Arc::new(RenderImage::new([Frame::new(pixels)])),
-    }
-}
-
-fn source(probe: &media::Probe) -> Source {
-    // See `decode`.
-    let mib = |side: u32| media::working_bytes(probe, side.max(OVERVIEW_SIDE)).div_ceil(MIB);
-    Source {
-        width: probe.width,
-        height: probe.height,
-        fingerprint: probe.fingerprint,
-        decode_mib: TIERS.map(|side| mib(side).try_into().unwrap_or(u16::MAX)),
     }
 }
 
@@ -284,7 +274,7 @@ mod tests {
         let cache = session();
         let (work, first) = show(&path, &cache, 500.0);
         assert_eq!(work, [Work::Probe, Work::Decode(512)]);
-        let decoded = media::decode(&path, 512, &AtomicBool::new(false)).unwrap();
+        let decoded = pictures::decode(&path, 512, &AtomicBool::new(false)).unwrap();
         assert_eq!(bytes(&first), decoded.bgra);
         written(&cache, 2);
 
@@ -325,5 +315,19 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
         let (work, _) = show(&path, &cache, 30.0);
         assert_eq!(work, [Work::Probe, Work::Decode(32)]);
+    }
+
+    #[test]
+    fn a_video_shows_a_frame_and_one_without_pictures_says_so() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("video/tests/fixtures");
+        let cache = Cache::disabled();
+        let (work, frame) = show(&fixtures.join("h264.mp4"), &cache, 100.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(128)]);
+        assert!(bytes(&frame).chunks(4).any(|pixel| pixel[..3] != [0; 3]));
+
+        let sound = fixtures.join("sound-only.mp4");
+        assert!(pictures::supported(&sound));
+        let probed = pictures::probe(&sound, 1, &AtomicBool::new(false));
+        assert_eq!(probed, Err(MediaError::Unsupported));
     }
 }

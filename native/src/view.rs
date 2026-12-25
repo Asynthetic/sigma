@@ -311,7 +311,7 @@ impl WorkspaceView {
         let catalog = self.workspace.catalog();
         let image = |&id: &AssetId| {
             let asset = catalog.get(id);
-            asset.is_some_and(|asset| files::is_image(&asset.locator))
+            asset.is_some_and(|asset| files::has_pictures(&asset.locator))
         };
         self.images.extend(added.into_iter().filter(image));
     }
@@ -1576,7 +1576,7 @@ pub mod tests {
             };
             // Only files that could be probed take on their proportions.
             assert_eq!(of(0), (Some("no preview"), 100.));
-            assert_eq!(of(1), (Some("no preview"), 100.));
+            assert_eq!(of(1), (Some("damaged"), 100.));
             assert_eq!(of(2), (None, 178.));
             assert_eq!(of(3), (Some("damaged"), 178.));
         });

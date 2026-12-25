@@ -174,10 +174,6 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-shift-r", Reveal, None),
         KeyBinding::new("cmd-r", CheckFiles, None),
         KeyBinding::new("cmd-f", FindFile, None),
-        KeyBinding::new("enter", FindNext, Some(CONTEXT)),
-        KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),
-        KeyBinding::new("escape", StopFinding, Some(CONTEXT)),
-        KeyBinding::new("backspace", EraseLetter, Some(CONTEXT)),
         KeyBinding::new("left", SelectLeft, None),
         KeyBinding::new("right", SelectRight, None),
         KeyBinding::new("up", SelectUp, None),
@@ -191,5 +187,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-1", FitAll, None),
         KeyBinding::new("cmd-2", FitSelection, None),
         KeyBinding::new("cmd-shift-d", ToggleDiagnostics, None),
+        // The last one wins where several fit, so these stay at the end.
+        KeyBinding::new("enter", FindNext, Some(CONTEXT)),
+        KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),
+        KeyBinding::new("escape", StopFinding, Some(CONTEXT)),
+        KeyBinding::new("backspace", EraseLetter, Some(CONTEXT)),
     ]
 }

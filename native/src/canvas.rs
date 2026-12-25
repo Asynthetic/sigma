@@ -20,7 +20,7 @@ use visual_manager_core::{
     layout,
 };
 
-use crate::{loader::Image, theme::Theme, view::WorkspaceView};
+use crate::{loader::Image, pictures, theme::Theme, view::WorkspaceView};
 
 /// Objects drawn individually in one frame. See the measurements in
 /// `docs/visual-manager/BENCHMARKS.md` before raising it.
@@ -34,6 +34,9 @@ const MIN_TEXT_WIDTH: f64 = 40.0;
 const MAX_LABELS: usize = 1_000;
 const CAPTION_GAP: f64 = 4.0;
 const HANDLE: f64 = 7.0;
+/// Pictures of videos below this width have no mark.
+const MIN_BADGE_WIDTH: f64 = 40.0;
+const BADGE_GAP: f64 = 4.0;
 /// Lines that one notch of a mouse wheel stands for.
 const WHEEL_LINE: Pixels = px(18.0);
 
@@ -230,8 +233,9 @@ fn paint_text(
             true => (hidden(label), hidden(caption)),
             false => (true, true),
         };
+        let above_badge = hidden(badge_area(drawn.bounds));
         above.push(drawn.bounds);
-        if label_hidden && caption_hidden {
+        if label_hidden && caption_hidden && above_badge {
             continue;
         }
         let Some(locator) = view.locator(drawn.id) else {
@@ -280,7 +284,50 @@ fn paint_text(
             let name = locator.display_name().into_owned();
             line(name.into(), color, below, window);
         }
+        // A frame of a video looks like any photo.
+        if picture.is_some()
+            && drawn.bounds.width >= MIN_BADGE_WIDTH
+            && !above_badge
+            && pictures::is_video(locator.as_path())
+        {
+            paint_badge(area, &run("▶", gpui::white()), window, cx);
+        }
     }
+}
+
+/// The lower left corner of an object.
+fn badge_area(bounds: Rect) -> Rect {
+    let side = CAPTION_LINE_HEIGHT;
+    Rect::new(
+        bounds.origin.x + BADGE_GAP,
+        bounds.bottom() - side - BADGE_GAP,
+        side,
+        side,
+    )
+}
+
+fn paint_badge(object: Bounds<Pixels>, run: &TextRun, window: &mut Window, cx: &mut App) {
+    let side = CAPTION_LINE;
+    let gap = px(BADGE_GAP as f32);
+    let origin = point(object.origin.x + gap, object.bottom() - side - gap);
+    let mut back = fill(
+        Bounds::new(origin, size(side, side)),
+        gpui::black().opacity(0.6),
+    );
+    back.corner_radii = px(3.0).into();
+    window.paint_quad(back);
+    let text = window.text_system().clone();
+    let mark = text.shape_line("▶".into(), px(9.0), std::slice::from_ref(run), None);
+    let left = origin.x + (side - mark.width()) / 2.0;
+    // Glyphs that cannot be rasterized are skipped; nothing to recover.
+    let _ = mark.paint(
+        point(left, origin.y),
+        side,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// Screen areas of the file type in the middle of an object and of its caption.
