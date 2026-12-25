@@ -118,8 +118,12 @@ fn assets(count: usize) -> Vec<AssetId> {
     let mut catalog = Catalog::default();
     let mut add = |index| {
         let locator = Locator::new(format!("/{index}").into());
-        let file_key = None;
-        match catalog.observe(Observation { locator, file_key }) {
+        let observation = Observation {
+            locator,
+            file_key: None,
+            revision: None,
+        };
+        match catalog.observe(observation) {
             Reconciled::New { id, .. } => id,
             _ => unreachable!("every path is different"),
         }

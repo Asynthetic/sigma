@@ -104,7 +104,8 @@ fn ingest_paced(discovery: &mut Discovery, root: &Path) -> Paced {
     let mut workspace = Workspace::default();
     let (mut ticks, mut queries, mut deliveries) = (Vec::new(), Vec::new(), Vec::new());
     let start = Instant::now();
-    workspace.begin(discovery.start(root.into(), LIMITS).expect("reader thread"));
+    let generation = discovery.start(root.into(), LIMITS).expect("reader thread");
+    workspace.begin(generation, root.into());
     let mut running = true;
     while running {
         thread::sleep(TICK);

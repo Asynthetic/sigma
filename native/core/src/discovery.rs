@@ -23,7 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::identity::{FileKey, Locator, Observation};
+use crate::{
+    identity::{FileKey, Locator, Observation, Revision},
+    survey::{self, Finding, Known},
+};
 
 /// Most observations in one batch.
 pub const BATCH_SIZE: usize = 256;
@@ -87,6 +90,10 @@ pub struct Batch {
     /// breadth-first traversal and the filesystem's own enumeration order.
     pub observations: Vec<Observation>,
     pub progress: Progress,
+    /// What became of the files that [`Discovery::survey`] was asked about.
+    pub findings: Vec<Finding>,
+    /// Mount points of the disks in use, on the last batch of a survey.
+    pub volumes: Vec<PathBuf>,
     /// When the reader handed the batch over, before any wait for queue space.
     pub flushed_at: Instant,
     /// Present on the last batch only.
@@ -102,9 +109,18 @@ pub enum Poll {
     Idle,
 }
 
+/// The files that a restored workspace asks about.
+struct Questions {
+    known: Vec<Known>,
+    /// Where the disks that held them were mounted.
+    volumes: Vec<PathBuf>,
+}
+
 struct Request {
     generation: Generation,
-    root: PathBuf,
+    /// The folder to read. Only a survey can do without one.
+    root: Option<PathBuf>,
+    questions: Option<Questions>,
     limits: Limits,
     cancelled: Arc<AtomicBool>,
     batches: SyncSender<Batch>,
@@ -112,14 +128,23 @@ struct Request {
 
 impl Request {
     fn run(self) {
-        traverse(
-            self.generation,
-            &self.root,
-            self.limits,
-            || self.cancelled.load(Ordering::Relaxed),
-            // Fails once the owner has dropped its receiver.
-            |batch| self.batches.send(batch).is_ok(),
-        );
+        let is_cancelled = || self.cancelled.load(Ordering::Relaxed);
+        // Fails once the owner has dropped its receiver.
+        let send = |batch| self.batches.send(batch).is_ok();
+        match (self.questions, self.root) {
+            (None, Some(root)) => {
+                traverse(self.generation, &root, self.limits, is_cancelled, send);
+            }
+            (None, None) => {}
+            (Some(questions), root) => answer(
+                self.generation,
+                root.as_deref(),
+                self.limits,
+                questions,
+                is_cancelled,
+                send,
+            ),
+        }
     }
 }
 
@@ -183,6 +208,29 @@ impl Discovery {
     /// occupied, the request waits and [`Discovery::poll`] reports `Pending`.
     /// Fails only if the system cannot create a first reader thread.
     pub fn start(&mut self, root: PathBuf, limits: Limits) -> io::Result<Generation> {
+        self.request(Some(root), None, limits)
+    }
+
+    /// Like [`Discovery::start`], but for a workspace that was saved. Batches
+    /// report only progress until the folder has been read. Then they say what
+    /// became of each known file and list the new ones, sorted by path. Without
+    /// a `root`, only the known files are looked at.
+    pub fn survey(
+        &mut self,
+        root: Option<PathBuf>,
+        limits: Limits,
+        known: Vec<Known>,
+        volumes: Vec<PathBuf>,
+    ) -> io::Result<Generation> {
+        self.request(root, Some(Questions { known, volumes }), limits)
+    }
+
+    fn request(
+        &mut self,
+        root: Option<PathBuf>,
+        questions: Option<Questions>,
+        limits: Limits,
+    ) -> io::Result<Generation> {
         self.stop();
         self.last.0 += 1;
         let generation = self.last;
@@ -205,6 +253,7 @@ impl Discovery {
         slot.waiting = Some(Request {
             generation,
             root,
+            questions,
             limits,
             cancelled: cancelled.clone(),
             batches: sender,
@@ -244,6 +293,8 @@ impl Discovery {
                 generation: active.generation,
                 observations: Vec::new(),
                 progress: Progress::default(),
+                findings: Vec::new(),
+                volumes: Vec::new(),
                 flushed_at: Instant::now(),
                 end: Some(ScanEnd::Interrupted),
             },
@@ -303,6 +354,8 @@ impl<E: FnMut(Batch) -> bool> Batcher<E> {
             generation: self.generation,
             observations,
             progress: progress.clone(),
+            findings: Vec::new(),
+            volumes: Vec::new(),
             flushed_at: Instant::now(),
             end,
         });
@@ -360,10 +413,10 @@ fn traverse(
             match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
                 Ok((entry, kind)) if kind.is_file() => {
                     progress.files += 1;
-                    batcher.observations.push(Observation {
-                        locator: Locator::new(entry.path()),
-                        file_key: file_key(&entry),
-                    });
+                    let metadata = entry.metadata().ok();
+                    batcher
+                        .observations
+                        .push(observation(entry.path(), metadata.as_ref()));
                 }
                 Ok((_, kind)) if kind.is_symlink() => progress.skipped_links += 1,
                 Ok((_, kind)) if kind.is_dir() && depth == limits.max_depth => {
@@ -381,6 +434,67 @@ fn traverse(
         }
     }
     batcher.flush(&progress, Some(ScanEnd::Exhausted));
+}
+
+/// Reads the folder, then reports on the known files and what is new.
+fn answer(
+    generation: Generation,
+    root: Option<&Path>,
+    limits: Limits,
+    questions: Questions,
+    is_cancelled: impl Fn() -> bool,
+    mut send: impl FnMut(Batch) -> bool,
+) {
+    let Questions { known, mut volumes } = questions;
+    let mut observed = Vec::new();
+    let mut last = None;
+    let collect = |mut batch: Batch| {
+        observed.append(&mut batch.observations);
+        if batch.end.is_some() {
+            last = Some(batch);
+            return true;
+        }
+        send(batch)
+    };
+    if let Some(root) = root {
+        traverse(generation, root, limits, &is_cancelled, collect);
+        if last.is_none() {
+            return;
+        }
+    }
+    let (progress, end) = match last {
+        Some(batch) => (batch.progress, batch.end),
+        None => (Progress::default(), Some(ScanEnd::Exhausted)),
+    };
+    let Some((findings, new)) = survey::compare(known, observed, &mut volumes, is_cancelled) else {
+        return;
+    };
+    let mut batch = |findings, observations, volumes, end| {
+        send(Batch {
+            generation,
+            observations,
+            progress: progress.clone(),
+            findings,
+            volumes,
+            flushed_at: Instant::now(),
+            end,
+        })
+    };
+    let (mut findings, mut new) = (findings.into_iter(), new.into_iter());
+    // Known files come first, so that new ones are placed around all of them.
+    while findings.len() > 0 {
+        let some = findings.by_ref().take(BATCH_SIZE).collect();
+        if !batch(some, Vec::new(), Vec::new(), None) {
+            return;
+        }
+    }
+    while new.len() > 0 {
+        let some = new.by_ref().take(BATCH_SIZE).collect();
+        if !batch(Vec::new(), some, Vec::new(), None) {
+            return;
+        }
+    }
+    batch(Vec::new(), Vec::new(), volumes, end);
 }
 
 /// Opens a directory unless its final component is a symlink. The check and the
@@ -402,19 +516,45 @@ fn open_directory(path: &Path) -> io::Result<fs::ReadDir> {
     fs::read_dir(path)
 }
 
-/// Missing metadata leaves the observation usable without a key.
+/// Missing metadata leaves the observation usable.
 #[cfg(unix)]
-fn file_key(entry: &fs::DirEntry) -> Option<FileKey> {
+pub(crate) fn observation(path: PathBuf, metadata: Option<&fs::Metadata>) -> Observation {
     use std::os::unix::fs::MetadataExt;
-    entry.metadata().ok().map(|metadata| FileKey {
-        volume: metadata.dev(),
-        file: metadata.ino(),
-    })
+    Observation {
+        locator: Locator::new(path),
+        file_key: metadata.map(|metadata| FileKey {
+            volume: metadata.dev(),
+            file: metadata.ino(),
+        }),
+        revision: metadata.map(|metadata| Revision {
+            file: Some(metadata.ino()),
+            size: metadata.size(),
+            modified_ns: metadata
+                .mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(metadata.mtime_nsec()),
+        }),
+    }
 }
 
 #[cfg(not(unix))]
-fn file_key(_: &fs::DirEntry) -> Option<FileKey> {
-    None
+pub(crate) fn observation(path: PathBuf, metadata: Option<&fs::Metadata>) -> Observation {
+    let modified_ns = |metadata: &fs::Metadata| {
+        let modified = metadata.modified().ok()?;
+        let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        since.as_nanos().try_into().ok()
+    };
+    Observation {
+        locator: Locator::new(path),
+        file_key: None,
+        revision: metadata.and_then(|metadata| {
+            Some(Revision {
+                file: None,
+                size: metadata.len(),
+                modified_ns: modified_ns(metadata)?,
+            })
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -456,7 +596,7 @@ mod tests {
         static RELEASED: AtomicBool = AtomicBool::new(false);
         // Ignores cancellation until released, like a blocked system call.
         fn stall(request: Request) {
-            if request.root == Path::new("stuck") {
+            if request.root.as_deref() == Some(Path::new("stuck")) {
                 STUCK.fetch_add(1, Ordering::SeqCst);
                 wait_until(|| RELEASED.load(Ordering::SeqCst));
             }
@@ -507,7 +647,7 @@ mod tests {
             let mut delivered = false;
             traverse(
                 request.generation,
-                &request.root,
+                request.root.as_deref().unwrap(),
                 request.limits,
                 || false,
                 |mut batch| {
@@ -561,7 +701,8 @@ mod tests {
     #[test]
     fn panicking_traversals_are_interrupted_and_do_not_use_up_the_readers() {
         fn fail(request: Request) {
-            assert!(request.root != Path::new("panic"), "expected by this test");
+            let root = request.root.as_deref();
+            assert!(root != Some(Path::new("panic")), "expected by this test");
             request.run();
         }
         let mut discovery = Discovery::with_runner(fail);

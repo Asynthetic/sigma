@@ -951,6 +951,7 @@ mod tests {
             match catalog.observe(Observation {
                 locator,
                 file_key: None,
+                revision: None,
             }) {
                 Reconciled::New { id, .. } => id,
                 other => panic!("{other:?}"),

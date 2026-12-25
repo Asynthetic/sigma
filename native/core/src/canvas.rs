@@ -131,6 +131,17 @@ enum Gesture {
     },
 }
 
+/// What a finished gesture changed, for undoing it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Edit {
+    /// Bounds before and after, in order of ID.
+    pub bounds: Vec<(ObjectId, Rect, Rect)>,
+    /// [`Scene::raised`] before and after, if the paint order changed.
+    pub raised: Option<(Vec<ObjectId>, Vec<ObjectId>)>,
+    /// The user chose the sizes and not only the positions.
+    pub resized: bool,
+}
+
 /// The camera, the selection and the gesture in progress. Methods that can edit
 /// or inspect objects take the [`Scene`] they belong to.
 #[derive(Debug, Default)]
@@ -140,6 +151,10 @@ pub struct Canvas {
     selection: Selection,
     gesture: Gesture,
     pointer: Point,
+    /// Finished gestures that [`Canvas::take_edits`] has not reported yet.
+    edits: Vec<Edit>,
+    /// The center and zoom to show as soon as the size of the canvas is known.
+    pending: Option<(Point, f64)>,
 }
 
 impl Canvas {
@@ -176,6 +191,44 @@ impl Canvas {
     /// The top-left corner of the contents stays where it is.
     pub fn set_viewport(&mut self, viewport: Size) {
         self.viewport = viewport;
+        if viewport.width > 0.0
+            && viewport.height > 0.0
+            && let Some((center, zoom)) = self.pending.take()
+        {
+            self.look_at(center, zoom);
+        }
+    }
+
+    /// The world position in the middle of the canvas. With the zoom, it
+    /// describes the view for a window of any size.
+    pub fn looks_at(&self) -> (Point, f64) {
+        let current = (self.camera.to_world(self.center()), self.camera.zoom());
+        self.pending.unwrap_or(current)
+    }
+
+    /// Shows a world position in the middle, whatever the size of the canvas.
+    pub fn look_at(&mut self, center: Point, zoom: f64) {
+        if self.viewport.width <= 0.0 || self.viewport.height <= 0.0 {
+            self.pending = Some((center, zoom));
+            return;
+        }
+        self.camera.set_zoom_at(Point::default(), zoom);
+        self.camera.hold(center, self.center());
+    }
+
+    /// Takes what finished gestures have changed since the last call.
+    pub fn take_edits(&mut self) -> Vec<Edit> {
+        std::mem::take(&mut self.edits)
+    }
+
+    /// Forgets selected objects that no longer exist.
+    pub fn prune<T>(&mut self, scene: &Scene<T>) {
+        let ids = self.selection.ids().iter().copied();
+        self.selection = ids.filter(|&id| scene.get(id).is_some()).collect();
+    }
+
+    pub fn select(&mut self, selection: Selection) {
+        self.selection = selection;
     }
 
     pub fn press<T>(&mut self, scene: &Scene<T>, at: Point, press: Press) {
@@ -183,7 +236,7 @@ impl Canvas {
             return;
         }
         // A press during a gesture means its release was never delivered.
-        self.release();
+        self.release(scene);
         self.pointer = at;
         let from = self.camera.to_world(at);
         if press.pan {
@@ -224,19 +277,44 @@ impl Canvas {
     }
 
     /// Ends the gesture and keeps its result.
-    pub fn release(&mut self) {
-        if let Gesture::Pressed {
-            target: Target::Object(id),
-            extend,
-            ..
-        } = std::mem::take(&mut self.gesture)
-        {
-            // It was a click, which can narrow a selection that a drag would move.
-            if extend {
-                self.selection.toggle(id);
-            } else {
-                self.selection = Selection::from_iter([id]);
+    pub fn release<T>(&mut self, scene: &Scene<T>) {
+        let (originals, before, resized) = match std::mem::take(&mut self.gesture) {
+            Gesture::Pressed {
+                target: Target::Object(id),
+                extend,
+                ..
+            } => {
+                // It was a click, which can narrow a selection that a drag would
+                // move.
+                if extend {
+                    self.selection.toggle(id);
+                } else {
+                    self.selection = Selection::from_iter([id]);
+                }
+                return;
             }
+            Gesture::Moving {
+                originals, raised, ..
+            } => (originals, Some(raised), false),
+            Gesture::Resizing { originals, .. } => (originals, None, true),
+            Gesture::Idle
+            | Gesture::Panning { .. }
+            | Gesture::Pressed { .. }
+            | Gesture::Selecting { .. } => return,
+        };
+        let changed = originals.into_iter().filter_map(|(id, original)| {
+            let bounds = scene.get(id)?.bounds;
+            (bounds != original).then_some((id, original, bounds))
+        });
+        let edit = Edit {
+            bounds: changed.collect(),
+            raised: before
+                .filter(|before| before != scene.raised())
+                .map(|before| (before, scene.raised().to_vec())),
+            resized,
+        };
+        if !edit.bounds.is_empty() || edit.raised.is_some() {
+            self.edits.push(edit);
         }
     }
 
@@ -299,7 +377,7 @@ impl Canvas {
 
     /// Ends the gesture in progress and selects everything.
     pub fn select_all<T>(&mut self, scene: &Scene<T>) {
-        self.release();
+        self.release(scene);
         self.selection = scene.objects().iter().map(|object| object.id).collect();
     }
 
@@ -560,7 +638,7 @@ mod tests {
 
     fn click(canvas: &mut Canvas, scene: &Scene<()>, point: Point, press: Press) {
         canvas.press(scene, point, press);
-        canvas.release();
+        canvas.release(scene);
     }
 
     fn drag(canvas: &mut Canvas, scene: &mut Scene<()>, from: Point, to: Point, press: Press) {
@@ -598,7 +676,7 @@ mod tests {
         let before = bounds(&scene);
         canvas.press(&scene, at(10., 10.), ONLY);
         canvas.drag(&mut scene, at(12., 11.));
-        canvas.release();
+        canvas.release(&scene);
         assert_eq!(bounds(&scene), before);
         assert_eq!(canvas.selection().ids(), [a]);
     }
@@ -616,7 +694,7 @@ mod tests {
         // Scrolling and zooming while dragging keep it under the pointer.
         canvas.pan(&mut scene, at(-50., 10.));
         canvas.zoom_at(&mut scene, at(300., 80.), 0.5);
-        canvas.release();
+        canvas.release(&scene);
         let grabbed = canvas
             .camera()
             .to_screen(scene.get(b).unwrap().bounds.origin);
@@ -629,11 +707,11 @@ mod tests {
         let (mut canvas, mut scene, [a, b, c]) = row();
         click(&mut canvas, &scene, at(10., 10.), ONLY);
         drag(&mut canvas, &mut scene, at(130., 10.), at(130., 100.), ADD);
-        canvas.release();
+        canvas.release(&scene);
         assert_eq!(canvas.selection().ids(), [a, b]);
         assert_eq!(scene.get(a).unwrap().bounds.origin, at(0., 90.));
         drag(&mut canvas, &mut scene, at(250., 10.), at(250., 20.), ONLY);
-        canvas.release();
+        canvas.release(&scene);
         assert_eq!(canvas.selection().ids(), [c]);
     }
 
@@ -649,7 +727,7 @@ mod tests {
         canvas.drag(&mut scene, at(95., 60.));
         assert!(canvas.selection().ids().is_empty(), "shrinking deselects");
         canvas.drag(&mut scene, at(130., 40.));
-        canvas.release();
+        canvas.release(&scene);
         assert_eq!(canvas.selection_rectangle(), None);
 
         drag(&mut canvas, &mut scene, at(130., 80.), at(300., 40.), ADD);
@@ -703,7 +781,7 @@ mod tests {
         assert_eq!(canvas.selection().ids(), [a]);
         // The button is still down, but the gesture is over.
         canvas.drag(&mut scene, at(300., 300.));
-        canvas.release();
+        canvas.release(&scene);
         assert_eq!(bounds(&scene), before);
         canvas.cancel(&mut scene);
         assert!(canvas.selection().ids().is_empty());
@@ -714,7 +792,7 @@ mod tests {
         let (mut canvas, mut scene, [a, b, _]) = row();
         drag(&mut canvas, &mut scene, at(10., 10.), at(10., 110.), ONLY);
         canvas.press(&scene, at(130., 10.), ONLY);
-        canvas.release();
+        canvas.release(&scene);
         assert_eq!(scene.get(a).unwrap().bounds.origin, at(0., 100.));
         assert_eq!(canvas.selection().ids(), [b]);
     }
@@ -845,7 +923,7 @@ mod tests {
                 let point = at(random(900) as f64 - 50., random(700) as f64 - 50.);
                 match random(14) {
                     0..3 => {
-                        canvas.release();
+                        canvas.release(&scene);
                         settled = state_of(&canvas, &scene);
                         canvas.press(
                             &scene,
@@ -858,7 +936,7 @@ mod tests {
                     }
                     3..8 => canvas.drag(&mut scene, point),
                     8 => {
-                        canvas.release();
+                        canvas.release(&scene);
                         settled = state_of(&canvas, &scene);
                     }
                     9 => {

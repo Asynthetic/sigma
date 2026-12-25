@@ -40,6 +40,16 @@ pub fn slot(index: usize) -> Rect {
     )
 }
 
+/// A slot from which on none touches `extent`, unless it is so large that
+/// objects placed there would hardly be found.
+pub fn first_slot_beyond(extent: Rect) -> Option<usize> {
+    const MOST_PAGES: f64 = 10_000.0;
+    let pages = (extent.right() / PAGE_X).max(extent.bottom() / PAGE_Y);
+    let ring = pages.ceil().max(0.0);
+    // The slots of a ring lie to the right of or below all earlier rings.
+    (ring <= MOST_PAGES).then(|| (ring as usize).pow(2) * COLUMNS * ROWS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +71,20 @@ mod tests {
         }
         let used = 100_000. * PITCH_X * PITCH_Y;
         assert!(extent.width * extent.height < used * 1.2);
+    }
+
+    #[test]
+    fn slots_beyond_an_extent_do_not_touch_it() {
+        for extent in [
+            Rect::new(0., 0., 10., 10.),
+            Rect::new(-500., 100., 9000., 3000.),
+            Rect::new(5000., 70_000., 1., 1.),
+            Rect::new(-9000., -9000., 10., 10.),
+        ] {
+            let first = first_slot_beyond(extent).unwrap();
+            assert!((first..first + 5000).all(|index| !slot(index).intersects(extent)));
+        }
+        assert_eq!(first_slot_beyond(Rect::new(0., 0., 1e12, 1.)), None);
     }
 
     #[test]
