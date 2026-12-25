@@ -34,7 +34,9 @@ use std::{
 
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
-use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
+use objc2_core_video::{
+    CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+};
 
 use crate::{
     MediaError, Probe,
@@ -63,18 +65,28 @@ const CLOSED: u64 = u64::MAX;
 pub struct Options {
     /// Longest side of a surface in pixels. Never enlarged.
     pub max_pixel: u32,
-    /// Hand out the decoder's surfaces without converting colors, size or rotation.
-    /// Only for measurements: most videos look wrong.
-    pub unconverted: bool,
+    pub output: Output,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
             max_pixel: u32::MAX,
-            unconverted: false,
+            output: Output::Surface,
         }
     }
+}
+
+/// The two alternatives exist to be measured against the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// What [`Picture`] describes.
+    Surface,
+    /// The decoder's surfaces as they are, apart from the range. Colors, size and
+    /// rotation are not converted, so most videos look wrong.
+    Unconverted,
+    /// Tight sRGB pixels for a copy by the CPU, in a BGRA surface.
+    Bgra,
 }
 
 /// A frame to show: 4:2:0 in two planes of 8 bits in full range, with the BT.601
@@ -353,14 +365,19 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
         let probe = source.probe(fingerprint);
         Ok((source, probe))
     })?;
-    let layout = match options.unconverted {
-        true => Layout::FullRange,
-        false => Layout::Native,
+    let layout = match options.output {
+        Output::Unconverted => Layout::FullRange,
+        Output::Surface | Output::Bgra => Layout::Native,
     };
     let decoder = Decoder::new(&source.format, probe.color.full_range, layout)?;
-    let finisher = match options.unconverted {
-        true => None,
-        false => Some(Finisher::new(&probe, options.max_pixel)?),
+    let format = match options.output {
+        Output::Unconverted => None,
+        Output::Surface => Some(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        Output::Bgra => Some(kCVPixelFormatType_32BGRA),
+    };
+    let finisher = match format {
+        None => None,
+        Some(format) => Some(Finisher::new(&probe, options.max_pixel, format)?),
     };
     {
         let mut state = shared.lock();
@@ -570,8 +587,7 @@ struct Finisher {
 }
 
 impl Finisher {
-    fn new(probe: &Probe, max_pixel: u32) -> Result<Self, MediaError> {
-        const FORMAT: u32 = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    fn new(probe: &Probe, max_pixel: u32, format: u32) -> Result<Self, MediaError> {
         let (width, height) = fit(probe.width, probe.height, max_pixel);
         // Two by two pixels share their color.
         let even = |side: u32| side.next_multiple_of(2);
@@ -580,14 +596,14 @@ impl Finisher {
             0 => None,
             rotation => {
                 let (width, height) = turned((width, height), rotation);
-                let scratch = Pool::new(width, height, FORMAT)?.take(1)?;
+                let scratch = Pool::new(width, height, format)?.take(1)?;
                 let scratch = scratch.ok_or(MediaError::TooLarge)?;
                 Some((Turner::new(rotation)?, scratch))
             }
         };
         Ok(Self {
             converter: Converter::new(probe.color)?,
-            pool: Pool::new(width, height, FORMAT)?,
+            pool: Pool::new(width, height, format)?,
             turn,
         })
     }

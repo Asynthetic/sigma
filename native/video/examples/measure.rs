@@ -68,7 +68,9 @@ fn main() {
             let mean = |channel| {
                 let sum: u64 = poster
                     .bgra
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| u64::from(pixel[channel]))
                     .sum();
                 sum as f64 / count

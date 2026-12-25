@@ -164,7 +164,6 @@ impl Movie {
 unsafe fn edit(track: &AVAssetTrack) -> (i64, Option<i64>) {
     // SAFETY: the track is valid.
     unsafe {
-        #[expect(deprecated, reason = "its replacement is asynchronous")]
         let segments = track.segments();
         let segment = segments
             .to_vec()

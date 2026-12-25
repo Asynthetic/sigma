@@ -232,11 +232,13 @@ impl Pool {
                 Some(attributes.as_opaque()),
                 NonNull::from(&mut buffer),
             );
-            match (NonNull::new(buffer), status) {
-                (Some(buffer), 0) => Ok(Some(CFRetained::from_raw(buffer))),
-                (_, kCVReturnWouldExceedAllocationThreshold) => Ok(None),
-                _ => Err(MediaError::TooLarge),
+            if status == kCVReturnWouldExceedAllocationThreshold {
+                return Ok(None);
             }
+            NonNull::new(buffer)
+                .filter(|_| status == 0)
+                .map(|buffer| Some(CFRetained::from_raw(buffer)))
+                .ok_or(MediaError::TooLarge)
         }
     }
 }
