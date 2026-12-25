@@ -14,7 +14,7 @@ use objc2_foundation::{NSCopying, NSDictionary, NSNumber, NSURL};
 
 use crate::{
     MediaError,
-    source::{Sample, Stop, turned},
+    source::{Sample, Stop},
 };
 
 /// Samples passed on the way back to a keyframe. Encoders place one at least
@@ -23,13 +23,16 @@ const MAX_STEPS: usize = 100_000;
 
 pub struct Movie {
     pub format: CFRetained<CMFormatDescription>,
-    /// Upright, with square pixels.
-    pub display: (u32, u32),
+    /// Before rotation, with square pixels, as the file claims.
+    pub natural: (u32, u32),
     pub rotation: u16,
     pub duration: Option<Duration>,
     pub frame_rate: Option<f64>,
-    /// Frames from here on are cut off by an edit.
+    /// Where the edit starts and ends. Frames from the end on are cut off.
+    pub start_ns: i64,
     pub end_ns: Option<i64>,
+    /// The time of the frame that is visible at the start, which can be earlier.
+    pub first_ns: i64,
     /// Added to the time of a sample to get the time at which it is shown.
     offset_ns: i64,
     track: Retained<AVAssetTrack>,
@@ -80,18 +83,26 @@ impl Movie {
                 None,
             );
             let duration = track.timeRange().duration;
-            let (offset_ns, end_ns) = edit(&track);
+            let (offset_ns, start_ns, end_ns) = edit(&track);
+            // The cursor is at the last frame up to that time, or at the first one.
+            let time = CMTime::new(start_ns.saturating_sub(offset_ns), 1_000_000_000);
+            let first_ns = track
+                .makeSampleCursorWithPresentationTimeStamp(time)
+                .and_then(|cursor| nanoseconds(cursor.presentationTimeStamp()))
+                .map_or(start_ns, |ns| ns.saturating_add(offset_ns).min(start_ns));
             let rate = f64::from(track.nominalFrameRate());
             Ok(Self {
                 format,
-                display: turned((side(size.width), side(size.height)), rotation),
+                natural: (side(size.width), side(size.height)),
                 rotation,
                 duration: nanoseconds(duration)
                     .and_then(|ns| u64::try_from(ns).ok())
                     .filter(|ns| *ns > 0)
                     .map(Duration::from_nanos),
                 frame_rate: (rate.is_finite() && rate > 0.0).then_some(rate),
+                start_ns,
                 end_ns,
+                first_ns,
                 offset_ns,
                 cursor: track.makeSampleCursorAtFirstSampleInDecodeOrder(),
                 track,
@@ -159,12 +170,13 @@ impl Movie {
     }
 }
 
-/// The shift from sample times to playback times and the end of the first edit.
+/// The shift from sample times to playback times, and the start and end of the
+/// first edit.
 ///
 /// Nearly every file has one: encoders that reorder frames start at a later time
 /// and shift it back, and trimming a clip only moves its edges. Further edits,
 /// as in a slow-motion clip, are not followed.
-unsafe fn edit(track: &AVAssetTrack) -> (i64, Option<i64>) {
+unsafe fn edit(track: &AVAssetTrack) -> (i64, i64, Option<i64>) {
     // SAFETY: the track is valid.
     unsafe {
         let segments = track.segments();
@@ -173,7 +185,7 @@ unsafe fn edit(track: &AVAssetTrack) -> (i64, Option<i64>) {
             .into_iter()
             .find(|segment| !segment.isEmpty());
         let Some(mapping) = segment.map(|segment| segment.timeMapping()) else {
-            return (0, None);
+            return (0, 0, None);
         };
         let (media, shown) = (nanoseconds(mapping.source.start), mapping.target);
         let start = nanoseconds(shown.start);
@@ -183,7 +195,7 @@ unsafe fn edit(track: &AVAssetTrack) -> (i64, Option<i64>) {
         let end = start
             .zip(nanoseconds(shown.duration))
             .and_then(|(start, length)| start.checked_add(length));
-        (offset.unwrap_or(0), end)
+        (offset.unwrap_or(0), start.unwrap_or(0), end)
     }
 }
 

@@ -124,7 +124,8 @@ fn a_poster_is_upright() {
 
 #[test]
 fn wide_pixels_become_square() {
-    for name in ["untagged-wide.mp4", "untagged-wide.mkv"] {
+    // In the last one only the stream says so, and the container says nothing.
+    for name in ["untagged-wide.mp4", "untagged-wide.mkv", "stream-wide.mkv"] {
         let probe = probe(name).unwrap();
         assert_eq!((probe.width, probe.height), (512, 288), "{name}");
         assert_eq!((probe.coded_width, probe.coded_height), (352, 288));
@@ -159,6 +160,93 @@ fn posters_look_like_those_of_avfoundation() {
         let matroska = poster(&fixture(&format!("{name}.mkv")), 4000).unwrap();
         assert_close(&matroska, movie.quarters(), 1, name);
     }
+}
+
+#[test]
+fn a_poster_never_shows_what_was_cut_away() {
+    // The bright bars before the cut would win against a black clip.
+    for name in ["cut-bars.mp4", "cut-to-black.mp4", "hold-part.mp4"] {
+        let expected = reference(&fixture(name)).quarters();
+        assert_close(&poster(&fixture(name), 4000).unwrap(), expected, 3, name);
+    }
+    // All of this clip is one frame, which begins before the cut.
+    let red = [RED; 4];
+    let picture = poster(&fixture("hold-still.mp4"), 4000).unwrap();
+    assert_close(&picture, red, 5, "hold-still.mp4");
+    // The cut is too far from the only keyframe.
+    let result = poster(&fixture("cut-late.mp4"), 64).err();
+    assert_eq!(result, Some(MediaError::TooLarge));
+}
+
+#[test]
+fn a_recording_without_a_duration_gets_no_black_poster() {
+    let name = "black-live.mkv";
+    assert_eq!(probe(name).unwrap().duration, None);
+    assert_close(&poster(&fixture(name), 4000).unwrap(), UPRIGHT, 3, name);
+}
+
+#[test]
+fn what_the_file_crops_is_neither_shown_nor_squeezed() {
+    // The track header of the second one gives the size with the frame around it.
+    for name in ["cropped.mp4", "cropped-full-size.mp4", "cropped.mkv"] {
+        let probe = probe(name).unwrap();
+        assert_eq!((probe.width, probe.height), (320, 192), "{name}");
+        assert_eq!((probe.coded_width, probe.coded_height), (352, 240));
+        let picture = poster(&fixture(name), 4000).unwrap();
+        assert_eq!((picture.width, picture.height), (320, 192), "{name}");
+        assert_close(&picture, UPRIGHT, 3, name);
+        // The colors reach into the corners, so the frame around them is gone.
+        let corner = |x: u32, y: u32| {
+            let at = (y * picture.width + x) as usize * 4;
+            [2, 1, 0].map(|channel| picture.bgra[at + channel])
+        };
+        let corners = [(3, 3), (316, 3), (3, 188), (316, 188)].map(|(x, y)| corner(x, y));
+        for (found, expected) in corners.iter().flatten().zip(UPRIGHT.iter().flatten()) {
+            assert!(found.abs_diff(*expected) <= 6, "{name}: {corners:?}");
+        }
+    }
+    for name in ["cropped.mp4", "cropped-full-size.mp4"] {
+        let expected = reference(&fixture(name));
+        assert_eq!((expected.width, expected.height), (320, 192));
+        assert_close(&expected, UPRIGHT, 3, "AVFoundation");
+    }
+}
+
+#[test]
+fn a_size_that_no_frame_could_have_is_not_believed() {
+    let probe = probe("huge.mp4").unwrap();
+    assert_eq!((probe.width, probe.height), (320, 192));
+    let picture = poster(&fixture("huge.mp4"), 4000).unwrap();
+    let expected = reference(&fixture("huge.mp4"));
+    assert_eq!(
+        (picture.width, picture.height),
+        (expected.width, expected.height)
+    );
+}
+
+#[test]
+fn the_primaries_of_pal_and_ntsc_are_told_apart() {
+    for (name, movie, primaries) in [
+        ("pal.mp4", "pal.mp4", Primaries::Bt601Pal),
+        ("pal.mkv", "pal.mp4", Primaries::Bt601Pal),
+        ("ntsc.mp4", "ntsc.mp4", Primaries::Bt601),
+    ] {
+        assert_eq!(probe(name).unwrap().color.primaries, primaries, "{name}");
+        let expected = reference(&fixture(movie)).quarters();
+        assert_close(&poster(&fixture(name), 4000).unwrap(), expected, 3, name);
+    }
+}
+
+#[test]
+fn opening_a_file_can_be_cancelled_and_does_not_read_all_of_it() {
+    // An EBML header, and then nothing but empty elements.
+    let mut bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
+    bytes.extend([0xEC, 0x80].repeat(16 << 20));
+    let copy = Copy::with("empty-elements.mkv", &bytes);
+    let start = std::time::Instant::now();
+    let result = video::probe(&copy.0, &AtomicBool::new(false));
+    assert_eq!(result.err(), Some(MediaError::Corrupt));
+    assert!(start.elapsed() < Duration::from_millis(100));
 }
 
 #[test]

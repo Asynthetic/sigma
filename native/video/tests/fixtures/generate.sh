@@ -47,4 +47,46 @@ ff -i hlg.mkv -c copy -tag:v hvc1 hlg.mp4
 ff -f lavfi -i "$(quarters 320x192 24 1),$(to709)" -c:v libsvtav1 -preset 6 -crf 30 -svtav1-params "lp=1" av1.mkv 2>/dev/null
 ff -f lavfi -i "sine=d=0.2" -c:a aac sound-only.mp4
 ff -i sound-only.mp4 -c copy sound-only.mkv
+# Red for a second, and green ten seconds after the start. Between them the last
+# red frame stays. The parts begin while it does.
+hold="color=c=0xC02020:s=320x192:r=30:d=1[a];color=c=0x20A040:s=320x192:r=30:d=1[b];[a][b]concat,setpts='PTS+gte(N,30)*9/TB',$(to709)"
+ff -f lavfi -i "$hold" -fps_mode passthrough "${x264[@]}" -g 999 -bf 0 hold.mp4
+ff -i hold.mp4 -c copy hold.mkv
+python3 edit.py hold.mp4 hold-part.mp4 edit 5000 6000
+python3 edit.py hold.mp4 hold-still.mp4 edit 5000 3000
+# One keyframe. The part that is left begins after the bright bars were replaced,
+# by the four quarters or by black.
+bars="testsrc2=s=320x192:r=30:d=3"
+ff -f lavfi -i "$(quarters 320x192 30 2),setsar=1[q];$bars,format=gbrp,setsar=1[p];[p][q]concat,$(to709)" "${x264[@]}" -g 999 -bf 0 -sc_threshold 0 long.mp4
+python3 edit.py long.mp4 cut-bars.mp4 edit 3600 1400
+ff -f lavfi -i "color=c=black:s=320x192:r=30:d=1,format=gbrp,setsar=1[q];$bars,format=gbrp,setsar=1[p];[p][q]concat,$(to709)" "${x264[@]}" -g 999 -bf 0 -sc_threshold 0 long.mp4
+python3 edit.py long.mp4 cut-to-black.mp4 edit 3200 800
+rm long.mp4
+# More frames in front of the cut than a poster decodes.
+ff -f lavfi -i "color=c=0x20A040:s=64x64:r=30:d=45,$(to709)" "${x264[@]}" -g 9999 -bf 0 long.mp4
+python3 edit.py long.mp4 cut-late.mp4 edit 42000 1000
+rm long.mp4
+# The first half second, which ends in front of a keyframe.
+python3 edit.py h264.mp4 cut-end.mp4 edit 0 500
+python3 edit.py h264.mp4 spoiled.mp4 spoil
+python3 edit.py h264.mp4 huge.mp4 size 32767 32767
+# The picture is 320x192 in a wide magenta frame that is not to be shown.
+ff -f lavfi -i "$(quarters 320x192 24 1),pad=352:240:24:40:magenta,$(to709)" "${x264[@]}" framed.mp4
+python3 edit.py framed.mp4 framed-size.mp4 size 320 192
+python3 edit.py framed-size.mp4 cropped.mp4 crop 320 192 8 16
+python3 edit.py framed.mp4 cropped-full-size.mp4 crop 320 192 8 16
+rm framed.mp4 framed-size.mp4
+ff -i cropped.mp4 -c copy cropped.mkv
+# Wide pixels that only the stream knows about.
+python3 edit.py untagged-wide.mkv half.mkv rename 54b0 54f0
+python3 edit.py half.mkv stream-wide.mkv rename 54ba 54fa
+rm half.mkv
+for standard in pal:bt470bg ntsc:smpte170m; do
+  ff -f lavfi -i "$(quarters 320x192 24 1),scale=out_color_matrix=bt601:out_range=tv,format=yuv420p,setparams=color_primaries=${standard#*:}:color_trc=bt709:colorspace=${standard#*:}" "${x264[@]}" ${standard%:*}.mp4
+done
+ff -i pal.mp4 -c copy pal.mkv
+ff -itsoffset 10 -i h264.mkv -c copy late.mkv
+ff -itsoffset 1 -i h264.mp4 -c copy late.mp4
+# An unfinished recording that is black for longer than a poster looks at.
+ff -f lavfi -i "$(quarters 320x192 24 8),drawbox=enable='lt(t,3.5)':color=black:t=fill,$(to709)" "${x264[@]}" -g 12 -f matroska -live 1 -cluster_time_limit 400 black-live.mkv
 ls -l

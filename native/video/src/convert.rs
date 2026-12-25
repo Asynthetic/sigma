@@ -6,19 +6,21 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFStr
 use objc2_core_video::*;
 use objc2_video_toolbox::*;
 
-use crate::{Color, Matrix, MediaError, Primaries, Transfer};
+use crate::{Color, Matrix, MediaError, Primaries, Transfer, source::Crop};
 
 pub struct Converter {
     session: CFRetained<VTPixelTransferSession>,
     /// Primaries, transfer and matrix, as far as the file names them.
     colors: [Option<&'static CFString>; 3],
+    /// The part of each frame to take, as CoreVideo describes it.
+    aperture: Option<CFRetained<CFDictionary<CFString, CFNumber>>>,
 }
 
 impl Converter {
-    /// Converts frames with the colors of `source` to sRGB. Where the file says
-    /// nothing, VideoToolbox takes a small picture for BT.601 and a larger one for
-    /// BT.709, as players do.
-    pub fn new(source: Color) -> Result<Self, MediaError> {
+    /// Converts frames, or the part in `crop`, from the colors of `source` to sRGB.
+    /// Where the file says nothing, VideoToolbox takes a small picture for BT.601
+    /// and a larger one for BT.709, as players do.
+    pub fn new(source: Color, crop: Option<Crop>) -> Result<Self, MediaError> {
         let mut session = ptr::null_mut();
         // SAFETY: the output pointer is writable, and a successful call hands over
         // one reference. The keys and values are strings that belong together.
@@ -31,7 +33,10 @@ impl Converter {
             for (key, value) in [
                 (
                     kVTPixelTransferPropertyKey_ScalingMode,
-                    kVTScalingMode_Normal,
+                    match crop {
+                        Some(_) => kVTScalingMode_CropSourceToCleanAperture,
+                        None => kVTScalingMode_Normal,
+                    },
                 ),
                 (
                     kVTPixelTransferPropertyKey_DownsamplingMode,
@@ -56,11 +61,12 @@ impl Converter {
             Ok(Self {
                 session,
                 colors: names(source),
+                aperture: crop.map(aperture),
             })
         }
     }
 
-    /// Fills `target` with the whole of `frame`.
+    /// Fills `target` with `frame`, or with the part of it to show.
     pub fn run(&self, frame: &CVPixelBuffer, target: &CVPixelBuffer) -> Result<(), MediaError> {
         // SAFETY: the keys and values are strings that belong together. Nobody
         // else uses the frame yet.
@@ -77,6 +83,10 @@ impl Converter {
                     frame.set_attachment(key, value, CVAttachmentMode::ShouldPropagate);
                 }
             }
+            if let Some(aperture) = &self.aperture {
+                let key = kCVImageBufferCleanApertureKey;
+                frame.set_attachment(key, aperture, CVAttachmentMode::ShouldPropagate);
+            }
             match self.session.transfer_image(frame, target) {
                 0 => Ok(()),
                 _ => Err(MediaError::Corrupt),
@@ -92,12 +102,39 @@ impl Drop for Converter {
     }
 }
 
+/// Offsets are those of the middle, to the right and down.
+fn aperture(crop: Crop) -> CFRetained<CFDictionary<CFString, CFNumber>> {
+    let offset = |start: u32, length: u32, whole: u32| {
+        f64::from(start) + f64::from(length) / 2.0 - f64::from(whole) / 2.0
+    };
+    let numbers = [
+        f64::from(crop.size.0),
+        f64::from(crop.size.1),
+        offset(crop.start.0, crop.size.0, crop.coded.0),
+        offset(crop.start.1, crop.size.1, crop.coded.1),
+    ]
+    .map(CFNumber::new_f64);
+    // SAFETY: the keys are immutable strings exported by CoreVideo.
+    unsafe {
+        CFDictionary::from_slices(
+            &[
+                kCVImageBufferCleanApertureWidthKey,
+                kCVImageBufferCleanApertureHeightKey,
+                kCVImageBufferCleanApertureHorizontalOffsetKey,
+                kCVImageBufferCleanApertureVerticalOffsetKey,
+            ],
+            &numbers.each_ref().map(|number| &**number),
+        )
+    }
+}
+
 fn names(color: Color) -> [Option<&'static CFString>; 3] {
     // SAFETY: these are immutable strings exported by CoreVideo.
     unsafe {
         [
             match color.primaries {
                 Primaries::Bt601 => Some(kCVImageBufferColorPrimaries_SMPTE_C),
+                Primaries::Bt601Pal => Some(kCVImageBufferColorPrimaries_EBU_3213),
                 Primaries::Bt709 => Some(kCVImageBufferColorPrimaries_ITU_R_709_2),
                 Primaries::DisplayP3 => Some(kCVImageBufferColorPrimaries_P3_D65),
                 Primaries::Bt2020 => Some(kCVImageBufferColorPrimaries_ITU_R_2020),
@@ -117,6 +154,46 @@ fn names(color: Color) -> [Option<&'static CFString>; 3] {
                 Matrix::Unspecified | Matrix::Other => None,
             },
         ]
+    }
+}
+
+/// Moves sRGB pixels from the primaries of standard definition to those of sRGB.
+/// VideoToolbox takes both kinds for those of BT.709, which AVFoundation does not:
+/// a pure green of PAL differs by 35 levels of red.
+pub fn correct_primaries(bgra: &mut [u8], primaries: Primaries) {
+    // From linear red, green and blue to the same, with D65 as white in both.
+    let rows: [[f32; 3]; 3] = match primaries {
+        Primaries::Bt601 => [
+            [0.9395, 0.0502, 0.0103],
+            [0.0178, 0.9658, 0.0164],
+            [-0.0016, -0.0044, 1.0060],
+        ],
+        Primaries::Bt601Pal => [
+            [1.0440, -0.0440, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0118, 0.9882],
+        ],
+        _ => return,
+    };
+    let linear: [f32; 256] = std::array::from_fn(|level| {
+        let value = level as f32 / 255.0;
+        match value <= 0.04045 {
+            true => value / 12.92,
+            false => ((value + 0.055) / 1.055).powf(2.4),
+        }
+    });
+    let encode = |value: f32| {
+        let value = value.clamp(0.0, 1.0);
+        let level = match value <= 0.003_130_8 {
+            true => value * 12.92,
+            false => 1.055 * value.powf(1.0 / 2.4) - 0.055,
+        };
+        (level * 255.0).round() as u8
+    };
+    for [blue, green, red, _] in bgra.as_chunks_mut::<4>().0 {
+        let from = [*red, *green, *blue].map(|level| linear[usize::from(level)]);
+        [*red, *green, *blue] =
+            rows.map(|row| encode(row[0] * from[0] + row[1] * from[1] + row[2] * from[2]));
     }
 }
 

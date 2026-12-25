@@ -2,6 +2,7 @@
 
 use std::{slice, sync::atomic::AtomicBool};
 
+use objc2::rc::autoreleasepool;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -16,14 +17,17 @@ use crate::{
     source::{Source, turned},
 };
 
-/// Keyframes to try, as parts of the duration. Films start with a black screen
-/// and logos, and end with credits.
+/// Keyframes to try, as parts of the duration, or of the file if that is unknown.
+/// Films start with a black screen and logos, and end with credits.
 const PLACES: [f64; 5] = [0.1, 0.25, 0.4, 0.6, 0.0];
 /// Frames decoded in a row when no keyframe is of use, as in a short clip that
 /// fades in from its only one.
 const MAX_RUN: usize = 64;
+/// Frames in front of a cut that are decoded because later ones refer to them.
+/// Encoders place a keyframe every few seconds; this is 40 seconds.
+const MAX_HIDDEN: usize = 1_200;
 /// Most frames that are decoded for a poster.
-pub const MAX_DECODED: usize = PLACES.len() + MAX_RUN;
+pub const MAX_DECODED: usize = PLACES.len() + MAX_RUN + MAX_HIDDEN;
 
 /// The size after shrinking to a longest side of `max_pixel`.
 pub fn fit(width: u32, height: u32, max_pixel: u32) -> (u32, u32) {
@@ -44,42 +48,40 @@ pub fn choose(
 ) -> Result<Pixels, MediaError> {
     let stop = || proceed(cancelled).is_err();
     let decoder = Decoder::new(&source.format, probe.color.full_range, Layout::Native)?;
-    let converter = Converter::new(probe.color)?;
+    let converter = Converter::new(probe.color, source.crop)?;
     let upright = fit(probe.width, probe.height, max_pixel);
     let (width, height) = turned(upright, probe.rotation);
     let target = convert::buffer(width, height, kCVPixelFormatType_32BGRA)?;
 
     let mut best: Option<(u32, Vec<u8>)> = None;
-    let mut consider = |frame: &CVPixelBuffer, shown: bool| {
+    let mut consider = |frame: &CVPixelBuffer| {
         converter.run(frame, &target)?;
-        let picture = read(&target, probe.rotation)?;
-        let interest = if shown { interest(&picture) } else { 0 };
+        let mut picture = read(&target, probe.rotation)?;
+        convert::correct_primaries(&mut picture, probe.color.primaries);
+        let interest = interest(&picture);
         if best.as_ref().is_none_or(|(most, _)| interest > *most) {
             best = Some((interest, picture));
         }
         Ok::<_, MediaError>(interest >= ENOUGH)
     };
 
-    let length = probe
-        .duration
-        .map_or(0, |duration| duration.as_nanos() as i64);
     let (mut tried, mut problem, mut done) = (Vec::new(), None, false);
     for place in PLACES {
         proceed(cancelled)?;
         // One damaged place does not spoil the others.
         let result = (|| {
-            source.seek((length as f64 * place) as i64, &stop)?;
+            source.seek_part(place, &stop)?;
             let Some(sample) = source.next(&stop)? else {
                 return Ok(false);
             };
-            if tried.contains(&sample.pts_ns) {
+            if tried.contains(&sample.pts_ns) || !source.shows(sample.pts_ns) {
                 return Ok(false);
             }
             tried.push(sample.pts_ns);
             decoder.decode(&sample, false)?;
             decoder.wait()?;
             match decoder.take().pop() {
-                Some(frame) => consider(&frame.buffer, source.shows(frame.pts_ns)),
+                Some(frame) => consider(&frame.buffer),
                 None => Ok(false),
             }
         })();
@@ -95,16 +97,27 @@ pub fn choose(
     }
     if !done {
         let run = (|| {
-            source.seek(0, &stop)?;
-            for _ in 0..MAX_RUN {
+            source.seek(source.start_ns, &stop)?;
+            let (mut shown, mut hidden) = (0, 0);
+            while shown < MAX_RUN {
                 proceed(cancelled)?;
-                let Some(sample) = source.next(&stop)? else {
+                // AVFoundation autoreleases every sample.
+                let Some(sample) = autoreleasepool(|_| source.next(&stop))? else {
                     break;
                 };
+                if !source.shows(sample.pts_ns) {
+                    hidden += 1;
+                    if hidden > MAX_HIDDEN {
+                        return Err(MediaError::TooLarge);
+                    }
+                    decoder.decode(&sample, true)?;
+                    continue;
+                }
+                shown += 1;
                 decoder.decode(&sample, false)?;
                 decoder.wait()?;
                 for frame in decoder.take() {
-                    if consider(&frame.buffer, source.shows(frame.pts_ns))? {
+                    if consider(&frame.buffer)? {
                         return Ok(());
                     }
                 }
