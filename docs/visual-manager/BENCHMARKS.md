@@ -582,7 +582,7 @@ Measured on 2026-12-24 and 25 on the machine described in [VM-03](#vm-03-image-s
 
 ### The whole app with real folders
 
-The combined build with every change of this phase and an empty preview cache, one run each, with the window active. The external folder was measured again after the review fixes. Two earlier runs with an empty cache took 15.4 s, with an inactive window, and 18.5 s. Compare with [VM-Q1](#browsing-1), where the same external folder showed no pictures.
+The combined build with every change of this phase and an empty preview cache, one run each, with the window active. The external folder was measured again after the review fixes. Two earlier runs with an empty cache took 15.4 s, right after the disk had been reconnected and with an inactive window, and 18.5 s. Compare with [VM-Q1](#browsing-1), where the same external folder showed no pictures.
 
 | | Internal, 26 pictures | External, 5,394 pictures |
 | --- | ---: | ---: |
