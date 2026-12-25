@@ -1,0 +1,25 @@
+[package]
+name = "visual-manager-playback"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/Asynthetic/visual-manager"
+description = "Experiment: plays videos in a GPUI window and measures it. Not part of the app."
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "=0.3.0", features = ["profiler"] }
+gpui_platform_macos = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+image = { version = "=0.25.10", default-features = false }
+libc = "0.2"
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-io-surface", "objc2-metal", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn"] }
+objc2-io-surface = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes", "libc"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "objc2-io-surface", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes"] }
+visual-manager-video = { path = ".." }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform_macos = { version = "=0.3.0", features = ["test-support"] }
