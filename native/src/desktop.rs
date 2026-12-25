@@ -36,9 +36,16 @@ pub fn run() -> ExitCode {
         eprintln!("Usage: visual-manager-native [directory]");
         return ExitCode::FAILURE;
     }
+    let application = match platform::application() {
+        Ok(application) => application,
+        Err(reason) => {
+            eprintln!("{reason}");
+            return ExitCode::FAILURE;
+        }
+    };
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
-    platform::application().run(move |cx| {
+    application.run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);

@@ -18,8 +18,9 @@ mod macos {
     /// What may keep a folder from answering.
     pub const UNANSWERED: &str = "macOS may be asking for permission to read it.";
 
-    pub fn application() -> Application {
-        Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
+    pub fn application() -> Result<Application, &'static str> {
+        let platform = gpui_platform_macos::MacPlatform::new(false);
+        Ok(Application::with_platform(Rc::new(platform)))
     }
 
     macro_rules! with_modifier {
@@ -41,11 +42,15 @@ mod linux {
     /// What may keep a folder from answering.
     pub const UNANSWERED: &str = "It may be on a network or a disk that does not respond.";
 
-    /// Runs on Wayland, or on X11 without it. Without either the app cannot
-    /// start, rather than run where nobody sees it.
-    pub fn application() -> Application {
+    /// Runs on Wayland, or on X11 without it. GPUI panics when it finds neither.
+    pub fn application() -> Result<Application, &'static str> {
+        let named = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        if !["WAYLAND_DISPLAY", "DISPLAY"].into_iter().any(named) {
+            return Err("There is no Wayland or X11 display to open a window on.");
+        }
         let windowed = WindowingModes::WAYLAND | WindowingModes::X11;
-        Application::with_platform(gpui_platform_linux::linux_platform(windowed))
+        let platform = gpui_platform_linux::linux_platform(windowed);
+        Ok(Application::with_platform(platform))
     }
 
     /// Not the Super key, which desktops keep for themselves.
