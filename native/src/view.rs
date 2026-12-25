@@ -3,6 +3,7 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,6 +12,7 @@ use gpui::{
     Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use visual_manager_core::{
+    cache::Cache,
     canvas::{Canvas, Hint},
     density::Plan,
     discovery::{self, Discovery, Poll, Progress, QUEUE_BATCHES, ScanEnd},
@@ -44,8 +46,9 @@ const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
 const INGEST_INTERVAL: Duration = Duration::from_millis(16);
 /// How long a folder may take to answer before the window says what may be wrong.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// Smaller objects are drawn as plain tiles.
-const MIN_PREVIEW_PIXELS: f64 = 16.0;
+/// Objects with a longest side of fewer physical pixels are drawn as plain tiles.
+/// At 2x scale these are the smallest that are drawn one by one.
+const MIN_PREVIEW_PIXELS: f64 = 8.0;
 /// Files around the screen that are read ahead at a time. None are when even
 /// more are on screen.
 const MAX_READ_AHEAD: usize = 256;
@@ -79,6 +82,8 @@ pub struct WorkspaceView {
     /// Files in the open folder that may have a preview, by their extension.
     images: HashSet<AssetId>,
     pub previews: Previews<Image>,
+    /// Previews on disk, shared with the jobs that read and write them.
+    pub cache: Arc<Cache>,
     trace: Option<Trace>,
     pub focus: FocusHandle,
     _ingesting: Option<Task<()>>,
@@ -113,6 +118,7 @@ impl WorkspaceView {
             notice: None,
             images: HashSet::new(),
             previews: Previews::new(LIMITS),
+            cache: Arc::new(loader::cache()),
             trace: None,
             focus,
             _ingesting: None,
@@ -377,20 +383,32 @@ impl WorkspaceView {
 
     /// Starts as many jobs as the limits allow.
     fn load_previews(&mut self, cx: &mut Context<Self>) {
-        while let Some(job) = self.previews.dispatch() {
-            let Some(asset) = self.workspace.catalog().get(job.asset) else {
-                self.previews
-                    .complete(job.id, Outcome::Failed(Failure::Unavailable));
-                continue;
-            };
-            let (locator, id, asset) = (asset.locator.clone(), job.id, job.asset);
+        loop {
+            let mut jobs = Vec::new();
+            for job in self.previews.dispatch_batch() {
+                match self.workspace.catalog().get(job.asset) {
+                    Some(asset) => jobs.push((job, asset.locator.clone())),
+                    None => {
+                        let failed = Outcome::Failed(Failure::Unavailable);
+                        self.previews.complete(job.id, failed);
+                    }
+                }
+            }
+            if jobs.is_empty() {
+                break;
+            }
+            let cache = self.cache.clone();
             let work = cx
                 .background_executor()
-                .spawn(async move { loader::run(&job, locator.as_path()) });
+                .spawn(async move { loader::run_batch(jobs, &cache) });
             cx.spawn(async move |view, cx| {
-                let outcome = work.await;
+                let outcomes = work.await;
                 // Without a view there is nobody to show it to.
-                let _ = view.update(cx, |view, cx| view.finish_preview(id, asset, outcome, cx));
+                let _ = view.update(cx, |view, cx| {
+                    for (id, asset, outcome) in outcomes {
+                        view.finish_preview(id, asset, outcome, cx);
+                    }
+                });
             })
             .detach();
         }
@@ -414,7 +432,7 @@ impl WorkspaceView {
         outcome: Outcome<Image>,
         cx: &mut Context<Self>,
     ) {
-        let probed = matches!(outcome, Outcome::Probed(_));
+        let probed = matches!(outcome, Outcome::Probed(_) | Outcome::Found { .. });
         let changed = self.previews.complete(id, outcome);
         if changed
             && probed
@@ -1638,7 +1656,7 @@ pub mod tests {
             for _ in &ids {
                 let job = view.previews.dispatch().unwrap();
                 let path = view.workspace.catalog().get(job.asset).unwrap();
-                let outcome = loader::run(&job, path.locator.as_path());
+                let outcome = loader::run(&job, path.locator.as_path(), &view.cache);
                 view.previews.complete(job.id, outcome);
             }
             let hung = view.previews.dispatch().unwrap();

@@ -8,7 +8,7 @@ use std::{hint::black_box, time::Instant};
 
 use visual_manager_core::{
     identity::{AssetId, Catalog, Fingerprint, Locator, Observation, Reconciled},
-    previews::{Demand, Limits, Outcome, Previews, Source, Work},
+    previews::{Demand, Limits, Outcome, Previews, Source, TIERS, Work},
 };
 
 const SAMPLES: usize = 101;
@@ -54,7 +54,7 @@ fn main() {
             jobs += 1;
             let outcome = match job.work {
                 Work::Probe => Outcome::Probed(source()),
-                Work::Decode(side) => Outcome::Decoded {
+                Work::Load(side) | Work::Decode(side) => Outcome::Decoded {
                     fingerprint: source().fingerprint,
                     bytes: u64::from(side).pow(2) * 8 / 3,
                     preview: (),
@@ -142,6 +142,6 @@ fn source() -> Source {
             modified_ns: 0,
             changed_ns: 0,
         },
-        decode_mib: [8; 7],
+        decode_mib: [8; TIERS.len()],
     }
 }

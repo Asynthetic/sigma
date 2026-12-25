@@ -1,15 +1,20 @@
-//! Runs preview jobs with the media crate and prepares the result for GPUI.
+//! Runs preview jobs with the media crate and the cache on disk, and prepares the
+//! result for GPUI.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use visual_manager_core::previews::{Failure, Job, Limits, Outcome, Source, TIERS, Work};
+use visual_manager_core::{
+    cache::{self, Cache, LARGEST_SIDE, OVERVIEW_SIDE, Picture},
+    identity::{AssetId, Fingerprint, Locator},
+    previews::{Failure, Job, JobId, Limits, Outcome, Source, TIERS, Work},
+};
 use visual_manager_media::{self as media, MediaError};
 
 const MIB: u64 = 1 << 20;
@@ -27,23 +32,73 @@ pub const LIMITS: Limits = Limits {
     patience: Duration::from_secs(3),
 };
 
+/// Raise this with any change to the pixels that the media crate makes from the
+/// same file, or to its estimates: decoder, color conversion, orientation. What
+/// was stored before is then decoded again.
+const REPRESENTATION: u32 = 1;
+
+const CACHE_LIMITS: cache::Limits = cache::Limits {
+    // An overview entry takes about 40 KiB, so half of this holds 13,000.
+    bytes: 1024 * MIB,
+    large_bytes: 512 * MIB,
+    queued_bytes: 16 * MIB,
+};
+
 pub type Image = Arc<RenderImage>;
+
+/// The previews that this user's earlier sessions stored.
+pub fn cache() -> Cache {
+    #[cfg(feature = "workloads")]
+    if let Some(folder) = std::env::var_os("VISUAL_MANAGER_CACHE") {
+        let limits = crate::workload::limits(CACHE_LIMITS);
+        return match folder == "off" {
+            true => Cache::disabled(),
+            false => Cache::open(folder.into(), REPRESENTATION, limits),
+        };
+    }
+    // A test must not depend on the user's files, or leave any there.
+    match cache::default_folder().filter(|_| !cfg!(test)) {
+        Some(folder) => Cache::open(folder, REPRESENTATION, CACHE_LIMITS),
+        None => Cache::disabled(),
+    }
+}
+
+/// How long a thread takes up further jobs of its batch, which delays the results
+/// of the first ones.
+const BATCH_TIME: Duration = Duration::from_millis(4);
+
+/// Does the work of jobs that share a thread, as [`run`] does.
+pub fn run_batch(
+    jobs: Vec<(Job, Locator)>,
+    cache: &Cache,
+) -> Vec<(JobId, AssetId, Outcome<Image>)> {
+    let start = Instant::now();
+    let run = |(job, locator): (Job, Locator)| {
+        let outcome = match start.elapsed() < BATCH_TIME {
+            true => run(&job, locator.as_path(), cache),
+            false => Outcome::Skipped,
+        };
+        (job.id, job.asset, outcome)
+    };
+    jobs.into_iter().map(run).collect()
+}
 
 /// Does the work of a job. Blocks, so never call it on the main thread. A panic
 /// becomes a failure of that file, because one on a system thread ends the app.
-pub fn run(job: &Job, path: &Path) -> Outcome<Image> {
+pub fn run(job: &Job, path: &Path, cache: &Cache) -> Outcome<Image> {
     #[cfg(feature = "workloads")]
     if path.starts_with(crate::workload::SYNTHETIC) {
         return crate::workload::synthetic(job, path);
     }
     let work = AssertUnwindSafe(|| match job.work {
-        Work::Probe => {
-            media::probe(path, &job.cancelled).map(|probe| Outcome::Probed(source(&probe)))
+        Work::Probe => probe(job, path, cache),
+        Work::Load(side) => {
+            let fingerprint = media::fingerprint(path)?;
+            proceed(job)?;
+            let stored = cache.picture(path, fingerprint, side);
+            Ok(stored.map_or(Outcome::Missing, |picture| decoded(picture, fingerprint)))
         }
-        Work::Decode(side) => media::decode(path, side, &job.cancelled).map(|pixels| {
-            let fingerprint = pixels.fingerprint;
-            decoded(pixels.width, pixels.height, pixels.bgra, fingerprint)
-        }),
+        Work::Decode(side) => decode(job, path, side, cache),
     });
     match catch_unwind(work) {
         Ok(Ok(outcome)) => outcome,
@@ -59,15 +114,64 @@ pub fn run(job: &Job, path: &Path) -> Outcome<Image> {
     }
 }
 
-pub fn decoded(
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
-    fingerprint: visual_manager_core::identity::Fingerprint,
-) -> Outcome<Image> {
-    let bytes = bgra.len() as u64;
+/// Finds out as little as necessary about a file: that it is the same as before,
+/// or what an earlier session knew about it, or what its header says.
+fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
+    let fingerprint = media::fingerprint(path)?;
+    if job.source.is_some_and(|s| s.fingerprint == fingerprint) {
+        return Ok(Outcome::Unchanged);
+    }
+    proceed(job)?;
+    let side = job.side.min(OVERVIEW_SIDE);
+    if let Some((source, picture)) = cache.overview(path, fingerprint, side)
+        && let Outcome::Decoded { bytes, preview, .. } = decoded(picture, fingerprint)
+    {
+        return Ok(Outcome::Found {
+            source,
+            side,
+            bytes,
+            preview,
+        });
+    }
+    media::probe(path, &job.cancelled).map(|probe| Outcome::Probed(source(&probe)))
+}
+
+/// Decodes the file, at no less than what makes a complete overview entry.
+fn decode(job: &Job, path: &Path, side: u32, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
+    let began = SystemTime::now();
+    let decoded_side = side.max(OVERVIEW_SIDE);
+    let pixels = media::decode(path, decoded_side, &job.cancelled)?;
+    let fingerprint = pixels.fingerprint;
+    let mut picture = Picture {
+        width: pixels.width,
+        height: pixels.height,
+        bgra: pixels.bgra,
+    };
+    if let Some(source) = job.source.filter(|s| s.fingerprint == fingerprint) {
+        if decoded_side <= LARGEST_SIDE {
+            cache.store(path, &source, decoded_side, &picture, began);
+        } else if !cache.has_overview(path, fingerprint) {
+            let overview = picture.reduced(OVERVIEW_SIDE);
+            cache.store(path, &source, OVERVIEW_SIDE, &overview, began);
+        }
+    }
+    if side < decoded_side {
+        picture = picture.reduced(side);
+    }
+    Ok(decoded(picture, fingerprint))
+}
+
+fn proceed(job: &Job) -> Result<(), MediaError> {
+    match job.cancelled.load(Ordering::Relaxed) {
+        true => Err(MediaError::Cancelled),
+        false => Ok(()),
+    }
+}
+
+pub fn decoded(picture: Picture, fingerprint: Fingerprint) -> Outcome<Image> {
+    let bytes = picture.bgra.len() as u64;
     // Named for RGBA, but GPUI reads the bytes as BGRA.
-    let Some(pixels) = RgbaImage::from_raw(width, height, bgra) else {
+    let Some(pixels) = RgbaImage::from_raw(picture.width, picture.height, picture.bgra) else {
         return Outcome::Failed(Failure::Corrupt);
     };
     Outcome::Decoded {
@@ -78,7 +182,8 @@ pub fn decoded(
 }
 
 fn source(probe: &media::Probe) -> Source {
-    let mib = |side| media::working_bytes(probe, side).div_ceil(MIB);
+    // See `decode`.
+    let mib = |side: u32| media::working_bytes(probe, side.max(OVERVIEW_SIDE)).div_ceil(MIB);
     Source {
         width: probe.width,
         height: probe.height,
@@ -95,5 +200,129 @@ pub fn describe(failure: Failure) -> &'static str {
         Failure::Unsupported => "no preview",
         Failure::Corrupt | Failure::Crashed => "damaged",
         Failure::TooLarge => "too large",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf, sync::atomic::AtomicBool, thread};
+    use visual_manager_core::{
+        identity::{Catalog, Observation, Reconciled},
+        previews::{Demand, Previews},
+    };
+
+    struct Directory(PathBuf);
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Shows one file at this size in a new session with this cache. Returns the
+    /// work that took and the preview.
+    fn show(path: &Path, cache: &Cache, pixels: f64) -> (Vec<Work>, Image) {
+        let locator = Locator::new(path.into());
+        let observed = Catalog::default().observe(Observation {
+            locator: locator.clone(),
+            file_key: None,
+        });
+        let Reconciled::New { id: asset, .. } = observed else {
+            panic!("{observed:?}");
+        };
+        let mut previews = Previews::new(LIMITS);
+        previews.want([Demand {
+            asset,
+            pixels,
+            distance: 0.0,
+            selected: false,
+            visible: true,
+        }]);
+        let mut work = Vec::new();
+        while let Some(job) = previews.dispatch() {
+            work.push(job.work);
+            for (id, _, outcome) in run_batch(vec![(job, locator.clone())], cache) {
+                previews.complete(id, outcome);
+            }
+        }
+        assert!(previews.is_settled());
+        (work, previews.paint(asset, pixels).expect("shown").clone())
+    }
+
+    fn bytes(image: &Image) -> &[u8] {
+        image.as_bytes(0).unwrap()
+    }
+
+    fn written(cache: &Cache, count: u64) {
+        let start = Instant::now();
+        while cache.stats().written < count {
+            assert!(start.elapsed() < Duration::from_secs(10), "never stored");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_restart_reads_previews_from_disk_until_the_file_or_the_entries_change() {
+        let name = format!("vm-loader-{}", std::process::id());
+        let directory = Directory(std::env::temp_dir().join(name));
+        fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("a.png");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures");
+        fs::copy(fixture.join("mock-image.png"), &path).unwrap();
+        let folder = directory.0.join("previews");
+        let session = || Cache::open(folder.clone(), REPRESENTATION, CACHE_LIMITS);
+
+        // What was copied a moment ago could still change without a trace.
+        let cache = session();
+        show(&path, &cache, 100.0);
+        drop(cache);
+        thread::sleep(Duration::from_millis(3_200));
+        assert!(!folder.exists());
+
+        let cache = session();
+        let (work, first) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+        let decoded = media::decode(&path, 512, &AtomicBool::new(false)).unwrap();
+        assert_eq!(bytes(&first), decoded.bgra);
+        written(&cache, 2);
+
+        let cache = session();
+        let (work, again) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Load(512)]);
+        assert_eq!(bytes(&again), bytes(&first));
+        for pixels in [8.0, 14.0, 30.0, 60.0, 100.0] {
+            let (work, small) = show(&path, &cache, pixels);
+            assert_eq!(work, [Work::Probe], "at {pixels}");
+            let side = small.size(0).width.max(small.size(0).height).0;
+            assert!((pixels..pixels * 2.5).contains(&side.into()), "{side}");
+        }
+        assert_eq!(cache.stats().written, 0);
+
+        // Damaged entries cost a decode and are replaced.
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap().path();
+            let mut bytes = fs::read(&entry).unwrap();
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 1;
+            fs::write(entry, bytes).unwrap();
+        }
+        let (work, repaired) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+        assert_eq!(bytes(&repaired), bytes(&first));
+        written(&cache, 2);
+        assert_eq!(show(&path, &cache, 500.0).0, [Work::Probe, Work::Load(512)]);
+
+        // Another picture under the same name.
+        let mut other = fs::read(&path).unwrap();
+        other.extend([0; 16]);
+        fs::write(&path, other).unwrap();
+        let (work, _) = show(&path, &cache, 500.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(512)]);
+
+        // The folder disappears.
+        fs::remove_dir_all(&folder).unwrap();
+        let (work, _) = show(&path, &cache, 30.0);
+        assert_eq!(work, [Work::Probe, Work::Decode(32)]);
     }
 }

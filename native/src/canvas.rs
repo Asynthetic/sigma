@@ -42,6 +42,9 @@ const WHEEL_LINE: Pixels = px(18.0);
 pub struct FrameCost {
     pub visible: usize,
     pub drawn: usize,
+    /// How many of these had a preview.
+    #[cfg(feature = "workloads")]
+    pub pictures: usize,
     pub covered: usize,
     pub plan_micros: u128,
     pub paint_micros: u128,
@@ -83,6 +86,10 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
                 painted.update(cx, |view, cx| {
                     let pictures = pictures(view, &plan, window.scale_factor().into());
                     paint(view, &plan, &pictures, bounds, window, cx);
+                    #[cfg(feature = "workloads")]
+                    {
+                        view.cost.pictures = pictures.iter().flatten().count();
+                    }
                 });
             });
             if painted.read(cx).previews.postponed() {

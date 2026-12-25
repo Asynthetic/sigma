@@ -21,6 +21,7 @@ use gpui::{
     px,
 };
 use visual_manager_core::{
+    cache::{self, Picture},
     identity::Fingerprint,
     previews::{Job, Outcome, Source, TIERS, Work},
 };
@@ -87,7 +88,7 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
         view.synthesize(options.objects, options.images)
     });
     println!(
-        "phase,objects,images,active,scale,frames,visible,drawn,areas,refresh_ms,\
+        "phase,objects,images,active,scale,frames,visible,drawn,pictures,areas,refresh_ms,\
          draw_p50,draw_p95,draw_p99,draw_max,submit_p50,submit_p99,\
          input_to_submit_p50,input_to_submit_p99,interval_p50,interval_p95,interval_p99,\
          interval_max,missed"
@@ -250,7 +251,7 @@ impl Session {
         let mut frames = Frames::collect(&mut self.collector, window);
         let cost = self.view.read(cx).cost;
         println!(
-            "{phase:?},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
+            "{phase:?},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
              {:.2},{:.2},{:.2},{:.2},{:.2},{missed}",
             self.view.read(cx).workspace.scene().objects().len(),
             self.images,
@@ -259,6 +260,7 @@ impl Session {
             frames.draws.len(),
             cost.visible,
             cost.drawn,
+            cost.pictures,
             cost.covered,
             frames.refresh.as_secs_f64() * 1e3,
             at(&mut frames.draws, 50),
@@ -341,6 +343,20 @@ pub fn at(samples: &mut [Duration], percent: usize) -> f64 {
     sample.as_secs_f64() * 1e3
 }
 
+/// `VISUAL_MANAGER_CACHE_MIB` replaces the size of the preview cache, to measure
+/// eviction.
+pub fn limits(limits: cache::Limits) -> cache::Limits {
+    let size = std::env::var("VISUAL_MANAGER_CACHE_MIB").ok();
+    match size.and_then(|size| size.parse::<u64>().ok()) {
+        Some(size) => cache::Limits {
+            bytes: size << 20,
+            large_bytes: size << 19,
+            ..limits
+        },
+        None => limits,
+    }
+}
+
 /// Stands in for reading a file: a gradient unlike that of any other file.
 pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
     let name = path.file_stem().and_then(|name| name.to_str());
@@ -352,7 +368,7 @@ pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
         modified_ns: 0,
         changed_ns: 0,
     };
-    let Work::Decode(side) = job.work else {
+    let (Work::Load(side) | Work::Decode(side)) = job.work else {
         return Outcome::Probed(Source {
             width: 6000,
             height: 4000,
@@ -369,5 +385,10 @@ pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
             pixels.extend([(y * 255 / height) as u8, across, shade, 255]);
         }
     }
-    crate::loader::decoded(width, height, pixels, fingerprint)
+    let picture = Picture {
+        width,
+        height,
+        bgra: pixels,
+    };
+    crate::loader::decoded(picture, fingerprint)
 }
