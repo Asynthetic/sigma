@@ -216,6 +216,14 @@ impl Canvas {
         self.camera.hold(center, self.center());
     }
 
+    /// Shows a world position in the top left corner, whatever size the canvas
+    /// gets.
+    pub fn look_from(&mut self, corner: Point, zoom: f64) {
+        self.pending = None;
+        self.camera.set_zoom_at(Point::default(), zoom);
+        self.camera.hold(corner, Point::default());
+    }
+
     /// Takes what finished gestures have changed since the last call.
     pub fn take_edits(&mut self) -> Vec<Edit> {
         std::mem::take(&mut self.edits)

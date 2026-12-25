@@ -237,6 +237,15 @@ impl<'a> WirePath<'a> {
     }
 }
 
+/// A path in the form that documents use, for data stored beside them.
+pub(crate) fn path_to_json(path: &Path) -> Option<Value> {
+    serde_json::to_value(WirePath::new(path).ok()?).ok()
+}
+
+pub(crate) fn path_from_json(value: &Value) -> Option<PathBuf> {
+    WirePath::deserialize(value).ok()?.decode().ok()
+}
+
 /// Paths are Unix paths. Another system needs its own rules and a new value of
 /// [`File::paths`].
 #[cfg(not(unix))]
