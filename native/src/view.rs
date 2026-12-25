@@ -1580,7 +1580,12 @@ pub mod tests {
             };
             // Only files that could be probed take on their proportions.
             assert_eq!(of(0), (Some("no preview"), 100.));
-            assert_eq!(of(1), (Some("damaged"), 100.));
+            // Not every platform can read videos.
+            let video = match pictures::is_video("b.mov".as_ref()) {
+                true => "damaged",
+                false => "no preview",
+            };
+            assert_eq!(of(1), (Some(video), 100.));
             assert_eq!(of(2), (None, 178.));
             assert_eq!(of(3), (Some("damaged"), 178.));
         });
