@@ -19,6 +19,8 @@ mod loader;
 mod pictures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;
+#[cfg(target_os = "linux")]
+mod prompt;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod reopen;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

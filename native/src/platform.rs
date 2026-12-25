@@ -1,6 +1,9 @@
 //! What differs between macOS and Linux.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use gpui::Application;
 
@@ -39,6 +42,8 @@ mod macos {
     pub const OPEN_SHORTCUT: &str = "⌘O";
     /// What may keep a folder from answering.
     pub const UNANSWERED: &str = "macOS may be asking for permission to read it.";
+    /// The file panel says why it does not open.
+    pub const TOO_SOON: Duration = Duration::ZERO;
 
     pub fn application() -> Result<Application, &'static str> {
         let platform = gpui_platform_macos::MacPlatform::new(false);
@@ -68,6 +73,9 @@ mod linux {
     pub const OPEN_SHORTCUT: &str = "Ctrl+O";
     /// What may keep a folder from answering.
     pub const UNANSWERED: &str = "It may be on a network or a disk that does not respond.";
+    /// Nobody closes a file panel this soon. The desktop portal, which shows it,
+    /// reports a panel that it could not open like one that was cancelled.
+    pub const TOO_SOON: Duration = Duration::from_millis(500);
 
     /// Runs on Wayland, or on X11 without it. GPUI panics when it finds neither.
     pub fn application() -> Result<Application, &'static str> {

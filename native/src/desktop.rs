@@ -111,6 +111,8 @@ pub fn run() -> ExitCode {
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
         cx.bind_keys(key_bindings());
+        #[cfg(target_os = "linux")]
+        cx.set_prompt_builder(crate::prompt::build);
         cx.set_menus([
             Menu::new("Visual Manager").items([MenuItem::action("Quit Visual Manager", Quit)]),
             Menu::new("File").items([
