@@ -23,7 +23,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize, Serializer,
+    ser::{Error, SerializeSeq},
+};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -315,8 +318,9 @@ struct WireObject {
     extra: Extra,
 }
 
+/// The lists are read as a whole, but written one record at a time.
 #[derive(Serialize, Deserialize)]
-struct File<'a> {
+struct File<'a, A = Vec<WireAsset<'a>>, O = Vec<WireObject>> {
     #[serde(borrow)]
     format: Cow<'a, str>,
     version: u64,
@@ -333,13 +337,25 @@ struct File<'a> {
     root: Option<WireRoot<'a>>,
     #[serde(borrow, default)]
     volumes: Vec<WirePath<'a>>,
-    #[serde(borrow)]
-    assets: Vec<WireAsset<'a>>,
-    objects: Vec<WireObject>,
+    assets: A,
+    objects: O,
     #[serde(default)]
     links: Vec<Link>,
     #[serde(flatten)]
     extra: Extra,
+}
+
+/// A list whose records are made while it is written.
+struct Each<I>(I);
+
+impl<T: Serialize, I: Iterator<Item = io::Result<T>> + Clone> Serialize for Each<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut list = serializer.serialize_seq(None)?;
+        for record in self.0.clone() {
+            list.serialize_element(&record.map_err(S::Error::custom)?)?;
+        }
+        list.end()
+    }
 }
 
 /// A document whose folder may have moved since it was saved.
@@ -467,7 +483,7 @@ impl Stored {
     }
 
     /// Where the root may be now, for a document in this folder. The first is
-    /// where it would be if both had moved together.
+    /// where it would be if both had moved together, the last where it was.
     pub fn roots(&self, folder: &Path) -> Vec<PathBuf> {
         let Some(root) = &self.document.root else {
             return Vec::new();
@@ -643,28 +659,22 @@ impl Document {
                 .iter()
                 .map(|volume| WirePath::new(volume))
                 .collect::<Result<_, _>>()?,
-            assets: self
-                .assets
-                .iter()
-                .map(|asset| {
-                    let path = asset.locator.as_path();
-                    let below = root.and_then(|root| path.strip_prefix(root).ok());
-                    let below = below.filter(|path| !path.as_os_str().is_empty());
-                    Ok(WireAsset {
-                        id: asset.key,
-                        path: WirePath::new(below.unwrap_or(path))?,
-                        file: asset.revision.and_then(|revision| revision.file),
-                        size: asset.revision.map(|revision| revision.size),
-                        modified_ns: asset.revision.map(|revision| revision.modified_ns),
-                        pixels: asset.pixels,
-                        extra: extra(asset.key),
-                    })
+            assets: Each(self.assets.iter().map(|asset| {
+                let path = asset.locator.as_path();
+                let below = root.and_then(|root| path.strip_prefix(root).ok());
+                let below = below.filter(|path| !path.as_os_str().is_empty());
+                Ok(WireAsset {
+                    id: asset.key,
+                    path: WirePath::new(below.unwrap_or(path))?,
+                    file: asset.revision.and_then(|revision| revision.file),
+                    size: asset.revision.map(|revision| revision.size),
+                    modified_ns: asset.revision.map(|revision| revision.modified_ns),
+                    pixels: asset.pixels,
+                    extra: extra(asset.key),
                 })
-                .collect::<io::Result<_>>()?,
-            objects: self
-                .objects
-                .iter()
-                .map(|object| WireObject {
+            })),
+            objects: Each(self.objects.iter().map(|object| {
+                Ok(WireObject {
                     id: object.key,
                     asset: object.asset,
                     x: object.bounds.origin.x,
@@ -674,7 +684,7 @@ impl Document {
                     settled: object.settled,
                     extra: extra(object.key),
                 })
-                .collect(),
+            })),
             links: self.links.clone(),
             extra: self.extra.clone(),
         };

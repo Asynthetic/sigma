@@ -135,6 +135,17 @@ impl<T> Scene<T> {
         self.set_raised(Vec::new());
     }
 
+    /// An empty scene for later, which shares no ID with this one unless this one
+    /// grows by billions of objects until then.
+    pub fn successor(&self) -> Self {
+        let first = self.next_id + (1 << 32);
+        Self {
+            first_id: first,
+            next_id: first,
+            ..Self::default()
+        }
+    }
+
     /// Paints the selected objects in front of all others, in their current order.
     pub fn raise(&mut self, selection: &Selection) {
         let raised = self.raised.iter().copied();

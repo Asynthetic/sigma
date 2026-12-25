@@ -15,8 +15,19 @@ actions!(
     [
         Quit,
         CloseWindow,
-        OpenFolder,
+        New,
+        Open,
+        Save,
+        SaveAs,
+        RecoverWork,
+        Undo,
+        Redo,
+        Duplicate,
+        Remove,
         SelectAll,
+        Reveal,
+        LocateFile,
+        CheckFiles,
         Cancel,
         ZoomIn,
         ZoomOut,
@@ -29,9 +40,9 @@ actions!(
 
 pub fn run() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let directory = args.next().map(PathBuf::from);
+    let path = args.next().map(PathBuf::from);
     if args.next().is_some() {
-        eprintln!("Usage: visual-manager-native [directory]");
+        eprintln!("Usage: visual-manager-native [folder or workspace]");
         return ExitCode::FAILURE;
     }
     let opened = Rc::new(Cell::new(false));
@@ -44,10 +55,27 @@ pub fn run() -> ExitCode {
         cx.set_menus([
             Menu::new("Visual Manager").items([MenuItem::action("Quit Visual Manager", Quit)]),
             Menu::new("File").items([
-                MenuItem::action("Open Folder…", OpenFolder),
+                MenuItem::action("New Workspace", New),
+                MenuItem::action("Open Folder or Workspace…", Open),
+                MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
+                MenuItem::action("Save", Save),
+                MenuItem::action("Save As…", SaveAs),
+                MenuItem::separator(),
+                MenuItem::action("Recover Unsaved Work…", RecoverWork),
+                MenuItem::separator(),
+                MenuItem::action("Reveal in Finder", Reveal),
+                MenuItem::action("Locate Missing File…", LocateFile),
+                MenuItem::action("Look for Files Again", CheckFiles),
             ]),
-            Menu::new("Edit").items([MenuItem::action("Select All", SelectAll)]),
+            Menu::new("Edit").items([
+                MenuItem::action("Undo", Undo),
+                MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Duplicate", Duplicate),
+                MenuItem::action("Remove from Workspace", Remove),
+                MenuItem::action("Select All", SelectAll),
+            ]),
             Menu::new("View").items([
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
@@ -72,8 +100,14 @@ pub fn run() -> ExitCode {
             },
             move |window, cx| {
                 #[cfg(feature = "workloads")]
-                let (directory, objects) = crate::workload::arguments(directory);
-                let view = cx.new(|cx| WorkspaceView::new(directory, window, cx));
+                let (path, objects) = crate::workload::arguments(path);
+                let quietly = path.is_some();
+                let view = cx.new(|cx| WorkspaceView::new(path, window, cx));
+                if let Some(folder) = recovery_folder() {
+                    view.update(cx, |view, cx| {
+                        view.recover_from(folder, quietly, window, cx)
+                    });
+                }
                 #[cfg(feature = "workloads")]
                 crate::workload::start(&view, objects, window, cx);
                 view
@@ -102,13 +136,32 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// Only this app uses it, unlike the folders that the user chooses.
+fn recovery_folder() -> Option<PathBuf> {
+    if cfg!(feature = "workloads") {
+        return None; // A measurement leaves nothing behind.
+    }
+    let folder = "Library/Application Support/com.asynthetic.visual-manager.native/Recovery";
+    Some(std::env::home_dir()?.join(folder))
+}
+
 /// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-o", OpenFolder, None),
+        KeyBinding::new("cmd-n", New, None),
+        KeyBinding::new("cmd-o", Open, None),
+        KeyBinding::new("cmd-s", Save, None),
+        KeyBinding::new("cmd-shift-s", SaveAs, None),
+        KeyBinding::new("cmd-z", Undo, None),
+        KeyBinding::new("cmd-shift-z", Redo, None),
+        KeyBinding::new("cmd-d", Duplicate, None),
+        KeyBinding::new("backspace", Remove, None),
+        KeyBinding::new("delete", Remove, None),
+        KeyBinding::new("cmd-shift-r", Reveal, None),
+        KeyBinding::new("cmd-r", CheckFiles, None),
         KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("escape", Cancel, None),
         KeyBinding::new("cmd-=", ZoomIn, None),

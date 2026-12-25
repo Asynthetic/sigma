@@ -3955,6 +3955,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "visual-manager-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "visual-manager-media"
@@ -3975,6 +3979,7 @@ dependencies = [
  "gpui",
  "gpui_platform_macos",
  "image",
+ "serde_json",
  "visual-manager-core",
  "visual-manager-media",
 ]

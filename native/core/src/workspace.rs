@@ -146,6 +146,17 @@ impl Workspace {
         };
     }
 
+    /// An empty workspace to be filled on another thread and then put in the
+    /// place of this one. Its IDs are valid in neither the present contents nor
+    /// any that they get in the meantime.
+    pub fn successor(&self) -> Self {
+        Self {
+            scene: self.scene.successor(),
+            catalog: self.catalog.successor(),
+            ..Self::default()
+        }
+    }
+
     /// Replaces the contents with those of a document. IDs from before stay
     /// invalid. No file is looked at: every asset is [`Presence::Unchecked`].
     pub fn restore(&mut self, document: Document) {
@@ -417,6 +428,13 @@ impl Workspace {
         self.record(asset)?.pixels
     }
 
+    /// The files that could not be found.
+    pub fn absent(&self) -> Vec<Known> {
+        let is_absent =
+            |known: &Known| matches!(self.presence(known.id), Some(Presence::Absent(_)));
+        self.known().into_iter().filter(is_absent).collect()
+    }
+
     /// How many assets are absent, for each reason that occurs.
     pub fn absences(&self) -> HashMap<Absence, usize> {
         let mut counts = HashMap::new();
@@ -640,6 +658,15 @@ impl Workspace {
         self.note(Finding::Present(asset, found), &mut Applied::default());
         self.history.record_permanent();
         Ok(())
+    }
+
+    /// Reads another folder from now on, because the user says that the media
+    /// has moved there.
+    pub fn move_root(&mut self, path: PathBuf) {
+        if let Some(root) = &mut self.root {
+            root.path = path;
+            self.history.record_permanent();
+        }
     }
 
     /// Records that files belong together. Nothing about their objects changes.

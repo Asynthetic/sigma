@@ -127,7 +127,11 @@ pub fn open(contents: &Contents) -> Result<Document, LoadError> {
         }
     }
     drop(sample);
-    Ok(stored.resolve(best.1))
+    // The path that was saved may lead to the same folder through a link. It is
+    // the one that the user knows.
+    let saved = roots.last().and_then(|root| root.canonicalize().ok());
+    let root = best.1.filter(|root| root.canonicalize().ok() != saved);
+    Ok(stored.resolve(root))
 }
 
 fn revision(file: &File) -> io::Result<Option<Revision>> {
@@ -704,6 +708,15 @@ mod tests {
         }
         assert_eq!(root(at("desk/a.vmanager")), at("desk/media"));
         assert_eq!(root(at("project/a.vmanager")), at("project/media"));
+        // A link leads to the same place, so the familiar path is kept.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(at("project"), at("link")).unwrap();
+            assert_eq!(root(at("link/a.vmanager")), at("project/media"));
+            let linked = document(3, &at("link/media"));
+            save(&linked, &at("project/b.vmanager"), Replace::Nothing).unwrap();
+            assert_eq!(root(at("project/b.vmanager")), at("link/media"));
+        }
         // Both were moved.
         fs::rename(at("project"), at("renamed")).unwrap();
         assert_eq!(root(at("renamed/a.vmanager")), at("renamed/media"));

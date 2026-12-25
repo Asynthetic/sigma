@@ -123,8 +123,35 @@ pub fn compare(
     Some((findings, new))
 }
 
+/// The folder that has moved, if a file that was at `from` is now at `to`: where
+/// it was and where it is. A file with another name says nothing about others.
+pub fn moved_folder(from: &Path, to: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (mut old, mut new) = (from, to);
+    while let (Some(a), Some(b)) = (old.file_name(), new.file_name()) {
+        if a != b {
+            break;
+        }
+        (old, new) = (old.parent()?, new.parent()?);
+    }
+    (old != from && old != new).then(|| (old.into(), new.into()))
+}
+
+/// Of the files that were in the folder `old`, those which are in `new` under
+/// the same name and with the size that they had. The user still has to agree.
+pub fn moved_files(old: &Path, new: &Path, absent: Vec<Known>) -> Vec<(AssetId, Observation)> {
+    let find = |known: Known| {
+        let rest = known.locator.as_path().strip_prefix(old).ok()?;
+        let found = look(&new.join(rest)).ok()?;
+        let size = |revision: Option<Revision>| revision.map(|revision| revision.size);
+        let expected = size(known.revision);
+        let fits = expected.is_none() || expected == size(found.revision);
+        fits.then_some((known.id, found))
+    };
+    absent.into_iter().filter_map(find).collect()
+}
+
 /// Looks at one file. Links are not followed, as in a folder that is opened.
-fn look(path: &Path) -> io::Result<Observation> {
+pub fn look(path: &Path) -> io::Result<Observation> {
     let metadata = fs::symlink_metadata(path)?;
     match metadata.is_file() {
         true => Ok(discovery::observation(path.into(), Some(&metadata))),
@@ -223,4 +250,20 @@ fn is_mount_point(path: &Path) -> io::Result<bool> {
 #[cfg(not(unix))]
 fn is_mount_point(path: &Path) -> io::Result<bool> {
     Ok(path.parent().is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_was_found_again_says_where_its_folder_went() {
+        let moved = |from: &str, to: &str| moved_folder(Path::new(from), Path::new(to));
+        let folders = |old: &str, new: &str| Some((old.into(), new.into()));
+        assert_eq!(moved("/a/x/1.jpg", "/b/x/1.jpg"), folders("/a", "/b"));
+        assert_eq!(moved("/a/x/1.jpg", "/a/1.jpg"), folders("/a/x", "/a"));
+        assert_eq!(moved("/x/1.jpg", "/deep/x/1.jpg"), folders("/", "/deep"));
+        assert_eq!(moved("/a/1.jpg", "/a/2.jpg"), None);
+        assert_eq!(moved("/a/1.jpg", "/a/1.jpg"), None);
+    }
 }

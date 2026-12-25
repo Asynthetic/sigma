@@ -77,6 +77,9 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
 }
 
 pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window, cx: &mut App) {
+    if crate::reopen::is_requested() {
+        return crate::reopen::start(view, window);
+    }
     if options.objects == 0 {
         return crate::browse::start(view, window);
     }

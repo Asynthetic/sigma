@@ -243,6 +243,15 @@ impl Catalog {
         };
     }
 
+    /// An empty catalog for later, which shares no ID with this one unless this
+    /// one grows by billions of assets until then.
+    pub fn successor(&self) -> Self {
+        Self {
+            first_id: self.first_id + self.assets.len() as u64 + (1 << 32),
+            ..Self::default()
+        }
+    }
+
     /// Position of an asset in the order of first observation.
     pub(crate) fn index(&self, id: AssetId) -> Option<usize> {
         let index = usize::try_from(id.0.checked_sub(self.first_id)?).ok()?;

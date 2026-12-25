@@ -20,11 +20,7 @@ use visual_manager_core::{
     layout,
 };
 
-use crate::{
-    loader::{self, Image},
-    theme::Theme,
-    view::WorkspaceView,
-};
+use crate::{loader::Image, theme::Theme, view::WorkspaceView};
 
 /// Objects drawn individually in one frame. See the measurements in
 /// `docs/visual-manager/BENCHMARKS.md` before raising it.
@@ -234,8 +230,8 @@ fn paint_text(
         {
             let middle = area.origin.y + (area.size.height - CAPTION_LINE) / 2.0;
             let mut kind = kind.to_string_lossy().to_uppercase();
-            if let Some(failure) = view.failure(drawn.id) {
-                kind = format!("{kind} · {}", loader::describe(failure));
+            if let Some(remark) = view.remark(drawn.id) {
+                kind = format!("{kind} · {remark}");
             }
             line(kind.into(), theme.muted, middle, window);
         }
@@ -333,6 +329,7 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             };
             let at = to_canvas(event.position);
             view.canvas.press(view.workspace.scene(), at, press);
+            view.commit(); // Of a gesture that this press has ended.
             view.pressed = Some(event.button);
             view.point_at(at);
             cx.notify();
