@@ -9,6 +9,7 @@ use std::{
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
+use visual_manager_core::cache::Cache;
 use visual_manager_core::previews::{Failure, Job, Limits, Outcome, Source, TIERS, Work};
 use visual_manager_media::{self as media, MediaError};
 
@@ -29,9 +30,14 @@ pub const LIMITS: Limits = Limits {
 
 pub type Image = Arc<RenderImage>;
 
+/// The previews that this user's earlier sessions stored.
+pub fn cache() -> Cache {
+    Cache::disabled()
+}
+
 /// Does the work of a job. Blocks, so never call it on the main thread. A panic
 /// becomes a failure of that file, because one on a system thread ends the app.
-pub fn run(job: &Job, path: &Path) -> Outcome<Image> {
+pub fn run(job: &Job, path: &Path, _: &Cache) -> Outcome<Image> {
     #[cfg(feature = "workloads")]
     if path.starts_with(crate::workload::SYNTHETIC) {
         return crate::workload::synthetic(job, path);
