@@ -25,6 +25,26 @@ native/target/release/visual-manager-native "$smoke_root/missing"
 native/target/release/visual-manager-native "$smoke_root"
 ```
 
+## Image browsing
+
+Generate a folder of 1,000 mixed images. The copies are APFS clones, so they take about 100 MB.
+
+```sh
+library="$(mktemp -d /tmp/vm-library.XXXXXX)/images"
+cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --example library -- "$library" 1000
+native/target/release/visual-manager-native "$library"
+```
+
+1. Images should appear within half a second, nearest to the center first. Scroll steadily: new images should already be there. Scroll fast: placeholders fill in shortly after you stop.
+2. Press **Cmd+1**. All images should fill in within about seven seconds while panning and zooming stay smooth.
+3. Zoom into one image. It should become sharp in steps, without going blank.
+4. Press **Cmd+Option+D**, select an image and compare what it has with what it wants.
+5. Files that cannot be shown name the reason, such as `JPG · damaged`.
+6. Edit an image in another app and return. The new version should replace the old one without a gap.
+7. Quit while images are loading. The process should exit at once with status 0.
+
+Remove the folder with `rm -rf "$(dirname "$library")"`.
+
 ## Folder ingestion
 
 Create a mixed folder and a large one, then open the large one.
@@ -43,7 +63,7 @@ VISUAL_MANAGER_TRACE=1 native/target/release/visual-manager-native "$smoke_root/
 ```
 
 1. During the first two seconds the status bar should count up from `Reading large`. Pan, zoom and drag an object while it does. Nothing should jump, and the object should stay where it was dropped.
-2. Press **Cmd+O**, or use **File → Open Folder…**, and choose `mixed`. The large folder's objects should disappear. The status bar should end at `mixed · 3 files in 3 folders · 1 skipped link · 1 unreadable (locked: permission denied)`, with previews on `inner.png` and `valid.png` only.
+2. Press **Cmd+O**, or use **File → Open Folder…**, and choose `mixed`. The large folder's objects should disappear. The status bar should end at `mixed · 3 files in 3 folders · 1 skipped link · 1 unreadable (locked: permission denied)`, with previews on `inner.png` and `valid.png` only, and `PNG · no preview` on `broken.png`.
 3. Open the picker again and cancel. Nothing should change.
 4. Open `large` and choose another folder before it finishes. No object from `large` may appear afterwards.
 5. Relaunch on `large` and quit within a second. The process should exit at once with status 0.
@@ -61,6 +81,18 @@ native/scripts/measure-discovery.sh 1000
 native/scripts/measure-discovery.sh 10000
 native/scripts/measure-discovery.sh 100000
 ```
+
+## VM-03 record
+
+2026-12-24, same machine, release binary in a temporary app bundle, generated images only. Input was synthetic.
+
+| Step | Result |
+| --- | --- |
+| 1,000 files opened: JPEG, PNG, TIFF, HEIC, one with a rotation tag | Shown with correct proportions |
+| **Fit All** | Everything filled in |
+| Damaged, empty and unsupported files | Placeholders name the reason |
+| Quit about 0.4 s after launch, while loading | Exited with status 0 within 0.3 s |
+| Replacing, editing and deleting files | Covered by headless tests with real files |
 
 ## VM-02 record
 

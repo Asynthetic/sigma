@@ -28,14 +28,16 @@
 | `core/src/scene.rs` | Objects, paint order, selection, the linear visibility query and hit testing |
 | `core/src/layout.rs` | The slot each arriving object gets |
 | `core/src/canvas.rs` | Navigation, selection and direct manipulation as one gesture state |
+| `core/src/previews.rs` | Which previews to load, in what order and resolution, and which to keep |
+| `media/src/` | Reading, checking and decoding image files with ImageIO |
 | `core/src/density.rs` | What to draw individually and what to merge at a given zoom |
 | `core/src/workspace.rs` | Applying batches to the catalog and scene, and rejecting stale ones |
 | `src/desktop.rs` | Application start, actions, key bindings, menus and the window |
 | `src/view.rs` | The window's state: folder picker, ingestion timer, previews, toolbar and status |
 | `src/canvas.rs` | Painting the canvas and routing pointer input to the core |
 | `src/theme.rs` | Colors for light and dark appearance |
-| `src/workload.rs` | Frame measurements, compiled only with the `workloads` feature |
-| `src/thumbnail.rs` | Bounded PNG/JPEG preview decoding |
+| `src/workload.rs`, `src/browse.rs` | Frame and preview measurements, compiled only with the `workloads` feature |
+| `src/loader.rs` | Running preview jobs, limits, and turning pixels into GPUI images |
 | `src/trace.rs` | Opt-in main-thread timing for qualification runs |
 
 ```mermaid
@@ -44,9 +46,12 @@ flowchart LR
   slot --> readers["At most 2 reader threads"]
   readers -->|"queue of 4 batches"| tick["16 ms UI tick"]
   tick --> workspace["Catalog and scene"]
-  tick -->|"first 24 images"| previews["One preview batch at a time"]
-  previews --> viewport["Culled GPUI viewport"]
-  workspace --> viewport
+  workspace --> plan["Frame plan: what is on screen"]
+  plan --> viewport["GPUI canvas"]
+  plan -->|"demand, every frame"| previews["Preview scheduler"]
+  previews -->|"at most 6 wanted jobs"| media["ImageIO on system threads"]
+  media -->|"size, pixels, fingerprint"| previews
+  previews -->|"at most 8 MiB of new textures per frame"| viewport
 ```
 
 ### Discovery
@@ -78,14 +83,14 @@ flowchart LR
 | Spatial object | `ObjectId` | One placement on the canvas. Several can refer to one asset. Never reused within a scene. |
 | Locator | `Locator` | The native path as observed. Never canonicalized, case-folded or converted to UTF-8. Text for display is a separate, lossy conversion. |
 | Platform file | `Option<FileKey>` | Device and inode on Unix, otherwise absent. Evidence only: numbers can be reused, and some network filesystems invent them. |
-| Media resource | `MediaResourceId` | An asset plus a revision. Previews are keyed by it, and replacing the file behind a locator makes the old key obsolete. |
+| File revision | `Fingerprint` | Volume, file number, size, modification and change time. Previews carry the one they were read from. |
 
 The locator decides identity. A shared file key is reported and never merges assets.
 
 | Observation | Result |
 | --- | --- |
 | Same locator again, with or without a key | Same asset, nothing added |
-| Same locator, different file key | Same asset, new resource revision |
+| Same locator, different file key | Same asset, reported as replaced |
 | New locator, known file key (hard link or rename) | New asset that names the earliest match |
 | Names that differ only by case | Separate locators. A case-insensitive volume lists one of them; two spellings of one file share a key. |
 | Non-UTF-8 names | Separate locators even when they display identically. Tested end to end on Linux, since macOS volumes reject such names. |
@@ -98,12 +103,6 @@ A scan cannot tell a rename from a hard link, because the old name may still exi
 Opening a folder replaces the scene and catalog, resets the camera and selection, ends any gesture, and releases the previous previews from GPUI's atlas. While a folder is being read, new objects are only appended: camera, selection, positions and object IDs do not change.
 
 The view polls every 16 ms while a traversal is active and takes at most one queue (1,024 files) per tick. This bounds the work added to a frame and limits ingestion to about 60,000 files per second. A stalled traversal costs an empty poll per tick. Paths are hashed on the reader thread; hashing them on the UI thread caused an 18 ms stall when the catalog grew.
-
-Previews keep their VM-00 bounds: the first 24 supported files, decoded serially. One decoder runs per window. A request for a newer folder waits for the current image to finish, and only the latest request is kept.
-
-**Preview staleness.** Previews are published together, and only if their folder is still open. Each is keyed by the asset's revision when it was found, so a preview of an older revision is never drawn and its tile stays blank. The app observes each path once per folder, which leaves two gaps. A file replaced or edited between discovery and decoding shows its newer content under the older revision. A change after decoding stays invisible until the folder is reopened.
-
-**Decoder panics.** GPUI runs the decoder on a system dispatch queue, where a panic aborts the app. The corrupt files tested return errors and are skipped, but the decoders have not been fuzzed. VM-03 owns containment.
 
 ## Spatial engine (VM-02)
 
@@ -164,7 +163,7 @@ This describes GPUI 0.3.0 on macOS, read from the pinned source.
 
 GPUI does not coalesce input itself, but draws at most once per display tick. The renderer keeps three drawables, so a frame reaches the screen about 32 ms after its CPU work. Shortening that queue needs a GPUI fork.
 
-First-time images are uploaded inside `paint_image` on the main thread. A thousand new images in one frame took 64 ms. VM-03 limits uploads per frame.
+First-time images are uploaded inside `paint_image` on the main thread. A thousand new images in one frame took 64 ms, which is why the [image system](#image-system-vm-03) limits uploads per frame.
 
 **Diagnostics.** **Cmd+Option+D** shows object counts and plan and paint time in the status bar. The `workloads` feature adds the runner described in [Benchmarks](BENCHMARKS.md#vm-02-spatial-engine) and is absent from normal builds.
 
@@ -177,6 +176,83 @@ First-time images are uploaded inside `paint_image` on the main thread. A thousa
 | Resize is always uniform | Media keeps its proportions. Cropping is a separate feature. |
 | Release keeps, Escape restores | An interrupted drag should not lose work |
 
+## Image system (VM-03)
+
+### Flow
+
+1. Every frame, the view turns the frame plan into demand: each visible image with its size in physical pixels, its distance from the center and whether it is selected. When nothing on screen is missing, up to 256 images around the screen are added.
+2. `Previews::want` replaces the previous demand, picks a resolution for each image and cancels jobs that no longer matter.
+3. `Previews::dispatch` hands out jobs while the limits allow. A job reads either the size of an image or its pixels.
+4. `Previews::complete` checks a result against the open folder and the file's fingerprint, stores it and releases what no longer fits.
+5. `Previews::paint` picks the best preview for each object. The object shows a placeholder with its file type, or the reason for a failure, until there is one.
+
+There is no stored queue. The next jobs are ranked from the current demand, so scrolling past a thousand images leaves nothing behind.
+
+### Order of work
+
+| Class | Work |
+| --- | --- |
+| 1 | Sizes of visible images, so that they get their proportions |
+| 2 | First previews: selected, then nearest to the center |
+| 3 | Sharper previews: selected, then nearest |
+| 4 | Checking files for changes |
+| 5 | Images around the screen |
+
+Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it.
+
+### Resolution
+
+Previews have a longest side of 64, 128, 256, 512, 1,024, 2,048 or 4,096 pixels. An image gets the smallest tier that covers its size on screen. While a sharper one loads, the previous one stays. Both stay in memory afterwards as long as there is room, so zooming back and forth does not load anything again. Beyond 4,096 pixels an image is magnified. Tiles for deep zoom are not implemented.
+
+If everything on screen does not fit into memory, all visible images use a lower tier. Raising it again needs a quarter of the budget to spare, which prevents loading and dropping in turns.
+
+### Limits
+
+| Limit | Value | Enforced by |
+| --- | ---: | --- |
+| Preview pixels held | 256 MiB | Eviction: off screen first, oldest first, then redundant tiers |
+| Estimated memory of running decoders | 256 MiB, or one larger job alone | Dispatch |
+| Jobs with wanted results | 6 | Dispatch |
+| Jobs in total, with cancelled ones that have not returned | 12 | Dispatch |
+| New textures per frame | 8 MiB, or one larger preview | `paint`, which falls back to a preview the GPU has |
+| Encoded file, source pixels | 256 MiB, 128 megapixels | Media crate |
+
+GPUI keeps the pixels of each image in memory after uploading them, so a visible preview takes its size twice. GPUI also keeps up to 64 MiB of textures that left the screen. These limits describe pixels and estimates. They are not the footprint of the process, which [Benchmarks](BENCHMARKS.md#memory) reports.
+
+### File revisions
+
+A preview belongs to the fingerprint of the file it was read from. The media crate compares the fingerprint before and after reading and discards the result if it changed.
+
+- When the window becomes active again, files on screen are checked. A changed file keeps its old preview until the new one is ready.
+- A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
+- Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
+
+### Failures
+
+| Failure | Behavior |
+| --- | --- |
+| Unsupported, damaged, too large, decoder panic | Named on the placeholder. Tried again only after the window was inactive. |
+| Unavailable, or changing while it is read | Three attempts, then as above. A previous preview stays. |
+| Cancelled | Not a failure |
+
+ImageIO fills in the missing part of a truncated file without reporting it, so the media crate checks the file structure itself. It detects missing data, not altered data.
+
+A panic is caught and becomes a failure of that file. A crash or endless loop inside ImageIO is not contained. That needs a separate process.
+
+### Formats
+
+JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images. RAW files are not read: ImageIO recognizes many of them, but there is no test corpus. Embedded thumbnails are not used, because they can be outdated or cropped.
+
+### Decisions
+
+| Decision | Reason |
+| --- | --- |
+| ImageIO instead of the `image` crate | Up to 2.7 times faster and a sixth of the memory for JPEG, plus HEIC. PNG is up to 1.5 times slower. |
+| Rank from demand instead of a priority queue with generations, as the Tauri app has | Obsolete requests cannot pile up, and there is one place that decides |
+| Six jobs | Eight were faster for a full overview, but leave little for the main thread and other apps |
+| Previews in memory only | A cache on disk needs a location, a size limit and cleanup. It belongs with VM-04. |
+| A separate media crate | The unsafe ImageIO calls stay in one small place that is tested without a window |
+
 ## GPUI selection and open questions
 
 The evaluated dependencies are the standalone, Apache-2.0 GPUI 0.3.0 and its macOS backend, with a committed lockfile. The [upstream repository](https://github.com/zed-industries/gpui) documents Metal on Apple, DirectX 11 on Windows, and wgpu-backed Linux/FreeBSD paths. This slice directly selects the macOS backend. The umbrella platform package's Linux accessibility dependency could not resolve against the local offline cache. Validate Linux and Windows separately when they are in scope. The legacy Rust pin remains 1.96.1. GPUI's macro build used unstable `trim_prefix` on that pin and compiled with stable Rust 1.100.1. Runtime Metal shader compilation uses the backend's published `runtime_shaders` feature. The `font-kit` feature is also required: without it the backend selects a no-op text system and draws no text. VM-00 omitted it, so its labels and footer were never visible.
@@ -187,4 +263,4 @@ Keep GPUI for the macOS slice because it provides a native interaction loop with
 
 ### Task lifetime
 
-The workspace retains the foreground GPUI task handle so dropping the view cancels its coordinator and drops any awaited background task handle. App quit and view drop stop discovery and set the preview cancellation flag. The serial thumbnail loop checks that flag before each decode, and the foreground task checks it again before publishing. A synchronous filesystem call or decoder already in flight may finish its current operation. Teardown never waits for that work. At most 24 previews are requested. Those downscaled previews retain at most 672 KiB of BGRA pixel payload before GPUI atlas allocation and bookkeeping. Each decode reads at most 8 MiB plus one overflow byte, rejects dimensions above 4,096 on either axis, and requests a 64 MiB decoder allocation limit. Decoder overhead and GPU memory are outside the preview payload bound.
+Dropping the view cancels ingestion and every preview job. App quit does the same. Teardown never waits for a file system call or a decoder that is already running.
