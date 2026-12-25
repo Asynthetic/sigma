@@ -61,17 +61,25 @@ native/scripts/measure-discovery.sh 100000
 
 ## VM-01 record
 
-2026-12-24, macOS 27.3.1 (26C91), Apple M5, 16 GB. An agent drove the release binary in a temporary app bundle through background window control.
+2026-12-24, macOS 27.3.1 (26C91), Apple M5, 16 GB. An agent drove the release binary in a temporary app bundle through background window control. Key chords were synthetic events sent to the app's window, not presses on a physical keyboard.
+
+A full read takes under two seconds, too short to act in. Steps marked † used the same binary with a preloaded shim that delays each metadata read or image open, which imitates a slow volume.
 
 | Step | Result |
 | --- | --- |
 | Labels, footer, recursion, skipped link, unreadable folder, corrupt image, previews | Seen as described |
-| Drag a tile, pan, zoom out to 55% | Worked, and the moved tile kept its place |
-| **File → Open Folder…** | Native panel opened |
+| **Cmd+O** and **File → Open Folder…** | Native panel opened |
+| Cancel in the panel | Panel closed, nothing changed |
+| Open in the panel | Folder opened |
+| Select and drag a tile, pan, zoom while the footer said `Reading` † | All worked, and the moved tile kept its place |
+| Replace a 100,000-entry folder while it was being read † | Only tiles from the new folder remained, with previews |
+| **Cmd+Q** and **Cmd+W** while reading † | Exited with status 0 |
+| **Cmd+Q** and **Cmd+W** while previews were decoding † | Exited with status 0 |
+| Red window control while reading † | Exited with status 0 |
 | **File → Close Window**, with the panel still open | Process exited |
 | Quit by Apple event about 0.9 s into reading 100,000 files | Three of three runs exited with status 0 within 20 ms |
 
-Not exercised by hand: choosing or cancelling in the native panel, the Cmd+O, Cmd+Q and Cmd+W keys, the red window control, and gestures while files are arriving. Headless GPUI tests cover choosing, cancelling and gestures during ingestion through simulated events.
+Rapid replacement was driven by a [self-cycling build](BENCHMARKS.md#repeated-folder-changes), because the panel is too slow to operate. An operator should still repeat the shortcuts on a physical keyboard and the gestures on a trackpad.
 
 ## Release startup and RSS
 

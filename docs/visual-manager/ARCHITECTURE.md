@@ -50,7 +50,7 @@ flowchart LR
 | Limits | The app reads at most 100,000 entries and 16 levels below the root. Every entry counts, including folders, links and errors, so the limit also bounds the folders waiting to be visited. |
 | Batches | At most 256 observations, or whatever is ready at the first entry after 50 ms. Each batch carries running totals, and the last carries the outcome. |
 | Backpressure | Four batches may wait. The reader then blocks until the UI takes one, or until its receiver is dropped. |
-| Threads | At most two readers exist per window. If both are stuck, one request waits and a newer one replaces it. |
+| Threads | At most two readers exist per window. If both are stuck, one request waits and a newer one replaces it. A panic ends its traversal as interrupted, and the thread returns to the pool. |
 | Order | Breadth first, one folder open at a time. Batches are sorted internally; order across batches follows the filesystem. |
 | Symlinks | Counted and never followed, whether they point to files or folders. A root that is itself a link is rejected with a reason. |
 | Errors | An unreadable folder or entry is counted, the first one is named, and traversal continues. An unusable root ends the traversal with a reason. |
@@ -60,7 +60,7 @@ flowchart LR
 
 **Cancellation limits.** Cancellation is checked between entries and while the queue is full. It cannot interrupt a system call. A `readdir` or `lstat` blocked on an unreachable network volume keeps its reader thread until the kernel returns. The UI, window close and quit never wait for it, but two such calls hold back later folders, and the footer stays at zero files meanwhile. Up to 255 files already found can also wait behind a stalled call, because age is checked only when an entry arrives.
 
-**Remaining race.** Discovery checks that a folder is not a link and then opens it by path. Something that swaps the folder for a link between those calls can redirect that one read. Closing the gap needs descriptor-relative traversal. Discovery is not a sandbox.
+**Remaining race.** Discovery checks that a folder is not a link and then opens it by path. Something that swaps the folder for a link between those calls can redirect that one read. Preview decoding has the same gap: it reopens the file by path and refuses a link only in the last component, so a swapped parent folder can redirect it. Both only read. Closing the gap needs descriptor-relative access. Discovery is not a sandbox.
 
 ### Identity
 
@@ -92,6 +92,10 @@ Opening a folder replaces the scene and catalog, resets the camera and selection
 The view polls every 16 ms while a traversal is active and takes at most one queue (1,024 files) per tick. This bounds the work added to a frame and limits ingestion to about 60,000 files per second. A stalled traversal costs an empty poll per tick. Paths are hashed on the reader thread; hashing them on the UI thread caused an 18 ms stall when the catalog grew.
 
 Previews keep their VM-00 bounds: the first 24 supported files, decoded serially. One decoder runs per window. A request for a newer folder waits for the current image to finish, and only the latest request is kept.
+
+**Preview staleness.** Previews are published together, and only if their folder is still open. Each is keyed by the asset's revision when it was found, so a preview of an older revision is never drawn and its tile stays blank. The app observes each path once per folder, which leaves two gaps. A file replaced or edited between discovery and decoding shows its newer content under the older revision. A change after decoding stays invisible until the folder is reopened.
+
+**Decoder panics.** GPUI runs the decoder on a system dispatch queue, where a panic aborts the app. The corrupt files tested return errors and are skipped, but the decoders have not been fuzzed. VM-03 owns containment.
 
 ## GPUI selection and open questions
 

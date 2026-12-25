@@ -26,6 +26,15 @@ Implementation is complete. [Architecture](ARCHITECTURE.md) describes the design
 
 Open qualification: a real unreachable network volume, a true cold disk, and input-to-frame latency.
 
+The closure review left these concerns to later phases:
+
+| Phase | Concern |
+| --- | --- |
+| VM-02 | Presented frame time and input-to-frame latency. Replacing a 100,000-file folder holds the main thread for up to about 11 ms while the old scene is freed. A spatial index, only on evidence. |
+| VM-03 | Source fingerprints, so a preview matches the file revision it is keyed by. Containing decoder panics. Viewport-driven previews. |
+| VM-04 | Persistent identity and rename evidence |
+| VM-06 | Filesystem watching, which no phase owned before. Descriptor-relative access, which matters more once the app writes files. |
+
 ### Recommended VM-02 scope
 
 1. **Measure frames first.** Record input-to-frame time while panning and zooming a populated scene. VM-01 measures main-thread availability, not presented frames.

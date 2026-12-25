@@ -152,6 +152,28 @@ Figures are the worst of three runs. Reading added at most about 4 ms to a tick.
 
 VM-01 also loads fonts, which the baseline did not. Five launches each on a busy desktop cannot separate that from noise.
 
+The closure review measured the final native code again with the same harness. No reboot preceded it, so the first launch is not a cold start.
+
+| Workload | First launch | Warm launches | RSS after 5 s, six launches |
+| --- | ---: | ---: | ---: |
+| Idle, six samples | 495 ms | 201–239 ms | 78–86 MiB |
+| Populated, 24 previews | 257 ms | 194–222 ms | 76–100 MiB |
+
+The release binary was 14,743,920 bytes. The ranges overlap, so the harness does not resolve the cost of 24 previews.
+
+### Repeated folder changes
+
+Measured for the closure review on 2026-12-24, one run each. Folders alternate between a 100,000-entry tree and 24 or more images.
+
+| Run | Changes | Threads | Open files | Memory |
+| --- | ---: | ---: | ---: | --- |
+| Core only, replaced after 0–6 polls | 5,000 | 3 | 8 | RSS 5.4–5.7 MiB, flat |
+| Core only, read to the end | 40 | 3 | 8 | RSS 72–110 MiB, no growth after the 16th |
+| GPUI app, every 300 ms, so the tree never finishes | 180 | 10–15 | 46–47 | Footprint 154–170 MB, flat |
+| GPUI app, every 2.5 s, so everything finishes | 21 | 8–13 | 44–45 | Footprint 68–178 MB, rising and falling with the open folder |
+
+The core figures include the main thread. In the app, never more than one reader was busy right after a change, and all 24 previews were released each time they had been shown. Opening a folder held the main thread for at most 2.2 ms in the fast run and 10.6 ms after a full read, when the old scene is freed. The app runs used a scratch build that opens the next folder on a timer and is otherwise the same code.
+
 ### Linear visibility
 
 Run alternately with the baseline, the unchanged linear query took 57.6 µs before and 58.7 µs after at 100,000 objects. Samples taken straight after heavy work were up to twice as slow in both builds. No spatial index was added.
@@ -160,7 +182,7 @@ Run alternately with the baseline, the unchanged linear query took 57.6 µs befo
 
 | Check | Result |
 | --- | --- |
-| Native core, Rust 1.100.1 and 1.96.1 | 31 tests passed on macOS. A further non-UTF-8 test runs on Linux only. |
+| Native core, Rust 1.100.1 and 1.96.1 | 32 tests passed on macOS. A further non-UTF-8 test runs on Linux only. |
 | GPUI target | 10 tests passed, 7 of them driving the real view headlessly |
 | Repeat runs | Both native suites passed 25 consecutive times |
 | Native formatting, Clippy with `-D warnings`, locked release build | Passed |
