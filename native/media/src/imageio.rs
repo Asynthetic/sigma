@@ -3,11 +3,12 @@
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGDataProvider, CGImage,
-    CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
+    CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceAdobeRGB1998, kCGColorSpaceSRGB,
 };
 use objc2_image_io::{
     CGImageSource, kCGImagePropertyHasAlpha, kCGImagePropertyOrientation,
@@ -64,6 +65,12 @@ impl Source {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Copied if ImageIO still holds on to them.
+    pub fn into_bytes(self) -> Vec<u8> {
+        drop(self.source);
+        Arc::try_unwrap(self.bytes).unwrap_or_else(|bytes| bytes.to_vec())
     }
 
     /// Reads the format and the oriented size, and rejects images over
@@ -127,12 +134,14 @@ impl Source {
         }
     }
 
-    /// Decodes the primary image, oriented, with its longest side at most
-    /// `max_pixel`. An embedded thumbnail is never used: it may be smaller than
-    /// requested, stale or cropped.
-    pub fn thumbnail(&self, max_pixel: u32) -> Result<CFRetained<CGImage>, MediaError> {
+    /// Decodes the primary image with its longest side at most `max_pixel`.
+    pub fn picture(
+        &self,
+        max_pixel: u32,
+        picture: Picture,
+    ) -> Result<CFRetained<CGImage>, MediaError> {
         let max_pixel = CFNumber::new_i64(max_pixel.into());
-        let yes = CFBoolean::new(true);
+        let flag = |value| CFBoolean::new(value);
         // SAFETY: the options have the boolean and number values ImageIO
         // documents.
         unsafe {
@@ -143,13 +152,30 @@ impl Source {
                     kCGImageSourceCreateThumbnailWithTransform,
                     kCGImageSourceThumbnailMaxPixelSize,
                 ],
-                &[CFBoolean::new(false), yes, yes, &max_pixel],
+                &[
+                    flag(false),
+                    flag(picture != Picture::Embedded),
+                    flag(picture != Picture::Stored),
+                    &max_pixel,
+                ],
             );
             self.source
                 .thumbnail_at_index(self.source.primary_image_index(), Some(options.as_opaque()))
         }
         .ok_or(MediaError::Corrupt)
     }
+}
+
+/// Which picture of a file to decode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    /// The image itself, oriented for display.
+    Image,
+    /// The image itself, as it is stored.
+    Stored,
+    /// The embedded thumbnail, oriented for display. It may be smaller than
+    /// requested, stale or cropped, so the caller has to check it first.
+    Embedded,
 }
 
 /// Gives back the provider's reference to the encoded bytes.
@@ -163,10 +189,37 @@ fn integer(properties: &Dictionary, key: &CFString) -> Option<i64> {
     properties.get(key)?.downcast_ref::<CFNumber>()?.as_i64()
 }
 
+/// How to draw a decoded picture.
+#[derive(Clone, Copy)]
+pub struct Drawing {
+    /// An EXIF orientation, 1 to 8, that still has to be applied.
+    pub orientation: u8,
+    /// What colors without a profile mean. They are sRGB otherwise.
+    pub adobe_rgb: bool,
+}
+
+impl Drawing {
+    pub const PLAIN: Self = Self {
+        orientation: 1,
+        adobe_rgb: false,
+    };
+}
+
 /// Draws into tight sRGB rows and undoes the premultiplication that a bitmap
 /// context requires.
-pub fn straight_srgb(image: &CGImage) -> Result<(u32, u32, Vec<u8>), MediaError> {
-    let (width, height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+pub fn straight_srgb(image: &CGImage, drawing: Drawing) -> Result<(u32, u32, Vec<u8>), MediaError> {
+    let (stored_width, stored_height) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let (width, height) = match drawing.orientation {
+        5..=8 => (stored_height, stored_width),
+        _ => (stored_width, stored_height),
+    };
+    let tagged = match drawing.adobe_rgb {
+        // SAFETY: the name is an immutable string exported by CoreGraphics.
+        true => CGColorSpace::with_name(Some(unsafe { kCGColorSpaceAdobeRGB1998 }))
+            .and_then(|space| CGImage::new_copy_with_color_space(Some(image), Some(&space))),
+        false => None,
+    };
+    let image = tagged.as_deref().unwrap_or(image);
     let mut bgra = vec![0; width * height * 4];
     // SAFETY: the name is an immutable string exported by CoreGraphics.
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }));
@@ -185,7 +238,18 @@ pub fn straight_srgb(image: &CGImage) -> Result<(u32, u32, Vec<u8>), MediaError>
     }
     .ok_or(MediaError::Corrupt)?;
     CGContext::set_blend_mode(Some(&context), CGBlendMode::Copy);
-    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+    CGContext::concat_ctm(
+        Some(&context),
+        upright(
+            drawing.orientation,
+            stored_width as f64,
+            stored_height as f64,
+        ),
+    );
+    let bounds = CGRect::new(
+        CGPoint::ZERO,
+        CGSize::new(stored_width as f64, stored_height as f64),
+    );
     CGContext::draw_image(Some(&context), bounds, Some(image));
     drop(context);
 
@@ -198,4 +262,20 @@ pub fn straight_srgb(image: &CGImage) -> Result<(u32, u32, Vec<u8>), MediaError>
         }
     }
     Ok((width as u32, height as u32, bgra))
+}
+
+/// Maps a stored picture of this size to the way it is displayed. The origin of
+/// CoreGraphics is at the bottom left.
+fn upright(orientation: u8, width: f64, height: f64) -> CGAffineTransform {
+    let (a, b, c, d, tx, ty) = match orientation {
+        2 => (-1., 0., 0., 1., width, 0.),
+        3 => (-1., 0., 0., -1., width, height),
+        4 => (1., 0., 0., -1., 0., height),
+        5 => (0., -1., -1., 0., height, width),
+        6 => (0., -1., 1., 0., 0., width),
+        7 => (0., 1., 1., 0., 0., 0.),
+        8 => (0., 1., -1., 0., height, 0.),
+        _ => (1., 0., 0., 1., 0., 0.),
+    };
+    CGAffineTransform { a, b, c, d, tx, ty }
 }
