@@ -378,3 +378,57 @@ fn closing_ends_the_thread_whatever_it_is_doing() {
         thread.join().unwrap();
     }
 }
+
+/// A frame that was queued before the size changed stays on screen after a pause.
+#[test]
+fn a_still_frame_has_the_size_that_was_asked_for_last() {
+    let options = Options {
+        max_pixel: 480,
+        ..Options::default()
+    };
+    let mut player = Player::open(fixture("count-h264-1080p30.mp4"), options);
+    let start = Instant::now();
+    player.play(start);
+    assert_eq!(first(&mut player, start).size().0, 480);
+    settle(&player);
+    player.reshape(1920, 0, start);
+    assert!(player.advance(start + 40 * MS).is_some());
+    player.pause(start + 40 * MS);
+    let still = first(&mut player, start);
+    assert_eq!((still.size().0, still.time.as_millis()), (1920, 33));
+    // Once, and not again and again.
+    assert!(!player.is_waiting());
+    player.pause(start);
+    assert!(!player.is_waiting() && player.advance(start + 80 * MS).is_none());
+}
+
+#[test]
+fn a_file_that_was_cut_short_has_changed_and_is_not_damaged() {
+    let mut failed = 0;
+    for name in [
+        "cut-to-black.mp4",
+        "count-h264-4k60.mp4",
+        "count-h264-1080p60.mkv",
+    ] {
+        for round in 0..4 {
+            let copy = Copy::with(name, &std::fs::read(fixture(name)).unwrap());
+            let mut player = Player::open(copy.0.clone(), Options::default());
+            let start = Instant::now();
+            first(&mut player, start);
+            player.play(start);
+            thread::sleep(MS * round * 4);
+            let file = std::fs::File::options().write(true).open(&copy.0);
+            file.unwrap().set_len(100).unwrap();
+            wait("the end", || {
+                player.advance(start + start.elapsed() * 10);
+                player.has_ended()
+            });
+            if let Some(error) = player.failure() {
+                assert_eq!(error, MediaError::ChangedWhileReading, "{name} {round}");
+                failed += 1;
+            }
+        }
+    }
+    // Some are in memory before they are cut.
+    assert!(failed > 0);
+}

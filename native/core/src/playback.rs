@@ -264,7 +264,8 @@ impl Session {
         };
     }
 
-    /// Whether the video is on screen. `clock` is the time to come back to.
+    /// Whether the video is on screen. `clock` is the time to come back to, which is
+    /// the beginning after the last frame.
     pub fn look(&mut self, visible: bool, clock: Duration, now: Instant) {
         let Some(subject) = self.subject.filter(|_| !visible) else {
             self.hidden = None;
