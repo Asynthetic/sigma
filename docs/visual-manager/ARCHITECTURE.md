@@ -408,7 +408,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplic
 - On a volume without hard links, a crash in the instant after the name was reserved leaves an empty file.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
-- The build is not an app bundle, so the Finder cannot open `.vmanager` files with it.
+- The Finder opens `.vmanager` files only with the [app bundle](NATIVE-PACKAGING.md), not with a plain build.
 
 ## GPUI selection and open questions
 

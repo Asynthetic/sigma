@@ -1,5 +1,7 @@
 # Native macOS smoke test
 
+This uses the plain executable. [Packaging](NATIVE-PACKAGING.md) covers the app bundle, the Finder and the Dock.
+
 Use an unlocked Apple Silicon desktop with Xcode selected. Record the commit, macOS build, CPU, RAM, display scale, and Rust version. Start from the repository root.
 
 ```sh

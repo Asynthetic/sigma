@@ -265,6 +265,16 @@ impl WorkspaceView {
         self.files.saving.is_some()
     }
 
+    /// A panel or question is on screen.
+    pub fn is_asking(&self) -> bool {
+        self.files.asking.is_some()
+    }
+
+    /// Something is being read that will replace the workspace.
+    pub fn is_opening(&self) -> bool {
+        self.files.opening.is_some()
+    }
+
     /// Takes note that another workspace is in the window now.
     pub fn arrived(&mut self, file: Option<Origin>) {
         self.files.workspace += 1;
@@ -499,7 +509,7 @@ impl WorkspaceView {
         }));
     }
 
-    fn explain(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn explain(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.ask(what, why, &["OK"], window, cx, |_, _, _, _| {});
     }
 
@@ -1826,6 +1836,29 @@ mod tests {
             offered,
             "the menu item is gone although the copy is still there"
         );
+    }
+
+    /// Whoever only starts the app from the Finder is never asked.
+    #[gpui::test]
+    fn work_that_was_not_offered_is_a_click_away(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(3), Fixture::new(0));
+        let folder = elsewhere.0.join("Recovery");
+        let mut earlier = Recovery::open(folder.clone()).unwrap();
+        earlier.write(Document::new(), None).unwrap();
+        drop(earlier);
+        let (view, cx) = open(media.0.clone(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.recover_from(folder.clone(), true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "it was started for something else"
+        );
+        let button = cx.debug_bounds("RECOVER").expect("a button");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        answer("Delete", cx);
+        assert!(cx.debug_bounds("RECOVER").is_none());
     }
 
     /// The disk is full once; the work must be copied as soon as it is possible.
