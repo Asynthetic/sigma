@@ -57,6 +57,8 @@ const HEAD: u64 = 4096;
 const TEMPORARIES: u32 = 8;
 /// Locking a file that was just created takes far less time than this.
 const NEW: Duration = Duration::from_secs(60);
+/// Longer than a save needs from taking a name to filling it.
+const RESERVED: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -435,10 +437,24 @@ fn sync_folder(_: &Path) -> io::Result<()> {
 /// Decides whether the target may be replaced, and returns its permissions.
 fn check_target(path: &Path, replace: Replace) -> Result<Option<fs::Permissions>, SaveError> {
     let failed = |error| SaveError::Io("check the existing file", error);
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(failed(error)),
+    let start = Instant::now();
+    let metadata = loop {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        };
+        // On a volume without hard links, another save may have just taken the name
+        // and be about to fill it.
+        let is_waiting = matches!(replace, Replace::Any)
+            && metadata.is_file()
+            && metadata.len() == 0
+            && is_new(&metadata)
+            && start.elapsed() < RESERVED;
+        if !is_waiting {
+            break metadata;
+        }
+        thread::sleep(Duration::from_millis(2));
     };
     if !metadata.is_file() {
         return Err(SaveError::NotAWorkspace);
@@ -554,16 +570,18 @@ fn remove_leftover(path: &Path) {
     }
     let Ok(file) = File::open(path) else { return };
     // An empty one may have been created just now, and not be locked yet.
-    let is_new = || {
-        let Ok(metadata) = file.metadata() else {
-            return true;
-        };
-        let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
-        metadata.len() == 0 && age.is_none_or(|age| age < NEW)
+    let may_be_starting = || {
+        let metadata = file.metadata();
+        metadata.map_or(true, |metadata| metadata.len() == 0 && is_new(&metadata))
     };
-    if file.try_lock().is_ok() && !is_new() && is_same(&file, path) {
+    if file.try_lock().is_ok() && !may_be_starting() && is_same(&file, path) {
         let _ = fs::remove_file(path);
     }
+}
+
+fn is_new(metadata: &fs::Metadata) -> bool {
+    let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
+    age.is_none_or(|age| age < NEW)
 }
 
 #[cfg(test)]
@@ -604,6 +622,7 @@ mod tests {
             let name = |entry: io::Result<fs::DirEntry>| entry.unwrap().file_name();
             let mut names: Vec<_> = entries
                 .map(|entry| name(entry).into_string().unwrap())
+                .filter(|name| !name.starts_with("._")) // From macOS on exFAT.
                 .collect();
             names.sort_unstable();
             names
@@ -918,6 +937,33 @@ mod tests {
         .unwrap();
         assert_eq!(load(&path), new);
         assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    /// As on exFAT, where the name is taken by an empty file first.
+    #[test]
+    fn simultaneous_first_saves_without_hard_links_all_succeed() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let documents: Vec<_> = (1..=6).map(|count| document(count, &folder.0)).collect();
+        for round in 0..100 {
+            let _ = fs::remove_file(&path);
+            let start = std::sync::Barrier::new(documents.len());
+            let save = |document| {
+                start.wait();
+                save_observed(document, &path, Replace::Any, |at| match at {
+                    Step::Link => Err(io::ErrorKind::Unsupported.into()),
+                    _ => Ok(()),
+                })
+            };
+            std::thread::scope(|scope| {
+                for document in &documents {
+                    let save = &save;
+                    scope.spawn(move || save(document).unwrap());
+                }
+            });
+            assert!(documents.contains(&load(&path)), "round {round}");
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
     }
 
     #[test]

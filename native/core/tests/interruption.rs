@@ -127,6 +127,7 @@ fn a_killed_process_leaves_whole_files_and_its_recovery_copy() {
     };
     let old = entries.filter(|entry| !is_new(entry));
     let mut names: Vec<_> = old.map(|entry| entry.file_name()).collect();
+    names.retain(|name| !name.to_string_lossy().starts_with("._")); // From macOS on exFAT.
     names.sort();
     assert_eq!(names, ["Recovery", "a.vmanager"]);
     fs::remove_dir_all(folder).unwrap();
