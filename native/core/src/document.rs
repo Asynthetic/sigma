@@ -32,7 +32,7 @@ use serde::{
 use serde_json::{Map, Value};
 
 use crate::{
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Turn},
     identity::{Locator, Revision},
     weigh::{self, Shape},
 };
@@ -49,7 +49,7 @@ pub const MAX_RECORDS: usize = 1_000_000;
 const MAX_VOLUMES: usize = 10_000;
 /// Farthest position and largest side. Beyond it, `f64` cannot tell positions
 /// apart that differ by less than a thousandth.
-const MAX_LENGTH: f64 = 1e12;
+pub const MAX_LENGTH: f64 = 1e12;
 /// Highest value of the two counters. JSON readers often cannot represent
 /// integers beyond 2^53.
 const MAX_COUNT: u64 = 1 << 53;
@@ -109,6 +109,7 @@ const SHAPE: Shape = Shape::Record(&[
                 ("width", Shape::Plain),
                 ("height", Shape::Plain),
                 ("settled", Shape::Plain),
+                ("rotation", Shape::Plain),
             ]),
         ),
     ),
@@ -191,6 +192,9 @@ pub struct Object {
     /// False while the object has the square it was placed in and still takes on
     /// the proportions of its media. True bounds are never adjusted.
     pub settled: bool,
+    /// How far the user turned the media, after the orientation that its file
+    /// asks for. The bounds are those of the turned media.
+    pub turn: Turn,
 }
 
 /// Files that belong together, such as the still and the motion part of a Live
@@ -405,8 +409,15 @@ struct WireObject {
     width: f64,
     height: f64,
     settled: bool,
+    /// Clockwise, in degrees. Written only when there is one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rotation: u16,
     #[serde(flatten)]
     extra: Extra,
+}
+
+fn is_zero(degrees: &u16) -> bool {
+    *degrees == 0
 }
 
 /// The lists are read as a whole, but written one record at a time.
@@ -522,6 +533,8 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
             asset: object.asset,
             bounds: Rect::new(object.x, object.y, object.width, object.height),
             settled: object.settled,
+            turn: Turn::from_degrees(object.rotation)
+                .ok_or_else(|| invalid("an object is turned by no right angle"))?,
         });
         remember(object.id, object.extra);
     }
@@ -811,6 +824,7 @@ impl Document {
                     width: object.bounds.width,
                     height: object.bounds.height,
                     settled: object.settled,
+                    rotation: object.turn.degrees(),
                     extra: extra(object.key),
                 })
             })),

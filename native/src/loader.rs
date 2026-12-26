@@ -13,8 +13,9 @@ use gpui::RenderImage;
 use image::{Frame, RgbaImage};
 use visual_manager_core::{
     cache::{self, Before, Cache, LARGEST_SIDE, OVERVIEW_SIDE, Picture},
-    identity::{AssetId, Fingerprint, Locator},
-    previews::{BATCH_TIME, Failure, Job, JobId, Limits, Outcome, Work},
+    geometry::Turn,
+    identity::{Fingerprint, Locator},
+    previews::{BATCH_TIME, Failure, Job, JobId, Limits, Outcome, Shown, Work},
 };
 
 use crate::{
@@ -106,17 +107,19 @@ pub fn clear_cache() -> std::io::Result<cache::Usage> {
 /// slow, or will never return.
 pub const BATCH_PATIENCE: Duration = Duration::from_millis(100);
 
-type Finished = (JobId, AssetId, Outcome<Image>);
+type Finished = (JobId, Shown, Outcome<Image>);
+/// A picture that is in memory, and how far to turn it for the one that is wanted.
+pub type Near = Option<(Image, Turn)>;
 
 /// Jobs that share a thread. Results can be collected while one is running.
 pub struct Batch {
-    waiting: Mutex<VecDeque<(Job, Locator)>>,
+    waiting: Mutex<VecDeque<(Job<Shown>, Locator, Near)>>,
     finished: Mutex<Vec<Finished>>,
     begun: Instant,
 }
 
 impl Batch {
-    pub fn new(jobs: Vec<(Job, Locator)>) -> Self {
+    pub fn new(jobs: Vec<(Job<Shown>, Locator, Near)>) -> Self {
         Self {
             waiting: Mutex::new(jobs.into()),
             finished: Mutex::default(),
@@ -131,8 +134,10 @@ impl Batch {
         let mut cheap = 0;
         while cheap == 0 || start.elapsed() < BATCH_TIME {
             let next = lock(&self.waiting).pop_front();
-            let Some((job, locator)) = next else { break };
-            let outcome = run(&job, locator.as_path(), cache);
+            let Some((job, locator, near)) = next else {
+                break;
+            };
+            let outcome = run(&job, locator.as_path(), near.as_ref(), cache);
             lock(&self.finished).push((job.id, job.asset, outcome));
             if matches!(job.work, Work::Decode(_)) {
                 break; // Always alone.
@@ -144,7 +149,7 @@ impl Batch {
 
     /// The results so far, and whatever has not begun as skipped.
     pub fn collect(&self) -> Vec<Finished> {
-        let skipped = |(job, _): (Job, Locator)| (job.id, job.asset, Outcome::Skipped);
+        let skipped = |(job, ..): (Job<Shown>, _, _)| (job.id, job.asset, Outcome::Skipped);
         let waiting = std::mem::take(&mut *lock(&self.waiting));
         let mut finished = std::mem::take(&mut *lock(&self.finished));
         finished.extend(waiting.into_iter().map(skipped));
@@ -162,18 +167,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Does the work of a job. Blocks, so never call it on the main thread. A panic
 /// becomes a failure of that file, because one on a system thread ends the app.
-pub fn run(job: &Job, path: &Path, cache: &Cache) -> Outcome<Image> {
+pub fn run(
+    job: &Job<Shown>,
+    path: &Path,
+    near: Option<&(Image, Turn)>,
+    cache: &Cache,
+) -> Outcome<Image> {
     #[cfg(feature = "workloads")]
     if path.starts_with(crate::workload::SYNTHETIC) {
         return crate::workload::synthetic(job, path);
     }
     let work = AssertUnwindSafe(|| match job.work {
+        Work::Load(_) | Work::Decode(_)
+            if let Some((image, by)) = near
+                && let Some(source) = job.source
+                && pictures::fingerprint(path)? == source.fingerprint =>
+        {
+            proceed(job)?;
+            Ok(ready(turned(image, *by), source.fingerprint))
+        }
         Work::Probe => probe(job, path, cache),
         Work::Load(side) => {
             let fingerprint = pictures::fingerprint(path)?;
             proceed(job)?;
             let stored = cache.picture(path, fingerprint, side);
-            Ok(stored.map_or(Outcome::Missing, |picture| decoded(picture, fingerprint)))
+            let turn = job.asset.turn;
+            Ok(stored.map_or(Outcome::Missing, |stored| {
+                decoded(stored, turn, fingerprint)
+            }))
         }
         Work::Decode(side) => decode(job, path, side, cache),
     });
@@ -193,7 +214,7 @@ pub fn run(job: &Job, path: &Path, cache: &Cache) -> Outcome<Image> {
 
 /// Finds out as little as necessary about a file: that it is the same as before,
 /// or what an earlier session knew about it, or what its header says.
-fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
+fn probe(job: &Job<Shown>, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
     let fingerprint = pictures::fingerprint(path)?;
     if job.source.is_some_and(|s| s.fingerprint == fingerprint) {
         return Ok(Outcome::Unchanged);
@@ -201,7 +222,8 @@ fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaE
     proceed(job)?;
     let side = job.side.min(OVERVIEW_SIDE);
     if let Some((source, picture)) = cache.overview(path, fingerprint, side)
-        && let Outcome::Decoded { bytes, preview, .. } = decoded(picture, fingerprint)
+        && let Outcome::Decoded { bytes, preview, .. } =
+            decoded(picture, job.asset.turn, fingerprint)
     {
         return Ok(Outcome::Found {
             source,
@@ -214,7 +236,12 @@ fn probe(job: &Job, path: &Path, cache: &Cache) -> Result<Outcome<Image>, MediaE
 }
 
 /// Decodes the file, at no less than what makes a complete overview entry.
-fn decode(job: &Job, path: &Path, side: u32, cache: &Cache) -> Result<Outcome<Image>, MediaError> {
+fn decode(
+    job: &Job<Shown>,
+    path: &Path,
+    side: u32,
+    cache: &Cache,
+) -> Result<Outcome<Image>, MediaError> {
     let before = Before::now(path, job.source.map(|source| source.fingerprint));
     let decoded_side = side.max(OVERVIEW_SIDE);
     let pixels = pictures::decode(path, decoded_side, &job.cancelled)?;
@@ -235,27 +262,48 @@ fn decode(job: &Job, path: &Path, side: u32, cache: &Cache) -> Result<Outcome<Im
     if side < decoded_side {
         picture = picture.reduced(side);
     }
-    Ok(decoded(picture, fingerprint))
+    Ok(decoded(picture, job.asset.turn, fingerprint))
 }
 
-fn proceed(job: &Job) -> Result<(), MediaError> {
+fn proceed(job: &Job<Shown>) -> Result<(), MediaError> {
     match job.cancelled.load(Ordering::Relaxed) {
         true => Err(MediaError::Cancelled),
         false => Ok(()),
     }
 }
 
-pub fn decoded(picture: Picture, fingerprint: Fingerprint) -> Outcome<Image> {
-    let bytes = picture.bgra.len() as u64;
-    // Named for RGBA, but GPUI reads the bytes as BGRA.
-    let Some(pixels) = RgbaImage::from_raw(picture.width, picture.height, picture.bgra) else {
-        return Outcome::Failed(Failure::Corrupt);
-    };
+/// A picture as its file has it, turned the way it is wanted.
+pub fn decoded(mut picture: Picture, turn: Turn, fingerprint: Fingerprint) -> Outcome<Image> {
+    if turn != Turn::None {
+        picture = Picture::turned(picture.width, picture.height, &picture.bgra, turn);
+    }
+    match image(picture) {
+        Some(image) => ready(image, fingerprint),
+        None => Outcome::Failed(Failure::Corrupt),
+    }
+}
+
+fn ready(image: Image, fingerprint: Fingerprint) -> Outcome<Image> {
     Outcome::Decoded {
         fingerprint,
-        bytes,
-        preview: Arc::new(RenderImage::new([Frame::new(pixels)])),
+        bytes: image.as_bytes(0).map_or(0, <[u8]>::len) as u64,
+        preview: image,
     }
+}
+
+fn image(picture: Picture) -> Option<Image> {
+    // Named for RGBA, but GPUI reads the bytes as BGRA.
+    let pixels = RgbaImage::from_raw(picture.width, picture.height, picture.bgra)?;
+    Some(Arc::new(RenderImage::new([Frame::new(pixels)])))
+}
+
+/// The same picture, turned further.
+pub fn turned(picture: &Image, by: Turn) -> Image {
+    let size = picture.size(0);
+    let sides = (size.width.0.unsigned_abs(), size.height.0.unsigned_abs());
+    let turned = |bgra| image(Picture::turned(sides.0, sides.1, bgra, by));
+    let turned = picture.as_bytes(0).and_then(turned);
+    turned.unwrap_or_else(|| picture.clone())
 }
 
 /// What to tell the user about a file that has no preview.
@@ -298,6 +346,8 @@ mod tests {
         let Reconciled::New { id: asset, .. } = observed else {
             panic!("{observed:?}");
         };
+        let turn = Turn::None;
+        let asset = Shown { asset, turn };
         let mut previews = Previews::new(LIMITS);
         previews.want([Demand {
             asset,
@@ -309,7 +359,7 @@ mod tests {
         let mut work = Vec::new();
         while let Some(job) = previews.dispatch() {
             work.push(job.work);
-            let batch = Batch::new(vec![(job, locator.clone())]);
+            let batch = Batch::new(vec![(job, locator.clone(), None)]);
             batch.run(cache);
             for (id, _, outcome) in batch.collect() {
                 previews.complete(id, outcome);
@@ -423,6 +473,69 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_in_memory_is_turned_instead_of_decoded_unless_the_file_changed() {
+        let name = format!("vm-loader-turn-{}", std::process::id());
+        let directory = Directory(std::env::temp_dir().join(name));
+        fs::create_dir(&directory.0).unwrap();
+        let path = directory.0.join("a.png");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures");
+        fs::copy(fixture.join("mock-image.png"), &path).unwrap();
+        let locator = Locator::new(path.clone());
+        let observed = Catalog::default().observe(Observation {
+            locator: locator.clone(),
+            file_key: None,
+            revision: None,
+        });
+        let Reconciled::New { id: asset, .. } = observed else {
+            panic!("{observed:?}");
+        };
+        // Unlike what is in the file.
+        let pixels = [[1, 0, 0, 255], [2, 0, 0, 255], [3, 0, 0, 255]].concat();
+        let near = image(Picture {
+            width: 3,
+            height: 1,
+            bgra: pixels,
+        });
+        let near = Some((near.unwrap(), Turn::Right));
+        let cache = Cache::disabled();
+        let mut previews = Previews::<Image, Shown>::new(LIMITS);
+        let turn = Turn::Right;
+        previews.want([Demand {
+            asset: Shown { asset, turn },
+            pixels: 100.0,
+            distance: 0.0,
+            selected: false,
+            visible: true,
+        }]);
+        let probe = previews.dispatch().unwrap();
+        previews.complete(probe.id, run(&probe, &path, near.as_ref(), &cache));
+        assert_eq!(previews.source(probe.asset).unwrap().width, 640);
+        let decode = previews.dispatch().unwrap();
+        let read = |near: &Near| match run(&decode, &path, near.as_ref(), &cache) {
+            Outcome::Decoded { preview, .. } => preview,
+            other => panic!("{other:?}"),
+        };
+        let turned = read(&near);
+        assert_eq!((turned.size(0).width.0, turned.size(0).height.0), (1, 3));
+        let expected = [[1, 0, 0, 255], [2, 0, 0, 255], [3, 0, 0, 255]].concat();
+        assert_eq!(bytes(&turned), expected);
+
+        // From the file it is the same as turning what the file has.
+        let from_file = read(&None);
+        let size = from_file.size(0);
+        assert_eq!((size.width.0, size.height.0), (72, 128));
+        let upright = pictures::decode(&path, 128, &AtomicBool::new(false)).unwrap();
+        let (width, height) = (upright.width, upright.height);
+        let upright = Picture::turned(width, height, &upright.bgra, Turn::Right);
+        assert_eq!(bytes(&from_file), upright.bgra);
+
+        let mut other = fs::read(&path).unwrap();
+        other.extend([0; 16]);
+        fs::write(&path, other).unwrap();
+        assert_eq!(bytes(&read(&near)), bytes(&from_file));
+    }
+
+    #[test]
     fn a_batch_gives_back_what_is_ready_and_what_has_not_begun() {
         let name = format!("vm-loader-batch-{}", std::process::id());
         let directory = Directory(std::env::temp_dir().join(name));
@@ -441,9 +554,10 @@ mod tests {
             let Reconciled::New { id, .. } = catalog.observe(seen) else {
                 panic!("a new file")
             };
-            files.push((id, locator));
+            let turn = Turn::None;
+            files.push((Shown { asset: id, turn }, locator));
         }
-        let mut previews = Previews::<Image>::new(LIMITS);
+        let mut previews = Previews::<Image, Shown>::new(LIMITS);
         previews.pace(100, Duration::from_micros(1));
         previews.pace(100, Duration::from_micros(1));
         previews.want(files.iter().enumerate().map(|(index, file)| Demand {
@@ -454,7 +568,10 @@ mod tests {
             visible: true,
         }));
         let jobs = previews.dispatch_batch().into_iter();
-        let jobs: Vec<_> = jobs.zip(files.iter().map(|file| file.1.clone())).collect();
+        let jobs = jobs
+            .zip(&files)
+            .map(|(job, file)| (job, file.1.clone(), None));
+        let jobs: Vec<_> = jobs.collect();
         assert_eq!(jobs.len(), 4);
         let batch = Batch::new(jobs);
         // Stopped after two of them.

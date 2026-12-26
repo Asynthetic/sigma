@@ -7,10 +7,11 @@
 //!
 //! Five identities stay apart:
 //!
-//! - [`AssetId`]: what is shown, on any number of objects.
+//! - [`Subject`]: what is shown, on any number of objects. Either an asset, or an
+//!   asset [`Shown`] in one of the ways that it can be turned.
 //! - [`Fingerprint`]: the revision of its file that something was read from.
 //! - [`JobId`]: one attempt to read it.
-//! - Asset, fingerprint and tier: one preview held in memory.
+//! - Subject, fingerprint and tier: one preview held in memory.
 //! - Whatever the UI toolkit names the texture it uploads for that preview.
 //!
 //! Three separate limits bound memory: previews held, estimated working memory
@@ -18,6 +19,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Debug,
+    hash::Hash,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -27,6 +30,7 @@ use std::{
 
 use crate::{
     cache::{LARGEST_SIDE, OVERVIEW_SIDE},
+    geometry::Turn,
     identity::{AssetId, Fingerprint},
 };
 
@@ -80,9 +84,43 @@ pub struct Limits {
     pub parked_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Demand {
+/// What a preview is of.
+pub trait Subject: Copy + Debug + Eq + Hash + Ord {
+    /// Whether making the preview takes another copy of its pixels.
+    fn is_copied(self) -> bool;
+}
+
+impl Subject for AssetId {
+    fn is_copied(self) -> bool {
+        false
+    }
+}
+
+/// An asset the way that some of its objects show it. Each way has previews of its
+/// own, because the canvas cannot turn what it paints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Shown {
     pub asset: AssetId,
+    pub turn: Turn,
+}
+
+impl Shown {
+    /// The other ways to show the same asset.
+    pub fn others(self) -> impl Iterator<Item = Self> {
+        let turns = Turn::ALL.into_iter().filter(move |&turn| turn != self.turn);
+        turns.map(move |turn| Self { turn, ..self })
+    }
+}
+
+impl Subject for Shown {
+    fn is_copied(self) -> bool {
+        self.turn != Turn::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Demand<K = AssetId> {
+    pub asset: K,
     /// Longest side on screen in physical pixels.
     pub pixels: f64,
     /// Screen distance from where the user is looking.
@@ -155,9 +193,9 @@ pub enum Work {
 }
 
 #[derive(Clone, Debug)]
-pub struct Job {
+pub struct Job<K = AssetId> {
     pub id: JobId,
-    pub asset: AssetId,
+    pub asset: K,
     pub work: Work,
     /// Longest side of the tier that is wanted.
     pub side: u32,
@@ -364,8 +402,8 @@ fn tier_for(pixels: f64) -> usize {
     TIERS.iter().position(enough).unwrap_or(TOP)
 }
 
-struct Running {
-    asset: AssetId,
+struct Running<K> {
+    asset: K,
     /// The first job of those that share a thread.
     batch: JobId,
     work: Work,
@@ -377,19 +415,19 @@ struct Running {
     abandoned: bool,
 }
 
-pub struct Previews<T> {
+pub struct Previews<T, K: Subject = AssetId> {
     limits: Limits,
-    entries: HashMap<AssetId, Entry<T>>,
+    entries: HashMap<K, Entry<T>>,
     /// Assets wanted by the current frame.
-    wanted: Vec<AssetId>,
+    wanted: Vec<K>,
     /// The most important assets that need work, best last. Assets that were left
     /// out are found when it runs empty.
-    shortlist: Vec<AssetId>,
+    shortlist: Vec<K>,
     /// Those that have waited longest, longest last.
-    overdue: Vec<AssetId>,
+    overdue: Vec<K>,
     /// Something on screen that comes next, as soon as there is enough memory.
-    blocked: Option<AssetId>,
-    running: HashMap<JobId, Running>,
+    blocked: Option<K>,
+    running: HashMap<JobId, Running<K>>,
     frame: u64,
     dispatches: u64,
     /// Incremented to have every file checked again before it is trusted.
@@ -403,7 +441,7 @@ pub struct Previews<T> {
     stats: Stats,
 }
 
-impl<T> Previews<T> {
+impl<T, K: Subject> Previews<T, K> {
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
@@ -447,8 +485,52 @@ impl<T> Previews<T> {
         self.check += 1;
     }
 
+    /// Whether anything is known about a subject.
+    pub fn knows(&self, asset: K) -> bool {
+        self.entries.contains_key(&asset)
+    }
+
+    /// Lets a subject that is not known yet begin with everything that is known
+    /// about `other`, which has the same file. `make` turns the largest preview of at
+    /// most `bytes` into one for the new subject, to show until its own is there.
+    pub fn adopt(&mut self, new: K, other: K, bytes: u64, make: impl FnOnce(&T) -> T) -> u64 {
+        if self.knows(new) {
+            return 0;
+        }
+        let Some(from) = self.entries.get(&other).filter(|e| e.source.is_some()) else {
+            return 0;
+        };
+        let entry = Entry {
+            source: from.source,
+            checked: from.checked,
+            failure: from.failure,
+            stored: from.stored,
+            ..Entry::new()
+        };
+        let small = |held: &&Held<T>| held.bytes <= bytes && from.current(held);
+        let held = from.held.iter().rev().find(small);
+        let made = held.map(|h| (h.tier, h.fingerprint, h.bytes, make(&h.preview)));
+        self.entries.insert(new, entry);
+        made.map_or(0, |(tier, fingerprint, bytes, preview)| {
+            self.hold(new, tier, fingerprint, bytes, preview);
+            bytes
+        })
+    }
+
+    /// The preview that a job would load or decode, if it is in memory for another
+    /// subject with the same file.
+    pub fn held(&self, other: K, job: &Job<K>) -> Option<&T> {
+        let (Work::Load(side) | Work::Decode(side)) = job.work else {
+            return None;
+        };
+        let (tier, fingerprint) = (tier_for(side.into()), job.source?.fingerprint);
+        let held = self.entries.get(&other)?.held.iter();
+        let mut same = held.filter(|held| held.tier == tier && held.fingerprint == fingerprint);
+        same.next().map(|held| &held.preview)
+    }
+
     /// Starts a frame, replacing the demand of the previous one.
-    pub fn want(&mut self, demands: impl IntoIterator<Item = Demand>) {
+    pub fn want(&mut self, demands: impl IntoIterator<Item = Demand<K>>) {
         self.park();
         self.frame += 1;
         self.uploaded_bytes = 0;
@@ -523,7 +605,7 @@ impl<T> Previews<T> {
     }
 
     /// Takes the next asset to work on, with what it needs.
-    fn take(&mut self) -> Option<(AssetId, Work)> {
+    fn take(&mut self) -> Option<(K, Work)> {
         if let Some(asset) = self.blocked.take()
             && let Some(work) = self.entries[&asset].next(self.check)
         {
@@ -550,7 +632,7 @@ impl<T> Previews<T> {
     }
 
     /// Takes the most important asset that fits beside the running jobs.
-    fn take_fitting(&mut self) -> Option<(AssetId, Work)> {
+    fn take_fitting(&mut self) -> Option<(K, Work)> {
         self.shortlist();
         let next = |asset| Some((asset, self.entries[&asset].next(self.check)?));
         let mut candidates = self.shortlist.iter().rev().copied().filter_map(next);
@@ -558,9 +640,22 @@ impl<T> Previews<T> {
         candidates.find(|&(asset, work)| self.fits(asset, work))
     }
 
-    fn fits(&self, asset: AssetId, work: Work) -> bool {
+    /// Estimated memory that a job takes while it runs.
+    fn needed_bytes(&self, asset: K, work: Work) -> u64 {
+        let entry = &self.entries[&asset];
+        let copy = match work {
+            Work::Load(side) | Work::Decode(side) if asset.is_copied() => {
+                // What it is made from can be as large as an overview entry.
+                entry.bytes(tier_for(side.max(OVERVIEW_SIDE).into()))
+            }
+            _ => 0,
+        };
+        entry.working_bytes(work) + copy
+    }
+
+    fn fits(&self, asset: K, work: Work) -> bool {
         let busy = self.working_bytes();
-        busy == 0 || busy + self.entries[&asset].working_bytes(work) <= self.limits.working_bytes
+        busy == 0 || busy + self.needed_bytes(asset, work) <= self.limits.working_bytes
     }
 
     /// Whether something waits for memory. If so, call [`Self::dispatch`] again
@@ -570,7 +665,7 @@ impl<T> Previews<T> {
     }
 
     /// Lists an asset whose next work depends on a job that has just finished.
-    fn relist(&mut self, asset: AssetId) {
+    fn relist(&mut self, asset: K) {
         let entry = &self.entries[&asset];
         let Some(work) = entry
             .next(self.check)
@@ -675,7 +770,7 @@ impl<T> Previews<T> {
 
     /// The next jobs, for one thread to run in this order: one that decodes, or
     /// several cheap ones. None if the limits do not allow any.
-    pub fn dispatch_batch(&mut self) -> Vec<Job> {
+    pub fn dispatch_batch(&mut self) -> Vec<Job<K>> {
         let mut jobs = Vec::from_iter(self.dispatch());
         let Some(first) = jobs.first() else {
             return jobs;
@@ -688,7 +783,7 @@ impl<T> Previews<T> {
                 && self.blocked.is_none()
                 && let Some((asset, work)) = self.take()
             {
-                bytes += self.entries[&asset].working_bytes(work);
+                bytes += self.needed_bytes(asset, work);
                 if !is_cheap(work) || bytes > BATCH_BYTES || !self.fits(asset, work) {
                     self.shortlist.push(asset);
                     break;
@@ -717,7 +812,7 @@ impl<T> Previews<T> {
     }
 
     /// The next job to run now, if the limits allow one.
-    pub fn dispatch(&mut self) -> Option<Job> {
+    pub fn dispatch(&mut self) -> Option<Job<K>> {
         let (threads, active) = self.threads();
         if active >= self.limits.jobs || threads >= self.limits.threads {
             return None;
@@ -739,9 +834,9 @@ impl<T> Previews<T> {
         Some(self.start(asset, work, None))
     }
 
-    fn start(&mut self, asset: AssetId, work: Work, batch: Option<JobId>) -> Job {
+    fn start(&mut self, asset: K, work: Work, batch: Option<JobId>) -> Job<K> {
         let entry = &self.entries[&asset];
-        let working_bytes = entry.working_bytes(work);
+        let working_bytes = self.needed_bytes(asset, work);
         let source = entry.source;
         let side = entry.want.tier.map_or(0, |tier| TIERS[tier]);
 
@@ -919,7 +1014,7 @@ impl<T> Previews<T> {
     }
 
     /// Keeps a preview, in place of any of the same tier or another revision.
-    fn hold(&mut self, asset: AssetId, tier: usize, fingerprint: Fingerprint, bytes: u64, new: T) {
+    fn hold(&mut self, asset: K, tier: usize, fingerprint: Fingerprint, bytes: u64, new: T) {
         let held = &mut self.entries.get_mut(&asset).expect("known").held;
         let stats = &mut self.stats;
         held.retain(|held| {
@@ -1007,7 +1102,7 @@ impl<T> Previews<T> {
     /// The best preview to paint in this frame for an asset shown at this size:
     /// the smallest that is large enough, or else the largest. Falls back to one
     /// that the GPU already has once the frame has uploaded its share.
-    pub fn paint(&mut self, asset: AssetId, pixels: f64) -> Option<&T> {
+    pub fn paint(&mut self, asset: K, pixels: f64) -> Option<&T> {
         let entry = self.entries.get_mut(&asset)?;
         let ideal = entry
             .held
@@ -1041,17 +1136,17 @@ impl<T> Previews<T> {
         self.postponed
     }
 
-    pub fn source(&self, asset: AssetId) -> Option<&Source> {
+    pub fn source(&self, asset: K) -> Option<&Source> {
         self.entries.get(&asset)?.source.as_ref()
     }
 
     /// Why an asset has no preview, or no newer one.
-    pub fn failure(&self, asset: AssetId) -> Option<Failure> {
+    pub fn failure(&self, asset: K) -> Option<Failure> {
         self.entries.get(&asset)?.failure
     }
 
     /// Longest sides of the previews held for an asset and of the one wanted.
-    pub fn tiers(&self, asset: AssetId) -> (Vec<u32>, Option<u32>) {
+    pub fn tiers(&self, asset: K) -> (Vec<u32>, Option<u32>) {
         self.entries
             .get(&asset)
             .map_or_else(Default::default, |entry| {
@@ -1062,7 +1157,7 @@ impl<T> Previews<T> {
 
     /// What the latest frame showed: each asset with the longest sides of its
     /// best preview and of the one it wants.
-    pub fn on_screen(&self) -> impl Iterator<Item = (AssetId, Option<u32>, Option<u32>)> {
+    pub fn on_screen(&self) -> impl Iterator<Item = (K, Option<u32>, Option<u32>)> {
         let shown = self
             .wanted
             .iter()
@@ -1080,7 +1175,7 @@ impl<T> Previews<T> {
         self.wanted.iter().all(|asset| !self.is_waiting(asset))
     }
 
-    fn is_waiting(&self, asset: &AssetId) -> bool {
+    fn is_waiting(&self, asset: &K) -> bool {
         let entry = &self.entries[asset];
         entry.want.visible && (entry.job.is_some() || entry.next(self.check).is_some())
     }
@@ -1100,13 +1195,13 @@ impl<T> Previews<T> {
     }
 }
 
-impl<T> Drop for Previews<T> {
+impl<T, K: Subject> Drop for Previews<T, K> {
     fn drop(&mut self) {
         self.clear();
     }
 }
 
-fn abandon(job: &mut Running, stats: &mut Stats) {
+fn abandon<K>(job: &mut Running<K>, stats: &mut Stats) {
     if !std::mem::replace(&mut job.abandoned, true) {
         job.cancelled.store(true, Ordering::Relaxed);
         stats.cancelled += 1;
@@ -1396,6 +1491,69 @@ mod tests {
         previews.complete(old.id, read(&old, 1));
         assert_eq!(previews.paint(ids[0], 500.0).unwrap().revision, 2);
         assert_eq!(previews.stats().stale, 1);
+    }
+
+    #[test]
+    fn a_turned_asset_begins_with_what_is_known_and_has_previews_of_its_own() {
+        let [asset] = assets(1)[..] else { panic!() };
+        let [upright, turned] = [Turn::None, Turn::Right].map(|turn| Shown { asset, turn });
+        assert_eq!(upright.others().count(), 3);
+        let demand = |asset, pixels| Demand {
+            asset,
+            pixels,
+            distance: 0.0,
+            selected: false,
+            visible: true,
+        };
+        let mut previews = Previews::<Image, Shown>::new(LIMITS);
+        let run = |previews: &mut Previews<Image, Shown>| {
+            let mut done = Vec::new();
+            while let Some(job) = previews.dispatch() {
+                let outcome = match job.work {
+                    Work::Probe => Outcome::Probed(source(1)),
+                    Work::Load(side) | Work::Decode(side) => Outcome::Decoded {
+                        fingerprint: fingerprint(1),
+                        bytes: u64::from(side) * 100,
+                        preview: Image { revision: 1, side },
+                    },
+                };
+                done.push((job.clone(), previews.stats().working_bytes));
+                previews.complete(job.id, outcome);
+            }
+            done
+        };
+        previews.want([demand(upright, 100.0)]);
+        run(&mut previews);
+        previews.want([demand(upright, 500.0)]);
+        let first = run(&mut previews);
+        assert_eq!(first.len(), 1);
+
+        // Only the small one may be turned at once.
+        assert_eq!(
+            previews.adopt(turned, upright, 128 * 100, |image| *image),
+            12_800
+        );
+        assert_eq!(
+            previews.adopt(turned, upright, 128 * 100, |image| *image),
+            0
+        );
+        assert_eq!(previews.stats().held_bytes, (128 + 512 + 128) * 100);
+        previews.want([demand(turned, 500.0)]);
+        assert_eq!(previews.paint(turned, 500.0).unwrap().side, 128);
+        // No probe, and the large one is there to be turned.
+        let work = run(&mut previews);
+        assert_eq!(work.len(), 1);
+        let (job, working) = &work[0];
+        assert_eq!(job.work, Work::Load(512), "it was decoded before");
+        assert_eq!(previews.held(upright, job).unwrap().side, 512);
+        let alone = previews.needed_bytes(upright, job.work);
+        assert!(*working > alone, "the copy counts as well");
+        assert_eq!(previews.paint(turned, 500.0).unwrap().side, 512);
+        // Nothing is known about it, so there is nothing to begin with.
+        let [_, other] = assets(2)[..] else { panic!() };
+        let [new, unknown] = [Turn::Half, Turn::None].map(|turn| Shown { asset: other, turn });
+        assert_eq!(previews.adopt(new, unknown, u64::MAX, |image| *image), 0);
+        assert!(!previews.knows(new));
     }
 
     #[test]
