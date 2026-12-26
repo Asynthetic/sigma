@@ -160,9 +160,13 @@ pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaErro
         Codec::ProRes => "ProRes".into(),
         Codec::Other(code) => {
             let code = code.to_be_bytes();
-            match code.iter().all(u8::is_ascii_graphic) {
-                true => String::from_utf8_lossy(&code).into_owned(),
-                false => "Unknown".into(),
+            match &code {
+                b"AVdh" => "DNxHR".into(),
+                b"AVdn" => "DNxHD".into(),
+                _ if code.iter().all(u8::is_ascii_graphic) => {
+                    String::from_utf8_lossy(&code).into_owned()
+                }
+                _ => "Unknown".into(),
             }
         }
     };
