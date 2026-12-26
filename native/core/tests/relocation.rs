@@ -66,6 +66,14 @@ fn workspace(path: &Path, media: &Path) {
     let mut files: Vec<_> = fs::read_dir(media)
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        // As discovery does. They all have one size and look like proof.
+        .filter(|path| {
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("._")
+        })
         .collect();
     files.sort();
     for (index, file) in files.into_iter().enumerate() {
