@@ -6,10 +6,10 @@ on:
   pull_request:
     # Native work is stacked: a pull request may target another feature branch.
     branches: [main, 'feat/**', 'qual/**']
-    paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
+    paths: ['native/**', 'public/fixtures/mock-image.png', 'public/logo.svg', 'LICENSE', '.github/workflows/native-macos.yml']
   push:
     branches: [main]
-    paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
+    paths: ['native/**', 'public/fixtures/mock-image.png', 'public/logo.svg', 'LICENSE', '.github/workflows/native-macos.yml']
 
 jobs:
   # Runs the test for file names that are not valid UTF-8, which macOS rejects.
@@ -75,13 +75,17 @@ jobs:
 
   native-macos:
     runs-on: macos-15
-    timeout-minutes: 30
+    # Checking the bundle builds the app twice more.
+    timeout-minutes: 45
     env:
       NATIVE_RUST: '1.100.1'
 
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The bundle takes its build number from the number of commits.
+          fetch-depth: 0
 
       - name: Install Rust
         run: rustup toolchain install "$NATIVE_RUST" --profile minimal --component clippy,rustfmt
@@ -116,3 +120,6 @@ jobs:
 
       - name: Build locked release
         run: cargo +"$NATIVE_RUST" build --locked --release --manifest-path native/Cargo.toml
+
+      - name: Check the app bundle
+        run: native/scripts/check-bundle.sh
