@@ -6,7 +6,7 @@
 //! move what is already placed, neighbours in the order stay close together, and
 //! the whole stays roughly square at any size.
 
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 
 pub const COLUMNS: usize = 8;
 pub const ROWS: usize = 6;
@@ -15,7 +15,8 @@ pub const SLOT: f64 = 160.0;
 /// Free space below a slot, which leaves room for a caption.
 pub const CAPTION: f64 = 24.0;
 const GAP: f64 = 16.0;
-const PAGE_GAP: f64 = 64.0;
+/// Free space between things that do not belong together.
+pub const PAGE_GAP: f64 = 64.0;
 
 const PITCH_X: f64 = SLOT + GAP;
 const PITCH_Y: f64 = SLOT + CAPTION + GAP;
@@ -48,6 +49,32 @@ pub fn first_slot_beyond(extent: Rect) -> Option<usize> {
     let ring = pages.ceil().max(0.0);
     // The slots of a ring lie to the right of or below all earlier rings.
     (ring <= MOST_PAGES).then(|| (ring as usize).pow(2) * COLUMNS * ROWS)
+}
+
+/// The places of a contact sheet, somewhat wider than high, from left to right and
+/// then down. The first one is at the origin.
+pub fn sheet(count: usize) -> impl ExactSizeIterator<Item = Rect> {
+    /// Width over height of a sheet that is filled.
+    const SHAPE: f64 = 1.5;
+    let columns = (count as f64 * SHAPE * PITCH_Y / PITCH_X).sqrt().ceil();
+    let columns = (columns as usize).clamp(1, count.max(1));
+    (0..count).map(move |index| {
+        let (x, y) = ((index % columns) as f64, (index / columns) as f64);
+        Rect::new(x * PITCH_X, y * PITCH_Y, SLOT, SLOT)
+    })
+}
+
+/// The upper left corners of where something of this size can go to be next to
+/// `others`, the best first: right, below, left and above. Otherwise it stays as
+/// close to `near` as it can.
+pub fn beside(others: Rect, near: Point, width: f64, height: f64) -> [Point; 4] {
+    let at = |x, y| Point { x, y };
+    [
+        at(others.right() + PAGE_GAP, near.y),
+        at(near.x, others.bottom() + CAPTION + PAGE_GAP),
+        at(others.origin.x - PAGE_GAP - width, near.y),
+        at(near.x, others.origin.y - CAPTION - PAGE_GAP - height),
+    ]
 }
 
 #[cfg(test)]
@@ -85,6 +112,33 @@ mod tests {
             assert!((first..first + 5000).all(|index| !slot(index).intersects(extent)));
         }
         assert_eq!(first_slot_beyond(Rect::new(0., 0., 1e12, 1.)), None);
+    }
+
+    #[test]
+    fn a_sheet_has_no_overlaps_and_a_handy_shape() {
+        assert_eq!(sheet(0).len(), 0);
+        for count in [1, 2, 3, 5, 48, 700, 10_000] {
+            let places: Vec<_> = sheet(count).collect();
+            assert_eq!(places.len(), count);
+            let origins = places
+                .iter()
+                .map(|p| (p.origin.x as i64, p.origin.y as i64));
+            assert_eq!(origins.collect::<HashSet<_>>().len(), count);
+            let extent = places.into_iter().reduce(Rect::union).unwrap();
+            assert_eq!(extent.origin, Point::default());
+            let aspect = extent.width / extent.height;
+            assert!((0.9..=3.4).contains(&aspect), "{aspect} for {count}");
+        }
+    }
+
+    #[test]
+    fn the_places_beside_something_do_not_touch_it() {
+        let others = Rect::new(-50., 30., 900., 400.);
+        let near = Point { x: 100., y: 100. };
+        for corner in beside(others, near, 300., 200.) {
+            let place = Rect::new(corner.x, corner.y, 300., 200.);
+            assert!(!place.intersects(others), "{place:?}");
+        }
     }
 
     #[test]

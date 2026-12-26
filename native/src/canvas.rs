@@ -120,9 +120,9 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
 /// The preview to show for each drawn object, if there is one.
 fn pictures(view: &mut WorkspaceView, plan: &Plan, scale: f64) -> Vec<Option<Image>> {
     let picture = |drawn: &Drawn| {
-        let asset = view.asset(drawn.id)?;
+        let shown = view.shown(drawn.id)?;
         let pixels = drawn.bounds.width.max(drawn.bounds.height) * scale;
-        view.previews.paint(asset, pixels).cloned()
+        view.previews.paint(shown, pixels).cloned()
     };
     plan.drawn.iter().map(picture).collect()
 }

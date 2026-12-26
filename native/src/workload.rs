@@ -23,7 +23,7 @@ use gpui::{
 use visual_manager_core::{
     cache::Picture,
     identity::Fingerprint,
-    previews::{Job, Outcome, Source, TIERS, Work},
+    previews::{Job, Outcome, Shown, Source, TIERS, Work},
 };
 
 use crate::{loader::Image, view::WorkspaceView};
@@ -352,7 +352,7 @@ pub fn at(samples: &mut [Duration], percent: usize) -> f64 {
 }
 
 /// Stands in for reading a file: a gradient unlike that of any other file.
-pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
+pub fn synthetic(job: &Job<Shown>, path: &Path) -> Outcome<Image> {
     let name = path.file_stem().and_then(|name| name.to_str());
     let index: usize = name.and_then(|name| name.parse().ok()).unwrap_or(0);
     let fingerprint = Fingerprint {
@@ -384,5 +384,5 @@ pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
         height,
         bgra: pixels,
     };
-    crate::loader::decoded(picture, fingerprint)
+    crate::loader::decoded(picture, job.asset.turn, fingerprint)
 }
