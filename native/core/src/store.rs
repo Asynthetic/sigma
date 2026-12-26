@@ -648,6 +648,7 @@ mod tests {
                 locator: Locator::new(root.join(format!("{index}.jpg"))),
                 revision: None,
                 pixels: None,
+                flagged: false,
             });
             document.objects.push(Object {
                 key: Key(2 * index + 2),

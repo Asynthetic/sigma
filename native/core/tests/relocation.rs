@@ -87,6 +87,7 @@ fn workspace(path: &Path, media: &Path) {
             revision: survey::look(&file).unwrap().revision,
             locator: Locator::new(file),
             pixels: None,
+            flagged: false,
         });
     }
     document.next_key = document.assets.len() as u64 + 1;

@@ -88,8 +88,18 @@ impl WorkspaceView {
         }
     }
 
+    /// Finds the matches again among the objects that are shown now, without going
+    /// to one of them.
+    pub fn search_again(&mut self, cx: &mut Context<Self>) {
+        self.search_and(false, cx);
+    }
+
     fn search(&mut self, cx: &mut Context<Self>) {
-        let objects = self.workspace.scene().objects().iter();
+        self.search_and(true, cx);
+    }
+
+    fn search_and(&mut self, go: bool, cx: &mut Context<Self>) {
+        let objects = self.workspace.scene().shown();
         let file = |id| Some((id, self.workspace.locator(id)?.clone()));
         let files: Vec<_> = objects.filter_map(|object| file(object.id)).collect();
         let Some(find) = &mut self.finding else {
@@ -104,7 +114,10 @@ impl WorkspaceView {
                 if let Some(find) = &mut view.finding {
                     find.matches = matches;
                     find.current = 0;
-                    view.show_match(cx);
+                    match go {
+                        true => view.show_match(cx),
+                        false => cx.notify(),
+                    }
                 }
             });
         }));
@@ -125,8 +138,8 @@ impl WorkspaceView {
         self.release();
         if let Some(find) = &self.finding
             && let Some(&id) = find.matches.get(find.current)
-            // It may have been removed since.
-            && self.workspace.scene().get(id).is_some()
+            // It may have been removed or hidden since.
+            && self.workspace.scene().is_shown(id)
         {
             self.canvas.select([id].into_iter().collect());
             self.canvas.show_selection(self.workspace.scene_mut());

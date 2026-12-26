@@ -37,6 +37,9 @@ const HANDLE: f64 = 7.0;
 /// Pictures of videos below this width have no mark.
 const MIN_BADGE_WIDTH: f64 = 40.0;
 const BADGE_GAP: f64 = 4.0;
+/// Marks of flagged objects, from the largest that fits: the width that an object
+/// needs on screen, and the diameter.
+const FLAGS: [(f64, f64); 3] = [(64.0, 12.0), (24.0, 8.0), (8.0, 4.0)];
 /// Lines that one notch of a mouse wheel stands for.
 const WHEEL_LINE: Pixels = px(18.0);
 
@@ -159,6 +162,9 @@ fn paint(
             {
                 window.paint_quad(fill(area, theme.tile));
             }
+            if let Some(mark) = flag_area(view, first) {
+                window.paint_quad(paint_flag(place(mark), &theme));
+            }
             (rest, images) = (&rest[1..], &images[1..]);
             continue;
         }
@@ -168,6 +174,9 @@ fn paint(
         window.paint_layer(|window| {
             for drawn in group {
                 window.paint_quad(fill(place(drawn.bounds), theme.tile));
+                if let Some(mark) = flag_area(view, drawn) {
+                    window.paint_quad(paint_flag(place(mark), &theme));
+                }
             }
         });
         rest = remaining;
@@ -175,6 +184,33 @@ fn paint(
 
     paint_text(view, plan, pictures, &theme, bounds, window, cx);
     paint_selection(view, plan, &theme, bounds, window);
+}
+
+/// Where the mark of a flagged object goes: its upper right corner. It is painted
+/// right after the object, so that whatever covers the object covers the mark.
+fn flag_area(view: &WorkspaceView, drawn: &Drawn) -> Option<Rect> {
+    if !view.workspace.is_flagged(view.asset(drawn.id)?) {
+        return None;
+    }
+    let bounds = drawn.bounds;
+    let side = bounds.width.min(bounds.height);
+    let (_, diameter) = FLAGS.into_iter().find(|&(needed, _)| side >= needed)?;
+    let gap = diameter / 2.0;
+    Some(Rect::new(
+        bounds.right() - diameter - gap,
+        bounds.origin.y + gap,
+        diameter,
+        diameter,
+    ))
+}
+
+/// The dark edge keeps it visible on a picture of the same color.
+fn paint_flag(area: Bounds<Pixels>, theme: &Theme) -> gpui::PaintQuad {
+    let mut quad = fill(area, theme.flag);
+    quad.corner_radii = (area.size.width / 2.0).into();
+    quad.border_widths = px(1.0).into();
+    quad.border_color = gpui::black().opacity(0.6);
+    quad
 }
 
 /// Where a picture goes in bounds that need not have its proportions: a file can

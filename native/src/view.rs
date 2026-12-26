@@ -21,16 +21,16 @@ use visual_manager_core::{
     previews::{Demand, Failure, JobId, Outcome, Previews},
     scene::ObjectId,
     survey::{Absence, Known},
-    workspace::{Ingestion, Presence, Workspace},
+    workspace::{Filter, Ingestion, Presence, Workspace},
 };
 
 use crate::{
     canvas::{FrameCost, canvas},
     desktop::{
         ActualSize, Cancel, CheckFiles, ClearCache, CloseWindow, Duplicate, FitAll, FitSelection,
-        LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove, Reveal, Save, SaveAs,
-        SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, ToggleDiagnostics, Undo, ZoomIn,
-        ZoomOut, describe_cleared,
+        LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove, RemoveFlag, Reveal, Save,
+        SaveAs, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, ShowFlagged,
+        ToggleDiagnostics, ToggleFlag, Undo, ZoomIn, ZoomOut, describe_cleared,
     },
     files::{self, Files, Ready},
     find::Find,
@@ -699,6 +699,39 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Runs a command that can change which objects are flagged.
+    fn flag(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Workspace, &mut Canvas) -> bool,
+    ) {
+        self.edit(cx, run);
+        if self.workspace.filter() != Filter::All && self.finding.is_some() {
+            self.search_again(cx);
+        }
+    }
+
+    /// Shows only what is flagged, or everything again.
+    fn show_flagged(&mut self, cx: &mut Context<Self>) {
+        self.release();
+        let filter = match self.workspace.filter() {
+            Filter::All => Filter::Flagged,
+            Filter::Flagged => Filter::All,
+        };
+        self.workspace.show(&mut self.canvas, filter);
+        if self.finding.is_some() {
+            self.search_again(cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether everything that is selected is flagged.
+    fn selection_is_flagged(&self) -> bool {
+        let selected = self.canvas.selection().ids();
+        let flagged = |&id| self.asset(id).is_some_and(|a| self.workspace.is_flagged(a));
+        !selected.is_empty() && selected.iter().all(flagged)
+    }
+
     /// Selects the next object on one side.
     fn step(&mut self, side: Side, cx: &mut Context<Self>) {
         self.release();
@@ -756,7 +789,8 @@ impl WorkspaceView {
                 .hover(move |style| style.bg(hover))
                 .child(label)
         };
-        let any = !self.workspace.scene().objects().is_empty();
+        let any = self.workspace.scene().shown().next().is_some();
+        let filtered = self.workspace.filter() != Filter::All;
         let selected = self.canvas.selection().ids().len();
         let zoom = self.canvas.camera().zoom() * 100.0;
         // Below 10%, whole numbers would hide most of the change.
@@ -800,12 +834,29 @@ impl WorkspaceView {
                         .text_color(theme.muted)
                         .child(format!("{selected} selected")),
                 )
+                .child({
+                    let label = match self.selection_is_flagged() {
+                        true => "Unflag",
+                        false => "Flag",
+                    };
+                    button("flag", label.into()).on_click(cx.listener(|view, _, _, cx| {
+                        view.flag(cx, Workspace::toggle_flag);
+                    }))
+                })
                 .child(
                     button("fit-selection", "Fit Selection".into()).on_click(cx.listener(
                         |view, _, _, cx| {
                             view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()))
                         },
                     )),
+                )
+            })
+            .when(filtered || self.workspace.flagged() > 0, |bar| {
+                let label = format!("Flagged · {}", self.workspace.flagged());
+                bar.child(
+                    button("show-flagged", label.into())
+                        .when(filtered, |button| button.bg(hover).text_color(theme.accent))
+                        .on_click(cx.listener(|view, _, _, cx| view.show_flagged(cx))),
                 )
             })
             .when(any, |bar| {
@@ -886,6 +937,9 @@ impl WorkspaceView {
         if let Some(remark) = self.remark(object) {
             text.push_str(&format!(" · {remark}"));
         }
+        if self.selection_is_flagged() {
+            text.push_str(" · flagged");
+        }
         Some(text)
     }
 
@@ -907,10 +961,14 @@ impl WorkspaceView {
 
     /// Shown in the middle of a canvas without objects.
     fn message(&self, theme: &Theme) -> Option<AnyElement> {
-        if !self.workspace.scene().objects().is_empty() {
+        if self.workspace.scene().shown().next().is_some() {
             return None;
         }
         let (title, detail) = match self.workspace.ingestion() {
+            _ if !self.workspace.scene().objects().is_empty() => (
+                "Nothing is flagged",
+                "Press ⇧F to show everything, and F to flag what is selected.".into(),
+            ),
             _ if self.notice.is_some() => ("Something went wrong", self.status()),
             Ingestion::None => (
                 "Open a folder to see its files, or a workspace",
@@ -952,6 +1010,7 @@ impl Render for WorkspaceView {
         let theme = Theme::new(window.appearance());
         div()
             .track_focus(&self.focus)
+            .key_context("Workspace")
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
@@ -982,13 +1041,19 @@ impl Render for WorkspaceView {
                 }))
             })
             .when(self.workspace.can_undo(), |div| {
-                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.edit(cx, Workspace::undo)))
+                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.flag(cx, Workspace::undo)))
             })
             .when(self.workspace.can_redo(), |div| {
-                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.edit(cx, Workspace::redo)))
+                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.flag(cx, Workspace::redo)))
             })
             .when(!self.canvas.selection().ids().is_empty(), |div| {
-                div.on_action(cx.listener(|view, _: &Duplicate, _, cx| {
+                div.on_action(cx.listener(|view, _: &ToggleFlag, _, cx| {
+                    view.flag(cx, Workspace::toggle_flag);
+                }))
+                .on_action(cx.listener(|view, _: &RemoveFlag, _, cx| {
+                    view.flag(cx, |workspace, canvas| workspace.flag(canvas, false));
+                }))
+                .on_action(cx.listener(|view, _: &Duplicate, _, cx| {
                     view.edit(cx, Workspace::duplicate);
                 }))
                 .on_action(cx.listener(|view, _: &Remove, _, cx| {
@@ -1007,6 +1072,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
                 view.command(cx, |canvas, w| canvas.select_all(w.scene()));
             }))
+            .on_action(cx.listener(|view, _: &ShowFlagged, _, cx| view.show_flagged(cx)))
             .on_action(cx.listener(Self::find))
             .on_action(cx.listener(|view, _: &SelectLeft, _, cx| view.step(Side::Left, cx)))
             .on_action(cx.listener(|view, _: &SelectRight, _, cx| view.step(Side::Right, cx)))
@@ -1930,6 +1996,79 @@ pub mod tests {
             assert!(matches!(view.discovery.poll(), Poll::Idle));
             let stats = view.previews.stats();
             assert_eq!((stats.held, stats.running - stats.abandoned), (0, 0));
+        });
+    }
+
+    /// Selects objects by their index and returns the view for assertions.
+    fn choose_objects(view: &Entity<WorkspaceView>, indices: &[usize], cx: &mut VisualTestContext) {
+        view.update(cx, |view, _| {
+            let objects = view.workspace.scene().objects();
+            let chosen = indices.iter().map(|&index| objects[index].id).collect();
+            view.canvas.select(chosen);
+        });
+    }
+
+    #[gpui::test]
+    fn flags_and_the_filter_follow_their_keys(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let fixture = Fixture::new(6);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        finish(&view, cx);
+        let state = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let scene = view.workspace.scene();
+                (
+                    view.workspace.flagged(),
+                    scene.shown().count(),
+                    view.is_edited(),
+                )
+            })
+        };
+        choose_objects(&view, &[1, 2], cx);
+        cx.simulate_keystrokes("f");
+        assert_eq!(state(cx), (2, 7, true));
+        cx.simulate_keystrokes("shift-f");
+        assert_eq!(state(cx), (2, 2, true));
+        // Only what is shown can be selected, and so removed.
+        cx.simulate_keystrokes("secondary-a");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.canvas.selection().ids().len(), 2)
+        });
+        cx.simulate_keystrokes("shift-f secondary-z");
+        assert_eq!(state(cx), (0, 7, false));
+
+        // In the search field they are letters.
+        cx.simulate_keystrokes("secondary-f f shift-f");
+        assert_eq!(state(cx), (0, 7, false));
+        cx.simulate_keystrokes("escape");
+        choose_objects(&view, &[0], cx);
+        cx.simulate_keystrokes("f");
+        assert_eq!(state(cx), (1, 7, true));
+    }
+
+    #[gpui::test]
+    fn hidden_pictures_are_not_loaded(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        finish(&view, cx);
+        choose_objects(&view, &[1], cx);
+        view.update(cx, |view, cx| {
+            view.flag(cx, Workspace::toggle_flag);
+            view.show_flagged(cx);
+            view.previews.clear();
+        });
+        settle(&view, cx);
+        view.read_with(cx, |view, _| {
+            let on_screen: Vec<_> = view.previews.on_screen().map(|(asset, ..)| asset).collect();
+            let flagged = view.workspace.scene().objects()[1].payload.asset;
+            assert_eq!(on_screen, [flagged]);
+            assert_eq!(view.previews.stats().held, 1);
         });
     }
 }
