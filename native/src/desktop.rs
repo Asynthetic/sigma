@@ -51,6 +51,11 @@ actions!(
         RemoveFlag,
         ShowFlagged,
         ToggleInspector,
+        ToggleComparison,
+        CompareNext,
+        ComparePrevious,
+        SwitchSide,
+        LinkSides,
         TurnRight,
         TurnLeft,
         TurnBack,
@@ -175,6 +180,13 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Show Only Flagged or All", ShowFlagged),
                 MenuItem::action("Show or Hide Info", ToggleInspector),
                 MenuItem::separator(),
+                MenuItem::action("Compare Selected Photos or Stop", ToggleComparison),
+                MenuItem::action("Next Candidate", CompareNext),
+                MenuItem::action("Previous Candidate", ComparePrevious),
+                MenuItem::action("Other Side", SwitchSide),
+                MenuItem::action("Link or Unlink Sides", LinkSides),
+                MenuItem::separator(),
+                MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ActualSize),
@@ -274,6 +286,9 @@ fn recovery_folder() -> Option<PathBuf> {
     Some(platform::data_folder()?.join(app).join("Recovery"))
 }
 
+/// While photos are compared, some keys mean something else.
+const COMPARING: &str = "Comparing";
+
 /// For keys that would otherwise be typed into the search field. A negation alone
 /// matches nothing.
 const ELSEWHERE: Option<&str> = Some("Workspace && !Find");
@@ -314,6 +329,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f", ToggleFlag, ELSEWHERE),
         KeyBinding::new("shift-f", ShowFlagged, ELSEWHERE),
         KeyBinding::new("i", ToggleInspector, ELSEWHERE),
+        KeyBinding::new("c", ToggleComparison, ELSEWHERE),
+        KeyBinding::new("tab", SwitchSide, Some(COMPARING)),
+        KeyBinding::new("left", ComparePrevious, Some(COMPARING)),
+        KeyBinding::new("right", CompareNext, Some(COMPARING)),
+        KeyBinding::new("shift-l", LinkSides, Some(COMPARING)),
         KeyBinding::new("r", TurnRight, ELSEWHERE),
         KeyBinding::new("shift-r", TurnLeft, ELSEWHERE),
         KeyBinding::new(shortcut!("l"), LayOut, None),
