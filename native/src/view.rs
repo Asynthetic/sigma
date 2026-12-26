@@ -1027,8 +1027,12 @@ impl WorkspaceView {
             return None;
         }
         let (title, detail) = match self.workspace.ingestion() {
+            // The flags of files whose objects were removed are kept.
             _ if !self.workspace.scene().objects().is_empty() => (
-                "Nothing is flagged",
+                match self.workspace.flagged() {
+                    0 => "Nothing is flagged",
+                    _ => "Nothing on the canvas is flagged",
+                },
                 "Press ⇧F to show everything, and F to flag what is selected.".into(),
             ),
             _ if self.notice.is_some() => ("Something went wrong", self.status()),

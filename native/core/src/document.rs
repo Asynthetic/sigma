@@ -641,6 +641,7 @@ impl Stored {
         let mut known = HashMap::with_capacity(self.paths.len());
         let mut merged = HashMap::new();
         let mut flagged = HashSet::new();
+        let records = &mut document.record_extra;
         let mut paths = self.paths.into_iter();
         document.assets.retain_mut(|asset| {
             let path = paths.next().expect("one path per asset");
@@ -653,6 +654,10 @@ impl Stored {
                 merged.insert(asset.key, first);
                 if asset.flagged {
                     flagged.insert(first);
+                }
+                for (name, value) in records.remove(&asset.key).unwrap_or_default() {
+                    let kept = records.entry(first).or_default();
+                    kept.entry(name).or_insert(value);
                 }
             }
             first == asset.key
@@ -669,6 +674,17 @@ impl Stored {
         }
         document
     }
+}
+
+/// Whether an object with these bounds can be written and then read again.
+pub fn fits(bounds: Rect) -> bool {
+    let Rect {
+        origin,
+        width,
+        height,
+    } = bounds;
+    let near = |value: f64| value.abs() <= MAX_LENGTH;
+    bounds.is_valid() && [origin.x, origin.y, width, height].into_iter().all(near)
 }
 
 impl Document {
@@ -692,7 +708,6 @@ impl Document {
 
     /// What both reading and writing insist on, so that a document which was
     /// saved can always be opened.
-    /// Whether this can be written and then read again.
     pub fn check(&self) -> Result<(), DocumentError> {
         if self.assets.len() > MAX_RECORDS
             || self.objects.len() > MAX_RECORDS
@@ -722,16 +737,8 @@ impl Document {
         if self.root.as_ref().is_some_and(is_relative) {
             return Err(invalid("it does not say where its folder is"));
         }
-        let near = |value: f64| value.abs() <= MAX_LENGTH;
         for object in &self.objects {
-            let bounds = object.bounds;
-            let values = [
-                bounds.origin.x,
-                bounds.origin.y,
-                bounds.width,
-                bounds.height,
-            ];
-            if !bounds.is_valid() || !values.into_iter().all(near) {
+            if !fits(object.bounds) {
                 return Err(invalid(format_args!(
                     "object {} has no valid position or size",
                     object.key.0
@@ -758,6 +765,7 @@ impl Document {
         {
             return Err(invalid("a file has no valid size in pixels"));
         }
+        let near = |value: f64| value.abs() <= MAX_LENGTH;
         if let Some(view) = self.view
             && !(near(view.center.x) && near(view.center.y) && view.zoom > 0.0 && near(view.zoom))
         {
