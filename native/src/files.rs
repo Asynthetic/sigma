@@ -330,7 +330,9 @@ impl WorkspaceView {
         let Some(keeper) = self.files.keeper.as_ref().filter(|_| unsaved) else {
             return;
         };
-        let document = self.workspace.snapshot(self.canvas.looks_at());
+        let document = self
+            .workspace
+            .snapshot(self.workspace.looks_at(&self.canvas));
         let (origin, recovered) = (self.files.file.clone(), self.files.recovered.clone());
         let (sender, answer) = channel();
         keeper.order(Order::Write(Box::new(document), origin, recovered, sender));
@@ -773,7 +775,9 @@ impl WorkspaceView {
             (Target::Same, None) => return,
         };
         let state = self.workspace.state();
-        let document = self.workspace.snapshot(self.canvas.looks_at());
+        let document = self
+            .workspace
+            .snapshot(self.workspace.looks_at(&self.canvas));
         let workspace = self.files.workspace;
         let to = path.clone();
         let work = cx.background_executor().spawn(async move {
