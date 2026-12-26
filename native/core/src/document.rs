@@ -93,6 +93,7 @@ const SHAPE: Shape = Shape::Record(&[
                 ("size", Shape::Plain),
                 ("modified_ns", Shape::Plain),
                 ("pixels", Shape::Plain),
+                ("flagged", Shape::Plain),
             ]),
         ),
     ),
@@ -178,6 +179,8 @@ pub struct Asset {
     pub revision: Option<Revision>,
     /// Size of the media as displayed, once known.
     pub pixels: Option<(u32, u32)>,
+    /// The user marked it as worth coming back to.
+    pub flagged: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -386,6 +389,9 @@ struct WireAsset<'a> {
     modified_ns: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pixels: Option<(u32, u32)>,
+    /// Written only when true, so a workspace without flags stays as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    flagged: bool,
     #[serde(flatten)]
     extra: Extra,
 }
@@ -505,6 +511,7 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
                     modified_ns,
                 }),
             pixels: asset.pixels,
+            flagged: asset.flagged,
         });
         remember(asset.id, asset.extra);
     }
@@ -620,6 +627,7 @@ impl Stored {
         let root = document.root.as_ref().map(|root| root.path.as_path());
         let mut known = HashMap::with_capacity(self.paths.len());
         let mut merged = HashMap::new();
+        let mut flagged = HashSet::new();
         let mut paths = self.paths.into_iter();
         document.assets.retain_mut(|asset| {
             let path = paths.next().expect("one path per asset");
@@ -630,10 +638,16 @@ impl Stored {
             let first = *known.entry(asset.locator.clone()).or_insert(asset.key);
             if first != asset.key {
                 merged.insert(asset.key, first);
+                if asset.flagged {
+                    flagged.insert(first);
+                }
             }
             first == asset.key
         });
         if !merged.is_empty() {
+            for asset in &mut document.assets {
+                asset.flagged |= flagged.contains(&asset.key);
+            }
             let objects = document.objects.iter_mut().map(|object| &mut object.asset);
             let members = document.links.iter_mut().flat_map(|link| &mut link.members);
             for asset in objects.chain(members.map(|member| &mut member.asset)) {
@@ -784,6 +798,7 @@ impl Document {
                     size: asset.revision.map(|revision| revision.size),
                     modified_ns: asset.revision.map(|revision| revision.modified_ns),
                     pixels: asset.pixels,
+                    flagged: asset.flagged,
                     extra: extra(asset.key),
                 })
             })),

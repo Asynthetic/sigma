@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use crate::{
     geometry::Rect,
+    identity::AssetId,
     scene::{Object, ObjectId},
     workspace::Placed,
 };
@@ -36,6 +37,9 @@ pub enum Change {
         /// Paint order while the objects exist.
         raised: Vec<ObjectId>,
     },
+    /// Assets that were flagged, or whose flag was removed. Only those for which
+    /// that changed something.
+    Flag { assets: Vec<AssetId>, flagged: bool },
 }
 
 impl Change {
@@ -54,6 +58,7 @@ impl Change {
                 ids.len() * size_of::<Object<Placed>>()
                     + (ids.len() + raised.len()) * size_of::<ObjectId>()
             }
+            Self::Flag { assets, .. } => size_of_val(assets.as_slice()),
         }
     }
 }
@@ -179,6 +184,7 @@ impl History {
                         }
                     }
                 }
+                Change::Flag { .. } => {}
             }
             self.bytes -= bytes - entry.change.bytes();
         }
@@ -189,7 +195,7 @@ impl History {
         let entries = self.done.iter().chain(&self.undone);
         entries.flat_map(|entry| match &entry.change {
             Change::Presence { absent, .. } => absent.as_slice(),
-            Change::Arrange { .. } => &[],
+            Change::Arrange { .. } | Change::Flag { .. } => &[],
         })
     }
 }

@@ -64,6 +64,13 @@ impl Rect {
         self.origin.y + self.height
     }
 
+    pub fn middle(self) -> Point {
+        Point {
+            x: self.origin.x + self.width / 2.0,
+            y: self.origin.y + self.height / 2.0,
+        }
+    }
+
     /// Finite, with a positive area.
     pub fn is_valid(self) -> bool {
         self.origin.is_finite()

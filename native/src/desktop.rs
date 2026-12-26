@@ -46,6 +46,9 @@ actions!(
         FindPrevious,
         StopFinding,
         EraseLetter,
+        ToggleFlag,
+        RemoveFlag,
+        ShowFlagged,
         SelectLeft,
         SelectRight,
         SelectUp,
@@ -141,7 +144,13 @@ pub fn run() -> ExitCode {
                 MenuItem::separator(),
                 MenuItem::action("Find by Name…", FindFile),
             ]),
+            Menu::new("Photo").items([
+                MenuItem::action("Flag or Unflag", ToggleFlag),
+                MenuItem::action("Remove Flag", RemoveFlag),
+            ]),
             Menu::new("View").items([
+                MenuItem::action("Show Only Flagged or All", ShowFlagged),
+                MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ActualSize),
@@ -229,6 +238,10 @@ fn recovery_folder() -> Option<PathBuf> {
     Some(platform::data_folder()?.join(app).join("Recovery"))
 }
 
+/// For keys that would otherwise be typed into the search field. A negation alone
+/// matches nothing.
+const ELSEWHERE: Option<&str> = Some("Workspace && !Find");
+
 /// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -262,6 +275,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(shortcut!("1"), FitAll, None),
         KeyBinding::new(shortcut!("2"), FitSelection, None),
         KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
+        KeyBinding::new("f", ToggleFlag, ELSEWHERE),
+        KeyBinding::new("shift-f", ShowFlagged, ELSEWHERE),
         // The last one wins where several fit, so these stay at the end.
         KeyBinding::new("enter", FindNext, Some(CONTEXT)),
         KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),

@@ -12,6 +12,8 @@ pub struct Theme {
     /// Stands in for an object whose media is not shown.
     pub tile: Hsla,
     pub accent: Hsla,
+    /// Marks what the user has flagged, on any picture.
+    pub flag: Hsla,
 }
 
 impl Theme {
@@ -34,6 +36,7 @@ impl Theme {
             muted,
             tile,
             accent,
+            flag: rgb(0xffb020).into(),
         }
     }
 }

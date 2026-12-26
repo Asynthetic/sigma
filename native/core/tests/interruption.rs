@@ -36,6 +36,7 @@ fn document(shift: f64) -> Document {
             locator: Locator::new(format!("/media/{index}.jpg").into()),
             revision: None,
             pixels: None,
+            flagged: false,
         });
         document.objects.push(Object {
             key: Key(2 * index + 2),
