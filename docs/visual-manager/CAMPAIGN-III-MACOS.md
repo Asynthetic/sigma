@@ -98,12 +98,13 @@ VISUAL_MANAGER_JOURNEY=/photos:/videos cargo +1.100.1 test --release --locked \
 
 ### Playing for a long time
 
-Ten real videos in turn for 30 minutes: 325 plays, each with a start, a pause and five jumps on the track.
+Ten real videos in turn for 30 minutes: 325 plays, each with a start, a pause and five jumps on the track. **The run was not undisturbed.** The Mac was in use, the window was behind other apps for most of the time, and the operator said afterwards that they may have paused or played some videos by accident.
 
 - **Nothing failed or piled up.** Never more than one player was open, none was left closing, and no frame of the window took longer than the display waits.
-- **Memory** stayed between 214 and 353 MiB. For each video it grew by 0.57 MiB per minute until minute 24 and then not at all. That is the measurement itself: GPUI keeps a log of up to 16 MiB while tracing is on, which only these sessions turn on. Two snapshots of the heap three minutes apart agree: one plain buffer more, and no kind of object that grew. One step of 45 MiB came with larger previews, 92 instead of 71 MiB.
+- **Memory** stayed between 214 and 353 MiB. For each video it grew by 0.57 MiB per minute until minute 24 and then not at all. That is the measurement itself: GPUI keeps a log of up to 16 MiB while tracing is on, which only these sessions turn on. Two snapshots of the heap three minutes apart agree: one plain buffer more, and no kind of object that grew. One step of 45 MiB near minute 24 came with larger previews, 92 instead of 71 MiB, at about the time of the round with the wrong video below. Input in the window may have caused it, which is not confirmed.
 - **Smoothness was only measured for a short time.** The Mac was in use, and the window went behind another app after 40 seconds. GPUI draws 30 times per second then, so 60 fps videos lost every second frame, 8,722 in all. **In front, 1 of 2,101 frames was dropped**, over eleven plays in two runs, six of them at 60 fps.
-- **Four plays did not finish.** The window was covered completely. The app closes the player after ten seconds of that, as designed, and the measurement waited for it in vain. In one round, another video than the chosen one played, most likely because of a click in the window.
+- **Four plays did not finish.** Their player was gone, and the measurement waited for it in vain. A pause alone does not do that. The app closes a player, as designed, when something else is selected or when the window has been covered completely for ten seconds. The data does not say which of these it was. Two rounds that took 83 and 151 seconds suggest that the window was covered then.
+- **In one round, another video than the chosen one played.** A click in the window would explain it.
 
 ## Independent review
 

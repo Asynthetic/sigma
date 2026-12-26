@@ -714,7 +714,7 @@ RSS after five seconds is 78 to 87 MiB before and 75 to 97 MiB after without fil
 
 ### Playback
 
-Ten real videos with 21 to 60 fps for 30 minutes, 325 plays. The window was in front only at the beginning.
+Ten real videos with 21 to 60 fps for 30 minutes, 325 plays. The Mac was in use: the window was in front only at the beginning, was covered at times, and may have been clicked.
 
 | | |
 | --- | ---: |
