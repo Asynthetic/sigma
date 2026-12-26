@@ -20,6 +20,9 @@
 //!   back. Nothing writes to a surface that somebody still holds.
 //! - **Failures** end a generation, after the frames in front of them. The next
 //!   seek clears them and tries again, unless the file could not be opened.
+//! - **The file** is compared with what was opened at every seek and once a second.
+//!   One that was replaced, edited or removed is a failure, although the system
+//!   might still read the old contents.
 //! - **Closing** is dropping the player. It never waits. The decoding thread ends
 //!   after the call it is in and releases the session and both pools.
 //!
@@ -34,10 +37,10 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -46,13 +49,15 @@ use std::{
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
-    CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 
 use crate::{
-    MediaError, Probe,
-    convert::{Converter, Pool, Turner},
+    Fingerprint, MediaError, Probe,
+    convert::{self, Converter, Pool, Turner},
     decoder::{Decoder, Frame, Layout},
+    media,
     poster::fit,
     reading,
     source::{Crop, Sample, Source, turned},
@@ -72,6 +77,8 @@ const AHEAD: usize = 4;
 const STALL: Duration = Duration::from_millis(500);
 /// Frames that fail in a row before a generation ends.
 const MAX_FAILURES: u32 = 60;
+/// How often the file is looked at while it plays.
+const LOOK: Duration = Duration::from_secs(1);
 const CLOSED: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +86,9 @@ pub struct Options {
     /// Longest side of a surface in pixels. Never enlarged.
     pub max_pixel: u32,
     pub output: Output,
+    /// Clockwise quarter turns, 0 to 3, on top of the rotation that the file asks
+    /// for. [`Output::Unconverted`] ignores both.
+    pub turn: u8,
 }
 
 impl Default for Options {
@@ -86,6 +96,7 @@ impl Default for Options {
         Self {
             max_pixel: u32::MAX,
             output: Output::Surface,
+            turn: 0,
         }
     }
 }
@@ -109,6 +120,24 @@ pub struct Picture {
     pub time: Duration,
     pub generation: u64,
     pub surface: CFRetained<CVPixelBuffer>,
+}
+
+impl Picture {
+    /// Width and height of the surface in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        let surface = &self.surface;
+        (
+            CVPixelBufferGetWidth(surface) as u32,
+            CVPixelBufferGetHeight(surface) as u32,
+        )
+    }
+}
+
+/// A surface of 16 x 16 pixels that GPUI can draw. Its texture cache keeps the
+/// frames of the last second until it makes another texture, and no call empties
+/// it. Drawing this one a little later does.
+pub fn blank() -> Result<CFRetained<CVPixelBuffer>, MediaError> {
+    convert::buffer(16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
 }
 
 // SAFETY: CoreVideo buffers may be retained, released and read on any thread, and
@@ -160,6 +189,8 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     generation: AtomicU64,
+    /// [`Options::max_pixel`], which can change.
+    max_pixel: AtomicU32,
 }
 
 impl Shared {
@@ -204,6 +235,7 @@ impl Player {
             state: Mutex::default(),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
+            max_pixel: AtomicU32::new(options.max_pixel),
         });
         let worker = shared.clone();
         let thread = thread::Builder::new()
@@ -266,6 +298,18 @@ impl Player {
             true => Clock::Waiting(to),
             false => Clock::Paused(to),
         };
+    }
+
+    /// Makes surfaces of another size from now on, without opening the file again.
+    /// Those that are queued keep theirs, so for a moment there are both. A paused
+    /// player decodes its frame once more, which counts as a seek.
+    pub fn resize(&mut self, max_pixel: u32) {
+        let before = self.shared.max_pixel.swap(max_pixel, Ordering::Relaxed);
+        if let Clock::Paused(at) = self.clock
+            && before != max_pixel
+        {
+            self.seek(at);
+        }
     }
 
     /// Whether the frame that is shown is not from the last seek yet.
@@ -369,7 +413,7 @@ impl Drop for Player {
     }
 }
 
-fn run(shared: &Shared, path: &std::path::Path, options: Options) {
+fn run(shared: &Shared, path: &Path, options: Options) {
     // SAFETY: changes only the priority of this thread, to that of work that the
     // user waits for.
     unsafe {
@@ -385,7 +429,7 @@ fn run(shared: &Shared, path: &std::path::Path, options: Options) {
     }
 }
 
-fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(), MediaError> {
+fn decode(shared: &Shared, path: &Path, options: Options) -> Result<(), MediaError> {
     let (mut source, probe) = reading(path, &false.into(), |fingerprint| {
         let source = Source::open(path, &|| shared.is_closed())?;
         let probe = source.probe(fingerprint);
@@ -408,6 +452,7 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
             source.crop,
             options.max_pixel,
             format,
+            options.turn,
         )?),
     };
     {
@@ -417,6 +462,9 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
     }
     let mut run = Run {
         shared,
+        path,
+        fingerprint: probe.fingerprint,
+        looked: Instant::now(),
         source: &mut source,
         decoder,
         finisher,
@@ -447,6 +495,10 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
 /// The decoding thread at work on one generation after the other.
 struct Run<'a> {
     shared: &'a Shared,
+    path: &'a Path,
+    /// Of the file that was opened, and when it was last compared.
+    fingerprint: Fingerprint,
+    looked: Instant,
     source: &'a mut Source,
     decoder: Decoder,
     finisher: Option<Finisher>,
@@ -457,6 +509,7 @@ struct Run<'a> {
 impl Run<'_> {
     /// Decodes from the target to the end, or until it is outdated.
     fn generation(&mut self) -> Result<(), MediaError> {
+        self.look()?;
         // The frame that is shown at the target can start before the video does. A
         // target beyond the end means the last frame.
         let last = self.source.end_ns.map_or(i64::MAX, |end| end - 1);
@@ -469,6 +522,15 @@ impl Run<'_> {
         match queued {
             true => result,
             false => result.and(Err(MediaError::Corrupt)),
+        }
+    }
+
+    /// Whether the path still leads to the file that was opened, unchanged.
+    fn look(&mut self) -> Result<(), MediaError> {
+        self.looked = Instant::now();
+        match media::fingerprint(self.path)? == self.fingerprint {
+            true => Ok(()),
+            false => Err(MediaError::ChangedWhileReading),
         }
     }
 
@@ -517,6 +579,9 @@ impl Run<'_> {
                         read_all = true;
                     }
                 }
+            }
+            if self.looked.elapsed() >= LOOK {
+                self.look()?;
             }
             let sample = ahead.pop_front();
             let done = sample.is_none();
@@ -585,7 +650,7 @@ impl Run<'_> {
     }
 
     /// Prepares a frame and queues it, as soon as there is room.
-    fn show(&self, frame: Frame) -> Result<(), MediaError> {
+    fn show(&mut self, frame: Frame) -> Result<(), MediaError> {
         let shared = self.shared;
         let mut state = shared.lock();
         while state.generation == self.generation && state.queue.len() >= QUEUE {
@@ -595,6 +660,9 @@ impl Run<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         drop(state);
+        if let Some(finisher) = &mut self.finisher {
+            finisher.resize(shared.max_pixel.load(Ordering::Relaxed));
+        }
         let start = Instant::now();
         let surface = match &self.finisher {
             Some(finisher) => {
@@ -642,6 +710,12 @@ impl Run<'_> {
 /// Makes a decoded frame into one that GPUI can draw.
 struct Finisher {
     converter: Converter,
+    probe: Probe,
+    format: u32,
+    /// Degrees on top of the rotation of the file.
+    extra: u16,
+    max_pixel: u32,
+    size: (u32, u32),
     pool: Pool,
     /// The frame lies here before it is turned.
     turn: Option<(Turner, CFRetained<CVPixelBuffer>)>,
@@ -653,25 +727,38 @@ impl Finisher {
         crop: Option<Crop>,
         max_pixel: u32,
         format: u32,
+        turn: u8,
     ) -> Result<Self, MediaError> {
-        let (width, height) = fit(probe.width, probe.height, max_pixel);
-        // Two by two pixels share their color.
-        let even = |side: u32| side.next_multiple_of(2);
-        let (width, height) = (even(width), even(height));
-        let turn = match probe.rotation {
-            0 => None,
-            rotation => {
-                let (width, height) = turned((width, height), rotation);
-                let scratch = Pool::new(width, height, format)?.take(1)?;
-                let scratch = scratch.ok_or(MediaError::TooLarge)?;
-                Some((Turner::new(rotation)?, scratch))
-            }
-        };
+        let extra = u16::from(turn % 4) * 90;
+        let size = target(probe, max_pixel, extra);
         Ok(Self {
             converter: Converter::new(probe.color, crop)?,
-            pool: Pool::new(width, height, format)?,
-            turn,
+            probe: *probe,
+            format,
+            extra,
+            max_pixel,
+            size,
+            pool: Pool::new(size.0, size.1, format)?,
+            turn: turner(probe.rotation + extra, size, format)?,
         })
+    }
+
+    /// Goes on with surfaces of another size. Where that fails, the old ones are
+    /// still good.
+    fn resize(&mut self, max_pixel: u32) {
+        if std::mem::replace(&mut self.max_pixel, max_pixel) == max_pixel {
+            return;
+        }
+        let size = target(&self.probe, max_pixel, self.extra);
+        if size == self.size {
+            return;
+        }
+        let rotation = self.probe.rotation + self.extra;
+        if let Ok(pool) = Pool::new(size.0, size.1, self.format)
+            && let Ok(turn) = turner(rotation, size, self.format)
+        {
+            (self.size, self.pool, self.turn) = (size, pool, turn);
+        }
     }
 
     fn run(&self, frame: &CVPixelBuffer, target: &CVPixelBuffer) -> Result<(), MediaError> {
@@ -681,6 +768,29 @@ impl Finisher {
                 self.converter.run(frame, scratch)?;
                 turner.run(scratch, target)
             }
+        }
+    }
+}
+
+/// The size of a surface, after all turns.
+fn target(probe: &Probe, max_pixel: u32, extra: u16) -> (u32, u32) {
+    let (width, height) = turned(fit(probe.width, probe.height, max_pixel), extra);
+    // Two by two pixels share their color.
+    (width.next_multiple_of(2), height.next_multiple_of(2))
+}
+
+/// Turns by `rotation` degrees into surfaces of this size, if that is not nothing.
+fn turner(
+    rotation: u16,
+    (width, height): (u32, u32),
+    format: u32,
+) -> Result<Option<(Turner, CFRetained<CVPixelBuffer>)>, MediaError> {
+    match rotation % 360 {
+        0 => Ok(None),
+        rotation => {
+            let (width, height) = turned((width, height), rotation);
+            let scratch = convert::buffer(width, height, format)?;
+            Ok(Some((Turner::new(rotation)?, scratch)))
         }
     }
 }
