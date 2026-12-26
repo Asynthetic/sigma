@@ -259,7 +259,10 @@ mod tests {
         /// Without the file that is always there.
         fn count(&self) -> usize {
             let entries = fs::read_dir(&self.0).unwrap().flatten();
-            entries.filter(|entry| entry.file_name() != TURN).count()
+            let ours = |name: &str| name != TURN && !name.starts_with("._"); // From macOS on exFAT.
+            entries
+                .filter(|entry| ours(&entry.file_name().to_string_lossy()))
+                .count()
         }
     }
 

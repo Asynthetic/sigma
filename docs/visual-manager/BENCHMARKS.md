@@ -653,6 +653,6 @@ After the review fixes, only the three generated clips were played again: nothin
 
 Not covered: sound, playing for longer than 17 seconds, battery, Intel Macs and a cold disk.
 
-### Linux
+### Qualification of both systems (VM-Q2)
 
-See [the Linux qualification](VM-Q2-LINUX.md#performance), which includes a comparison with the M5.
+See [macOS](VM-Q2-MACOS.md#performance), [Linux](VM-Q2-LINUX.md#performance), and [both side by side](VM-Q2-CROSS-PLATFORM.md#comparable-workloads).

@@ -78,7 +78,7 @@ Previews on disk, embedded thumbnails and RAW previews followed in [VM-03.1 and 
 | Limits on size, waiting writes and memory | Met. Memory is 40 to 130 MiB higher than before in one workload, without growth. The cause is not known. |
 | Embedded HEIC thumbnails | Met for 37 files of one phone |
 | ARW and DNG previews | Met for 192 and 58 files, one camera model each. Other cameras are unknown. |
-| Live Photo and RAW with JPEG pairs | The rules exist and are tested with generated files. No real pair was available, and the app does not use them. |
+| Live Photo and RAW with JPEG pairs | The rules exist and are tested with generated files. No real pair was available, also not in 427 ARW files at VM-Q2, and the app does not use them. |
 
 ### VM-04 status
 
@@ -111,6 +111,10 @@ Every video in the app shows a frame. [Playback](ARCHITECTURE.md#video-vm-05) is
 | Decoder and surface | Selected: AVFoundation or the own MKV reader, VideoToolbox, `paint_surface` after one conversion per frame |
 | Sound, HDR, playback in the app | Open |
 | Defects found by the independent review | All 15 fixed, each with a generated clip. They were wrong frames after a seek or at a cut, still frames of hidden or cropped parts, and damaged recordings. [Known limits](ARCHITECTURE.md#video-vm-05) remain. |
+
+### macOS
+
+[Qualified](VM-Q2-MACOS.md) on one Apple M5 at 120 Hz with 788 real files. Four defects were found and fixed. [Side by side](VM-Q2-CROSS-PLATFORM.md) compares it with Linux and lists what is left before integration.
 
 ### Linux
 

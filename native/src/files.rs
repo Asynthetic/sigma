@@ -1053,7 +1053,7 @@ fn ago(time: SystemTime) -> String {
 mod tests {
     use super::*;
     use crate::{
-        desktop::key_bindings,
+        desktop::{Quit, key_bindings, quit},
         view::tests::{Fixture, center, drag, finish, open_view, settle, tiles},
     };
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
@@ -1269,6 +1269,25 @@ mod tests {
         drop(view);
         cx.run_until_parked();
         assert!(weak.upgrade().is_none(), "closed after saving");
+    }
+
+    /// While the window is minimized, macOS sends the command to the app.
+    #[gpui::test]
+    fn quitting_asks_about_unsaved_work_even_without_an_active_window(cx: &mut TestAppContext) {
+        let media = Fixture::new(3);
+        let (view, cx) = open(media.0.clone(), cx);
+        cx.cx.update(|cx| {
+            cx.on_action(|_: &Quit, cx| quit(cx));
+        });
+        move_object(&view, 0, (300., 0.), cx);
+        cx.deactivate_window();
+        for _ in 0..2 {
+            cx.cx.update(|cx| cx.dispatch_action(&Quit));
+            cx.run_until_parked();
+            assert!(question(cx).starts_with("Save the changes"));
+        }
+        answer("Cancel", cx);
+        assert!(edited(&view, cx), "still open");
     }
 
     #[gpui::test]

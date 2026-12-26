@@ -8,8 +8,8 @@ use std::{
 };
 
 use gpui::{
-    Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, prelude::*, px, size,
+    AnyView, App, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, prelude::*, px, size,
 };
 
 use visual_manager_core::cache::Usage;
@@ -107,7 +107,7 @@ pub fn run() -> ExitCode {
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
     application.run(move |cx| {
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| quit(cx));
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
         cx.bind_keys(key_bindings());
@@ -199,6 +199,25 @@ pub fn run() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+/// Quits when no window has done so. macOS sends the shortcut here while the window
+/// is minimized, and that window may hold unsaved work.
+pub fn quit(cx: &mut App) {
+    cx.defer(|cx| {
+        let asked = cx.windows().into_iter().any(|window| {
+            let ask = |root: AnyView, window: &mut Window, cx: &mut App| {
+                let view = root.downcast::<WorkspaceView>().ok()?;
+                window.activate_window(); // The question would not be seen.
+                view.update(cx, |view, cx| view.ask_to_quit(window, cx));
+                Some(())
+            };
+            window.update(cx, ask).is_ok_and(|asked| asked.is_some())
+        });
+        if !asked {
+            cx.quit();
+        }
+    });
 }
 
 /// Only this app uses it, unlike the folders that the user chooses.

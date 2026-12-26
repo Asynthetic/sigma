@@ -176,6 +176,12 @@ impl WorkspaceView {
         self.leave(Box::new(close), window, cx);
     }
 
+    /// Quits once unsaved work is dealt with.
+    pub fn ask_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let quit = |_: &mut Self, _: &mut Window, cx: &mut Context<Self>| cx.quit();
+        self.leave(Box::new(quit), window, cx);
+    }
+
     /// Cancels background work. Nothing here waits for it to finish.
     fn stop(&mut self) {
         self.discovery.stop();
@@ -949,10 +955,7 @@ impl Render for WorkspaceView {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
-            .on_action(cx.listener(|view, _: &Quit, window, cx| {
-                let quit = |_: &mut Self, _: &mut Window, cx: &mut Context<Self>| cx.quit();
-                view.leave(Box::new(quit), window, cx);
-            }))
+            .on_action(cx.listener(|view, _: &Quit, window, cx| view.ask_to_quit(window, cx)))
             .on_action(cx.listener(|view, _: &CloseWindow, window, cx| view.close(window, cx)))
             .on_action(cx.listener(|view, _: &New, window, cx| view.new_workspace(window, cx)))
             .on_action(cx.listener(|view, _: &Open, window, cx| view.choose(false, window, cx)))
