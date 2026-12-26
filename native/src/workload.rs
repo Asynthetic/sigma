@@ -2,8 +2,9 @@
 //!
 //! `VISUAL_MANAGER_OBJECTS=100000 VISUAL_MANAGER_IMAGES=64` fill the canvas without
 //! any files. The first 64 have previews, which are drawn instead of decoded.
-//! Without these variables, [`crate::browse`] measures the folder argument. One synthetic input event
-//! per frame goes through GPUI's own dispatch, and each phase prints a CSV line.
+//! Without these variables, [`crate::browse`] measures the folder argument, and on
+//! macOS [`crate::watch`] measures playback instead. One synthetic input event per
+//! frame goes through GPUI's own dispatch, and each phase prints a CSV line.
 //!
 //! All times are GPUI's profiler events on the main thread. `submit` ends when
 //! the command buffer is committed. When the GPU finishes and when the display
@@ -70,6 +71,8 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
         let value = std::env::var(format!("VISUAL_MANAGER_{name}")).ok()?;
         value.parse().ok()
     };
+    #[cfg(target_os = "macos")]
+    let directory = crate::watch::folder().or(directory);
     let options = Options {
         objects: option("OBJECTS").unwrap_or(0),
         images: option("IMAGES").unwrap_or(0),
@@ -80,6 +83,10 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
 pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window, cx: &mut App) {
     if crate::reopen::is_requested() {
         return crate::reopen::start(view, window);
+    }
+    #[cfg(target_os = "macos")]
+    if crate::watch::start(view, window) {
+        return;
     }
     if options.objects == 0 {
         return crate::browse::start(view, window);

@@ -19,6 +19,11 @@ mod loader;
 mod pictures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;
+#[cfg(target_os = "macos")]
+mod playback;
+#[cfg(target_os = "linux")]
+#[path = "no_playback.rs"]
+mod playback;
 #[cfg(target_os = "linux")]
 mod prompt;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
@@ -29,6 +34,8 @@ mod theme;
 mod trace;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod view;
+#[cfg(all(target_os = "macos", feature = "workloads"))]
+mod watch;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod workload;
 

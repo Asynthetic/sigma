@@ -358,7 +358,7 @@ impl Session {
 
 /// Physical footprint of this process in MiB, which includes GPU memory.
 #[cfg(target_os = "macos")]
-fn footprint() -> String {
+pub fn footprint() -> String {
     let pid = std::process::id().to_string();
     let output = std::process::Command::new("/usr/bin/footprint")
         .args(["-f", "bytes", &pid])
