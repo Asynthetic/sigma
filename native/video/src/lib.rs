@@ -22,6 +22,7 @@ use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 use objc2::rc::autoreleasepool;
 use visual_manager_media as media;
 
+use media::{Details, Origin, Shot, Video};
 pub use media::{Fingerprint, MediaError, Pixels};
 pub use poster::MAX_DECODED;
 
@@ -140,6 +141,45 @@ pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
     reading(path, cancelled, |fingerprint| {
         let stop = || proceed(cancelled).is_err();
         Ok(source::Source::open(path, &stop)?.probe(fingerprint))
+    })
+}
+
+/// Reads what [`probe`] does, for the user to read.
+pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
+    let probe = probe(path, cancelled)?;
+    let kind = path.extension().unwrap_or_default().to_string_lossy();
+    let kind = match probe.container {
+        Container::Matroska => "Matroska",
+        Container::Movie if kind.eq_ignore_ascii_case("mov") => "QuickTime",
+        Container::Movie => "MPEG-4",
+    };
+    let codec = match probe.codec {
+        Codec::H264 => "H.264".into(),
+        Codec::Hevc => "HEVC".into(),
+        Codec::Av1 => "AV1".into(),
+        Codec::ProRes => "ProRes".into(),
+        Codec::Other(code) => {
+            let code = code.to_be_bytes();
+            match code.iter().all(u8::is_ascii_graphic) {
+                true => String::from_utf8_lossy(&code).into_owned(),
+                false => "Unknown".into(),
+            }
+        }
+    };
+    Ok(Details {
+        fingerprint: probe.fingerprint,
+        format: format!("{kind} video"),
+        width: probe.width,
+        height: probe.height,
+        origin: Origin::Frame,
+        profile: None,
+        shot: Shot::default(),
+        video: Some(Video {
+            codec,
+            duration: probe.duration,
+            frame_rate: probe.frame_rate,
+            is_hdr: probe.color.is_hdr(),
+        }),
     })
 }
 

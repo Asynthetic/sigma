@@ -66,6 +66,8 @@ pub struct Raw {
     pub previews: Vec<Preview>,
     /// Bytes read to find them.
     pub read: usize,
+    /// The size of the RAW image before orientation, or zeros if it is not known.
+    pub image: (u32, u32),
 }
 
 impl Raw {
@@ -158,6 +160,7 @@ pub fn locate(file: &dyn ReadAt, size: u64) -> Result<Option<Raw>, MediaError> {
         orientation,
         previews,
         read: tiff.total,
+        image,
     }))
 }
 
@@ -196,14 +199,14 @@ pub fn capture(file: &dyn ReadAt, size: u64) -> Result<Capture, MediaError> {
 }
 
 /// Turns damage into nothing, but keeps the failure to read.
-fn known<T>(result: Result<T, MediaError>) -> Result<Option<T>, MediaError> {
+pub fn known<T>(result: Result<T, MediaError>) -> Result<Option<T>, MediaError> {
     match result {
         Err(MediaError::Corrupt) => Ok(None),
         other => other.map(Some),
     }
 }
 
-fn first_integer(tiff: &mut Tiff, entry: Option<Entry>) -> Result<Option<u32>, MediaError> {
+pub fn first_integer(tiff: &mut Tiff, entry: Option<Entry>) -> Result<Option<u32>, MediaError> {
     let values = entry.map(|entry| tiff.integers(entry, 1)).transpose()?;
     Ok(values.and_then(|values| values.first().copied()))
 }

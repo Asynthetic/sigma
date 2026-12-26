@@ -190,6 +190,12 @@ impl<'a> Tiff<'a> {
         }
     }
 
+    /// The bytes of an entry, up to what is read at once.
+    pub fn data(&mut self, entry: Entry) -> Result<Vec<u8>, MediaError> {
+        let length = (entry.count as usize).min(MAX_READ);
+        self.bytes(entry.at, length).map(<[u8]>::to_vec)
+    }
+
     /// The text of an entry, or nothing if it is empty or unusually long.
     pub fn text(&mut self, entry: Entry) -> Result<Option<String>, MediaError> {
         if entry.kind != 2 || entry.count > 256 {

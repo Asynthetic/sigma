@@ -30,11 +30,12 @@ use crate::{
         ActualSize, Cancel, CheckFiles, ClearCache, CloseWindow, Duplicate, FitAll, FitSelection,
         LayOut, LayOutCopies, LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove,
         RemoveFlag, Reveal, Save, SaveAs, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
-        ShowFlagged, ToggleDiagnostics, ToggleFlag, TurnBack, TurnLeft, TurnRight, Undo, ZoomIn,
-        ZoomOut, describe_cleared,
+        ShowFlagged, ToggleDiagnostics, ToggleFlag, ToggleInspector, TurnBack, TurnLeft, TurnRight,
+        Undo, ZoomIn, ZoomOut, describe_cleared,
     },
     files::{self, Files, Ready},
     find::Find,
+    inspect::Inspector,
     loader::{self, Batch, Image, LIMITS},
     platform::{OPEN_SHORTCUT, UNANSWERED},
     theme::Theme,
@@ -83,6 +84,8 @@ pub struct WorkspaceView {
     pub files: Files,
     /// The bar for finding files, while it is open.
     pub finding: Option<Find>,
+    /// The panel about the selected file.
+    pub inspector: Inspector,
     /// When the open folder was asked for its first entry, until it has answered.
     asked: Option<Instant>,
     /// The folder has not answered for longer than [`PATIENCE`].
@@ -132,6 +135,7 @@ impl WorkspaceView {
             name: String::new(),
             files: Files::default(),
             finding: None,
+            inspector: Inspector::default(),
             asked: None,
             unanswered: false,
             notice: None,
@@ -162,6 +166,7 @@ impl WorkspaceView {
                     } else {
                         // Files may have been edited in another app.
                         view.previews.recheck();
+                        view.inspector.recheck();
                     }
                     cx.notify();
                 }),
@@ -195,6 +200,7 @@ impl WorkspaceView {
         self.discovery.stop();
         self.images.clear();
         self.previews.clear();
+        self.inspector.reset();
         self.any_turned = false;
         self.retry = None;
         self.overdue = None;
@@ -354,6 +360,7 @@ impl WorkspaceView {
         }
         self.collect_images(changed);
         self.previews.recheck();
+        self.inspector.recheck();
     }
 
     /// Whether an asset may have a preview.
@@ -927,6 +934,13 @@ impl WorkspaceView {
                 )))
             })
             .child(
+                button("info", "Info".into())
+                    .when(self.inspector.is_open, |button| {
+                        button.bg(hover).text_color(theme.accent)
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_inspector(cx))),
+            )
+            .child(
                 button("zoom-out", "−".into()).on_click(cx.listener(|view, _, _, cx| {
                     view.command(cx, |canvas, w| {
                         canvas.zoom_by(w.scene_mut(), 1.0 / ZOOM_STEP)
@@ -1073,6 +1087,7 @@ impl Drop for WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.attend(window, cx);
+        self.inspect(cx);
         let theme = Theme::new(window.appearance());
         div()
             .track_focus(&self.focus)
@@ -1097,6 +1112,7 @@ impl Render for WorkspaceView {
                     view.release();
                     // The preview of a file may have failed while it was away.
                     view.previews.recheck();
+                    view.inspector.recheck();
                     view.survey(view.workspace.known(), cx);
                     cx.notify();
                 }))
@@ -1154,6 +1170,7 @@ impl Render for WorkspaceView {
                 view.command(cx, |canvas, w| canvas.select_all(w.scene()));
             }))
             .on_action(cx.listener(|view, _: &ShowFlagged, _, cx| view.show_flagged(cx)))
+            .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| view.toggle_inspector(cx)))
             .on_action(cx.listener(Self::find))
             .on_action(cx.listener(|view, _: &SelectLeft, _, cx| view.step(Side::Left, cx)))
             .on_action(cx.listener(|view, _: &SelectRight, _, cx| view.step(Side::Right, cx)))
@@ -1190,13 +1207,20 @@ impl Render for WorkspaceView {
             .child(self.toolbar(&theme, cx))
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_col()
-                    .child(canvas(cx))
-                    .children(self.message(&theme)),
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(canvas(cx))
+                            .children(self.message(&theme)),
+                    )
+                    .children(self.inspector_panel(&theme, window)),
             )
             .child(self.status_bar(&theme))
     }
@@ -2253,6 +2277,99 @@ pub mod tests {
         cx.simulate_keystrokes("secondary-z secondary-z");
         assert_eq!(count(cx).0, 12);
         assert!(!view.read_with(cx, |view, _| view.is_edited()));
+    }
+
+    #[gpui::test]
+    fn the_panel_tells_about_the_selected_file_and_nothing_else(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        fs::write(fixture.0.join("b.png"), b"not a png").unwrap();
+        fs::write(fixture.0.join("c.txt"), b"text").unwrap();
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let text = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                tick(cx);
+                let text = view.read_with(cx, |view, _| view.inspected_text());
+                if !text.contains("Reading…") {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "{text}");
+            }
+        };
+        // They are in the order in which the folder listed them.
+        let click = |name: &str, cx: &mut VisualTestContext| {
+            let index = view.read_with(cx, |view, _| {
+                let objects = view.workspace.scene().objects();
+                let named = |id| view.locator(id).unwrap().display_name() == name;
+                objects.iter().position(|object| named(object.id)).unwrap()
+            });
+            let center = center(&view, index, cx);
+            cx.simulate_click(center, Modifiers::default());
+        };
+        let camera = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| *v.canvas.camera());
+        let before = camera(cx);
+        cx.simulate_keystrokes("i");
+        assert_eq!(text(&view, cx), "", "nothing is selected");
+        click("a.png", cx);
+        let first = text(&view, cx);
+        assert!(first.starts_with("a.png; Kind=PNG; File size="), "{first}");
+        assert!(
+            first.contains("Size=640 × 360; Taken=?; Camera=?"),
+            "{first}"
+        );
+        assert!(
+            first.contains("Loaded preview=") && first.contains("On screen="),
+            "{first}"
+        );
+        cx.simulate_keystrokes("r f");
+        let turned = text(&view, cx);
+        assert!(
+            turned.contains("On the canvas=Turned 90° right; Flag=Flagged"),
+            "{turned}"
+        );
+        assert!(
+            turned.contains("Size=640 × 360"),
+            "the file is as it was: {turned}"
+        );
+        assert_eq!(camera(cx), before, "the panel does not move the canvas");
+
+        // The panel does not pass clicks on to the canvas behind it.
+        let size = cx.update(|window, _| window.viewport_size());
+        let inside = point(size.width - px(20.), size.height / 2.);
+        cx.simulate_click(inside, Modifiers::default());
+        assert_eq!(selected(&view, cx), 1);
+
+        click("b.png", cx);
+        let damaged = text(&view, cx);
+        assert!(
+            damaged.starts_with("b.png; No picture can be shown"),
+            "{damaged}"
+        );
+        assert!(
+            !damaged.contains("PNG"),
+            "nothing of the last one: {damaged}"
+        );
+        click("c.txt", cx);
+        assert!(text(&view, cx).starts_with("c.txt; No picture can be shown"));
+
+        // A file that changes is read again when the window returns.
+        click("b.png", cx);
+        assert!(text(&view, cx).starts_with("b.png; No picture"));
+        cx.deactivate_window();
+        fixture.image("b.png");
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let repaired = text(&view, cx);
+        assert!(repaired.contains("b.png; Kind=PNG"), "{repaired}");
+
+        cx.simulate_keystrokes("secondary-a");
+        assert_eq!(text(&view, cx), "", "several are selected");
+        cx.simulate_keystrokes("i");
+        assert!(view.read_with(cx, |view, _| !view.inspector.is_open));
     }
 
     #[gpui::test]

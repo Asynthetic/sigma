@@ -17,6 +17,7 @@ pub struct Header {
     pub has_alpha: bool,
     pub interlaced: bool,
     pub orientation: Orientation,
+    pub exif: Option<Vec<u8>>,
     pub profile: Option<Vec<u8>>,
 }
 
@@ -54,6 +55,7 @@ pub fn header(bytes: &[u8]) -> Result<Header, MediaError> {
         orientation: exif
             .and_then(Orientation::from_exif_chunk)
             .unwrap_or(Orientation::NoTransforms),
+        exif: exif.map(<[u8]>::to_vec),
         profile: info.icc_profile.as_ref().map(|profile| profile.to_vec()),
     })
 }

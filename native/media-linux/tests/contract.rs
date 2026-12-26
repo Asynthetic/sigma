@@ -471,3 +471,33 @@ fn a_rewrite_changes_the_fingerprint_and_reading_does_not() {
     fs::write(&path, png(16, 17)).unwrap();
     assert_ne!(media::fingerprint(&path), Ok(before));
 }
+
+#[test]
+fn the_notes_of_the_camera_are_read_from_both_formats() {
+    use visual_manager_media_linux::Origin;
+    let directory = Directory::new();
+    let picture = corners(64, 32);
+    let exif = exif(6);
+    let app1 = [b"Exif\0\0", exif.as_slice()].concat();
+    let jpeg = with_segment(&jpeg(64, 32), 0xe1, &app1);
+    let png = png_with((64, 32), png::ColorType::Rgb, &picture, |info| {
+        info.exif_metadata = Some(exif.into());
+    });
+    let read = |path: &Path| media::details(path, &AtomicBool::new(false));
+    for (name, bytes, format) in [("a.jpg", &jpeg, "JPEG"), ("a.png", &png, "PNG")] {
+        let path = directory.file(name, bytes);
+        let found = read(&path).unwrap();
+        assert_eq!((found.width, found.height), (32, 64), "upright");
+        assert_eq!(
+            (found.format.as_str(), found.origin),
+            (format, Origin::Image)
+        );
+        assert_eq!(found.shot.orientation, Some(6));
+        assert_eq!((found.shot.camera(), found.shot.time()), (None, None));
+        assert_eq!(found.fingerprint, probe(&path).unwrap().fingerprint);
+    }
+    let path = directory.file("b.jpg", &jpeg[..20]);
+    assert_eq!(read(&path), Err(MediaError::Corrupt));
+    let path = directory.file("c.jpg", b"text");
+    assert_eq!(read(&path), Err(MediaError::Unsupported));
+}
