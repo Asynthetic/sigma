@@ -7,11 +7,28 @@ publish = false
 license = "Apache-2.0"
 repository = "https://github.com/Asynthetic/visual-manager"
 
+[features]
+# Runs a scripted, measured session instead of the app. Never enable in a release.
+workloads = ["gpui/profiler"]
+
 [dependencies]
 visual-manager-core = { path = "core" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = "=0.3.0"
-gpui_platform_macos = { version = "=0.3.0", features = ["runtime_shaders"] }
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+gpui_platform_macos = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+image = { version = "=0.25.10", default-features = false }
 libc = "0.2"
+visual-manager-media = { path = "media" }
+visual-manager-video = { path = "video" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = "=0.3.0"
+gpui_platform_linux = { version = "=0.3.0", features = ["wayland", "x11"] }
+image = { version = "=0.25.10", default-features = false }
+libc = "0.2"
+visual-manager-media-linux = { path = "media-linux" }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+serde_json = "1"

@@ -1,0 +1,753 @@
+//! The contents of the canvas, and what may change them.
+//!
+//! Discovery adds files, the user arranges objects, and [`Workspace::snapshot`]
+//! turns the result into a [`Document`]. Only changes made by the user count as
+//! edits that have to be saved: files that were found and proportions that were
+//! learned come back by themselves the next time.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
+
+use crate::{
+    canvas::{Canvas, Edit},
+    discovery::{Batch, Generation, Progress, ScanEnd},
+    document::{self, Document, DocumentId, Extra, Key, Link, Member, Root, View},
+    geometry::{Point, Rect},
+    history::{Change, History, State},
+    identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
+    layout,
+    scene::{Object, ObjectId, Scene, Selection},
+    survey::{Absence, Finding, Known},
+};
+
+/// How far a copy is placed from its original.
+const COPY_OFFSET: f64 = 24.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ingestion {
+    /// No directory has been opened.
+    None,
+    Running(Progress),
+    Ended(Progress, ScanEnd),
+}
+
+/// What an object on the canvas shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub asset: AssetId,
+    pub key: Key,
+    /// The bounds are final. Until then, the object takes on the proportions of
+    /// its media as soon as they are known.
+    pub settled: bool,
+}
+
+/// What is known about the file of an asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    /// It has not been looked for since the workspace was opened.
+    Unchecked,
+    Found,
+    Absent(Absence),
+}
+
+/// The part of an asset that is saved and has no place in the [`Catalog`].
+#[derive(Clone, Debug)]
+struct Record {
+    key: Key,
+    revision: Option<Revision>,
+    pixels: Option<(u32, u32)>,
+    presence: Presence,
+}
+
+/// Assets that a batch affected.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub added: Vec<AssetId>,
+    /// Now have another file or another path, so previews have to be checked.
+    pub changed: Vec<AssetId>,
+}
+
+/// The scene, the assets placed in it and the discovery that feeds them.
+pub struct Workspace {
+    scene: Scene<Placed>,
+    catalog: Catalog,
+    /// One per asset, in the order of the catalog.
+    records: Vec<Record>,
+    /// Which objects show an asset.
+    placements: BTreeSet<(AssetId, ObjectId)>,
+    history: History,
+    generation: Option<Generation>,
+    ingestion: Ingestion,
+    /// See [`Self::exchanged`].
+    exchanged: usize,
+    /// The same, except that the number of the file has not changed.
+    rewritten: usize,
+    id: DocumentId,
+    next_key: u64,
+    next_slot: usize,
+    root: Option<Root>,
+    volumes: Vec<PathBuf>,
+    links: Vec<Link>,
+    extra: Extra,
+    view_extra: Extra,
+    root_extra: Extra,
+    record_extra: HashMap<Key, Extra>,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            scene: Scene::default(),
+            catalog: Catalog::default(),
+            records: Vec::new(),
+            placements: BTreeSet::new(),
+            history: History::default(),
+            generation: None,
+            ingestion: Ingestion::None,
+            exchanged: 0,
+            rewritten: 0,
+            id: DocumentId::random(),
+            next_key: 1,
+            next_slot: 0,
+            root: None,
+            volumes: Vec::new(),
+            links: Vec::new(),
+            extra: Extra::new(),
+            view_extra: Extra::new(),
+            root_extra: Extra::new(),
+            record_extra: HashMap::new(),
+        }
+    }
+}
+
+impl Workspace {
+    /// Replaces the contents for a newly opened directory. Object and asset IDs
+    /// from before stay invalid, and only batches from
+    /// `generation` are accepted from here on.
+    pub fn begin(&mut self, generation: Generation, directory: PathBuf) {
+        self.close();
+        self.root = Some(Root {
+            path: directory,
+            scan: true,
+        });
+        self.resume(generation);
+    }
+
+    /// Accepts the batches of `generation` for the present contents.
+    pub fn resume(&mut self, generation: Generation) {
+        self.generation = Some(generation);
+        self.ingestion = Ingestion::Running(Progress::default());
+        self.exchanged = 0;
+        self.rewritten = 0;
+    }
+
+    /// Empties the workspace. IDs stay invalid, and every batch is ignored.
+    pub fn close(&mut self) {
+        let (mut scene, mut catalog) = (
+            std::mem::take(&mut self.scene),
+            std::mem::take(&mut self.catalog),
+        );
+        scene.clear();
+        catalog.clear();
+        *self = Self {
+            scene,
+            catalog,
+            ..Self::default()
+        };
+    }
+
+    /// An empty workspace to be filled on another thread and then put in the
+    /// place of this one. Its IDs are valid in neither the present contents nor
+    /// any that they get in the meantime.
+    pub fn successor(&self) -> Self {
+        Self {
+            scene: self.scene.successor(),
+            catalog: self.catalog.successor(),
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the contents with those of a document. IDs from before stay
+    /// invalid. No file is looked at: every asset is [`Presence::Unchecked`].
+    pub fn restore(&mut self, document: Document) {
+        self.close();
+        let mut ids = HashMap::with_capacity(document.assets.len());
+        self.records.reserve(document.assets.len());
+        for asset in document.assets {
+            let reconciled = self.catalog.observe(Observation {
+                locator: asset.locator,
+                file_key: None,
+                revision: None,
+            });
+            // `Stored::resolve` has merged assets with the same path.
+            let Reconciled::New { id, .. } = reconciled else {
+                continue;
+            };
+            ids.insert(asset.key, id);
+            self.records.push(Record {
+                key: asset.key,
+                revision: asset.revision,
+                pixels: asset.pixels,
+                presence: Presence::Unchecked,
+            });
+        }
+        for object in document.objects {
+            if let Some(&asset) = ids.get(&object.asset) {
+                self.place(
+                    object.bounds,
+                    Placed {
+                        asset,
+                        key: object.key,
+                        settled: object.settled,
+                    },
+                );
+            }
+        }
+        self.id = document.id;
+        self.next_key = document.next_key;
+        self.next_slot = document.next_slot;
+        self.root = document.root;
+        self.volumes = document.volumes;
+        self.links = document.links;
+        self.extra = document.extra;
+        self.view_extra = document.view_extra;
+        self.root_extra = document.root_extra;
+        self.record_extra = document.record_extra;
+    }
+
+    /// Everything that is saved, with the view given by the canvas.
+    pub fn snapshot(&self, (center, zoom): (Point, f64)) -> Document {
+        let assets = self.catalog.iter().zip(&self.records);
+        let keys = |asset| self.records[self.catalog.index(asset).expect("placed")].key;
+        Document {
+            id: self.id,
+            next_key: self.next_key,
+            next_slot: self.next_slot,
+            view: Some(View { center, zoom }),
+            root: self.root.clone(),
+            volumes: self.volumes.clone(),
+            assets: assets
+                .map(|((_, asset), record)| document::Asset {
+                    key: record.key,
+                    locator: asset.locator.clone(),
+                    revision: record.revision,
+                    pixels: record.pixels,
+                })
+                .collect(),
+            objects: self
+                .scene
+                .paint_order()
+                .map(|object| document::Object {
+                    key: object.payload.key,
+                    asset: keys(object.payload.asset),
+                    bounds: object.bounds,
+                    settled: object.payload.settled,
+                })
+                .collect(),
+            links: self.links.clone(),
+            extra: self.extra.clone(),
+            view_extra: self.view_extra.clone(),
+            root_extra: self.root_extra.clone(),
+            record_extra: self.record_extra.clone(),
+        }
+    }
+
+    /// What a survey has to look for.
+    pub fn known(&self) -> Vec<Known> {
+        let assets = self.catalog.iter().zip(&self.records);
+        assets
+            .map(|((id, asset), record)| Known {
+                id,
+                locator: asset.locator.clone(),
+                revision: record.revision,
+            })
+            .collect()
+    }
+
+    /// Appends one object per newly observed locator, and takes note of what a
+    /// survey found out about known ones. Existing objects keep their IDs and
+    /// positions. A batch from any other generation, or one arriving after the
+    /// end, changes nothing and returns `None`.
+    pub fn apply(&mut self, batch: Batch) -> Option<Applied> {
+        if self.generation != Some(batch.generation)
+            || !matches!(self.ingestion, Ingestion::Running(_))
+        {
+            return None;
+        }
+        let mut applied = Applied::default();
+        for finding in batch.findings {
+            self.note(finding, &mut applied);
+        }
+        let mut slots = self.free_slots(batch.observations.len()).into_iter();
+        for observation in batch.observations {
+            let revision = observation.revision;
+            match self.catalog.observe(observation) {
+                Reconciled::New { id, .. } => {
+                    let key = self.new_key();
+                    self.records.push(Record {
+                        key,
+                        revision,
+                        pixels: None,
+                        presence: Presence::Found,
+                    });
+                    let (index, slot) = slots.next().expect("one per file");
+                    self.next_slot = index + 1;
+                    let key = self.new_key();
+                    self.place(
+                        slot,
+                        Placed {
+                            asset: id,
+                            key,
+                            settled: false,
+                        },
+                    );
+                    applied.added.push(id);
+                }
+                reconciled @ (Reconciled::Repeated(id) | Reconciled::Replaced(id)) => {
+                    let record = self.record_mut(id);
+                    record.presence = Presence::Found;
+                    record.revision = revision.or(record.revision);
+                    if matches!(reconciled, Reconciled::Replaced(_)) {
+                        applied.changed.push(id);
+                    }
+                }
+            }
+        }
+        if !batch.volumes.is_empty() {
+            self.volumes = batch.volumes;
+        }
+        self.ingestion = match (batch.end, &self.ingestion) {
+            (None, _) => Ingestion::Running(batch.progress),
+            // The reader vanished, so the totals received so far are the best known.
+            (Some(ScanEnd::Interrupted), Ingestion::Running(progress)) => {
+                Ingestion::Ended(progress.clone(), ScanEnd::Interrupted)
+            }
+            (Some(end), _) => Ingestion::Ended(batch.progress, end),
+        };
+        Some(applied)
+    }
+
+    fn note(&mut self, finding: Finding, applied: &mut Applied) {
+        // The user may have pointed the asset to another file since the survey
+        // began. What became of the previous one does not matter then.
+        let (Finding::Present(id, Observation { locator, .. })
+        | Finding::Absent(id, locator, _)
+        | Finding::Renamed(id, locator, _)) = &finding;
+        let current = self.catalog.get(*id).map(|asset| &asset.locator);
+        if current != Some(locator) {
+            return;
+        }
+        match finding {
+            Finding::Present(id, observation) => {
+                let revision = observation.revision;
+                if let Reconciled::Replaced(id) = self.catalog.observe(observation) {
+                    applied.changed.push(id);
+                }
+                let record = self.record_mut(id);
+                record.presence = Presence::Found;
+                let before = record.revision;
+                record.revision = revision.or(before);
+                if let Some((old, new)) = before.zip(revision)
+                    && old.size != new.size
+                    && old.modified_ns != new.modified_ns
+                {
+                    match old.file == new.file {
+                        true => self.rewritten += 1,
+                        false => self.exchanged += 1,
+                    }
+                }
+            }
+            Finding::Absent(id, _, absence) => {
+                self.record_mut(id).presence = Presence::Absent(absence);
+            }
+            Finding::Renamed(id, _, observation) => {
+                let locator = observation.locator.clone();
+                // Fails if the user pointed another asset to this file meanwhile.
+                if self.catalog.relocate(id, locator).is_ok() {
+                    self.note(Finding::Present(id, observation), applied);
+                    applied.changed.push(id);
+                }
+            }
+        }
+    }
+
+    /// The next places of the layout that no object covers, with their numbers.
+    fn free_slots(&self, count: usize) -> Vec<(usize, Rect)> {
+        /// Slots are searched this often before skipping everything that exists.
+        const ROUNDS: usize = 16;
+        let mut free = Vec::with_capacity(count);
+        let mut next = self.next_slot;
+        for round in 0.. {
+            if free.len() == count {
+                break;
+            }
+            if round == ROUNDS {
+                let beyond = self.scene.extent().and_then(layout::first_slot_beyond);
+                next = next.max(beyond.unwrap_or(next));
+            }
+            let slots: Vec<_> = (next..next + count - free.len())
+                .map(|index| (index, layout::slot(index)))
+                .collect();
+            next += slots.len();
+            let area = slots.iter().map(|(_, slot)| *slot).reduce(Rect::union);
+            let nearby: Vec<_> = area
+                .into_iter()
+                .flat_map(|area| self.scene.visible(area))
+                .map(|object| object.bounds)
+                .collect();
+            // Nothing lies beyond everything, unless that would be too far away.
+            let is_free = |slot: &Rect| {
+                round >= ROUNDS || !nearby.iter().any(|bounds| bounds.intersects(*slot))
+            };
+            free.extend(slots.into_iter().filter(|(_, slot)| is_free(slot)));
+        }
+        free
+    }
+
+    fn new_key(&mut self) -> Key {
+        self.next_key += 1;
+        Key(self.next_key - 1)
+    }
+
+    fn place(&mut self, bounds: Rect, placed: Placed) -> ObjectId {
+        let id = self.scene.insert(bounds, placed);
+        self.placements.insert((placed.asset, id));
+        id
+    }
+
+    fn record_mut(&mut self, asset: AssetId) -> &mut Record {
+        let index = self.catalog.index(asset).expect("an asset of this catalog");
+        &mut self.records[index]
+    }
+
+    fn record(&self, asset: AssetId) -> Option<&Record> {
+        self.records.get(self.catalog.index(asset)?)
+    }
+
+    pub fn scene(&self) -> &Scene<Placed> {
+        &self.scene
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn ingestion(&self) -> &Ingestion {
+        &self.ingestion
+    }
+
+    /// Files that the last survey found in their place, with nothing in common with
+    /// the ones that were saved but the name. An editor may have written them again,
+    /// or another disk may be connected in the place of the first one. Nothing
+    /// tells these apart for certain, so the user has to know.
+    ///
+    /// Disks that were filled in the same order number their files alike. A file
+    /// with its old number was probably edited, unless most of them changed.
+    pub fn exchanged(&self) -> usize {
+        let all = self.exchanged + self.rewritten;
+        match self.rewritten > 1 && 2 * all > self.records.len() {
+            true => all,
+            false => self.exchanged,
+        }
+    }
+
+    pub fn root(&self) -> Option<&Root> {
+        self.root.as_ref()
+    }
+
+    pub fn volumes(&self) -> &[PathBuf] {
+        &self.volumes
+    }
+
+    pub fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    pub fn links(&self) -> &[Link] {
+        &self.links
+    }
+
+    pub fn presence(&self, asset: AssetId) -> Option<Presence> {
+        Some(self.record(asset)?.presence)
+    }
+
+    /// Size of the media of an asset as displayed, once known.
+    pub fn pixels(&self, asset: AssetId) -> Option<(u32, u32)> {
+        self.record(asset)?.pixels
+    }
+
+    /// The files that could not be found.
+    pub fn absent(&self) -> Vec<Known> {
+        let is_absent =
+            |known: &Known| matches!(self.presence(known.id), Some(Presence::Absent(_)));
+        self.known().into_iter().filter(is_absent).collect()
+    }
+
+    /// How many assets are absent, for each reason that occurs.
+    pub fn absences(&self) -> HashMap<Absence, usize> {
+        let mut counts = HashMap::new();
+        for record in &self.records {
+            if let Presence::Absent(absence) = record.presence {
+                *counts.entry(absence).or_default() += 1;
+            }
+        }
+        counts
+    }
+
+    /// For moving and resizing objects with [`Canvas`]. Its edits have to be
+    /// handed to [`Workspace::commit`] afterwards.
+    pub fn scene_mut(&mut self) -> &mut Scene<Placed> {
+        &mut self.scene
+    }
+
+    /// The objects that show an asset, in order of insertion.
+    pub fn objects_of(&self, asset: AssetId) -> impl Iterator<Item = ObjectId> {
+        // No asset has an ID between this one and the next.
+        let after = self.placements.range((asset, ObjectId::FIRST)..);
+        after
+            .take_while(move |(of, _)| *of == asset)
+            .map(|&(_, id)| id)
+    }
+
+    /// Takes note of the size of the media. Objects that still have the square
+    /// they were placed in take on its proportions. All others, including those
+    /// that the user has resized, stay exactly as they are.
+    pub fn learn_size(&mut self, canvas: &mut Canvas, asset: AssetId, width: u32, height: u32) {
+        if width == 0 || height == 0 || self.record(asset).is_none() {
+            return;
+        }
+        self.record_mut(asset).pixels = Some((width, height));
+        let ids: Vec<_> = self.objects_of(asset).collect();
+        for id in ids {
+            self.fit(canvas, id);
+        }
+        let absent = self.history.absent().filter(|o| o.payload.asset == asset);
+        let absent: Vec<_> = absent.map(|object| object.id).collect();
+        for id in absent {
+            let aspect = f64::from(width) / f64::from(height);
+            self.history.refit(id, aspect);
+        }
+    }
+
+    fn fit(&mut self, canvas: &mut Canvas, id: ObjectId) {
+        let Some(placed) = self.scene.get(id).map(|object| object.payload) else {
+            return;
+        };
+        let Some((width, height)) = self.pixels(placed.asset).filter(|_| !placed.settled) else {
+            return;
+        };
+        let aspect = f64::from(width) / f64::from(height);
+        canvas.resolve_aspect(&mut self.scene, id, aspect);
+        self.scene.payload_mut(id).expect("just seen").settled = true;
+        self.history.refit(id, aspect);
+    }
+
+    /// Records what the user did with the canvas.
+    pub fn commit(&mut self, edit: Edit) {
+        let mut settled = Vec::new();
+        if edit.resized {
+            for (id, ..) in &edit.bounds {
+                if let Some(placed) = self.scene.payload_mut(*id)
+                    && !std::mem::replace(&mut placed.settled, true)
+                {
+                    settled.push(*id);
+                }
+            }
+        }
+        self.history.record(Change::Arrange {
+            bounds: edit.bounds,
+            raised: edit.raised,
+            settled,
+        });
+    }
+
+    /// Removes objects from the canvas. The files stay where they are, and the
+    /// workspace remembers them, so they are not added again as new ones.
+    pub fn remove(&mut self, canvas: &mut Canvas) -> bool {
+        let selection = canvas.selection().clone();
+        if selection.ids().is_empty() {
+            return false;
+        }
+        let raised = self.scene.raised().to_vec();
+        let mut change = Change::Presence {
+            adds: false,
+            ids: selection.ids().to_vec(),
+            absent: Vec::new(),
+            raised,
+        };
+        self.apply_change(canvas, &mut change, true);
+        self.history.record(change);
+        true
+    }
+
+    /// Places copies of the selected objects beside them and selects those.
+    pub fn duplicate(&mut self, canvas: &mut Canvas) -> bool {
+        let selected = canvas.selection().ids().iter();
+        let originals: Vec<_> = selected
+            .filter_map(|&id| self.scene.get(id))
+            .map(|object| (object.bounds, object.payload))
+            .collect();
+        if originals.is_empty() {
+            return false;
+        }
+        let offset = Point {
+            x: COPY_OFFSET,
+            y: COPY_OFFSET,
+        };
+        let ids: Vec<_> = originals
+            .into_iter()
+            .map(|(bounds, placed)| {
+                let key = self.new_key();
+                self.place(bounds.translated(offset), Placed { key, ..placed })
+            })
+            .collect();
+        let copies: Selection = ids.iter().copied().collect();
+        self.scene.raise(&copies);
+        canvas.select(copies);
+        self.history.record(Change::Presence {
+            adds: true,
+            ids,
+            absent: Vec::new(),
+            raised: self.scene.raised().to_vec(),
+        });
+        true
+    }
+
+    /// Takes back the latest action. Returns false if there is none.
+    pub fn undo(&mut self, canvas: &mut Canvas) -> bool {
+        self.travel(canvas, false)
+    }
+
+    pub fn redo(&mut self, canvas: &mut Canvas) -> bool {
+        self.travel(canvas, true)
+    }
+
+    fn travel(&mut self, canvas: &mut Canvas, forward: bool) -> bool {
+        let mut history = std::mem::take(&mut self.history);
+        let mut touched = Vec::new();
+        let step = |change: &mut Change| {
+            self.apply_change(canvas, change, forward);
+            if let Change::Arrange { settled, .. } = change {
+                touched.clone_from(settled);
+            }
+        };
+        let moved = match forward {
+            true => history.redo(step),
+            false => history.undo(step),
+        };
+        self.history = history;
+        // The size of the media may have become known since then.
+        for id in touched {
+            self.fit(canvas, id);
+        }
+        moved
+    }
+
+    fn apply_change(&mut self, canvas: &mut Canvas, change: &mut Change, forward: bool) {
+        match change {
+            Change::Arrange {
+                bounds,
+                raised,
+                settled,
+            } => {
+                for &(id, before, after) in bounds.iter() {
+                    self.scene
+                        .set_bounds(id, if forward { after } else { before });
+                }
+                for &id in settled.iter() {
+                    if let Some(placed) = self.scene.payload_mut(id) {
+                        placed.settled = forward;
+                    }
+                }
+                if let Some((before, after)) = raised {
+                    let order = if forward { after } else { before };
+                    self.scene.set_raised(order.clone());
+                }
+            }
+            Change::Presence {
+                adds,
+                ids,
+                absent,
+                raised,
+            } => {
+                if *adds == forward {
+                    let objects = std::mem::take(absent);
+                    let placed = objects.iter().map(|o| (o.payload.asset, o.id));
+                    self.placements.extend(placed);
+                    self.scene.put_back(objects);
+                    self.scene.set_raised(raised.clone());
+                } else {
+                    *absent = self.scene.remove(&ids.iter().copied().collect());
+                    for Object { id, payload, .. } in absent {
+                        self.placements.remove(&(payload.asset, *id));
+                    }
+                    canvas.prune(&self.scene);
+                }
+            }
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// Names the present contents, to tell whether they have been saved.
+    pub fn state(&self) -> State {
+        self.history.state()
+    }
+
+    /// Points an asset to the file that the user says is the right one.
+    pub fn relink(&mut self, asset: AssetId, found: Observation) -> Result<(), RelocateError> {
+        self.catalog.relocate(asset, found.locator.clone())?;
+        self.note(Finding::Present(asset, found), &mut Applied::default());
+        self.history.record_permanent();
+        Ok(())
+    }
+
+    /// Reads another folder from now on, because the user says that the media
+    /// has moved there.
+    pub fn move_root(&mut self, path: PathBuf) {
+        if let Some(root) = &mut self.root {
+            root.path = path;
+            self.history.record_permanent();
+        }
+    }
+
+    /// Records that files belong together. Nothing about their objects changes.
+    pub fn link(&mut self, kind: &str, members: &[(AssetId, &str)]) -> Option<Key> {
+        let members = members.iter().map(|&(asset, role)| {
+            Some(Member {
+                asset: self.record(asset)?.key,
+                role: role.into(),
+                extra: Extra::new(),
+            })
+        });
+        let members = members.collect::<Option<_>>()?;
+        let id = self.new_key();
+        self.links.push(Link {
+            id,
+            kind: kind.into(),
+            members,
+            extra: Extra::new(),
+        });
+        self.history.record_permanent();
+        Some(id)
+    }
+
+    /// Marks contents that did not come from a saved file as edited.
+    pub fn touch(&mut self) {
+        self.history.record_permanent();
+    }
+
+    /// The locator of the file that an object shows.
+    pub fn locator(&self, object: ObjectId) -> Option<&Locator> {
+        let asset = self.scene.get(object)?.payload.asset;
+        Some(&self.catalog.get(asset)?.locator)
+    }
+}

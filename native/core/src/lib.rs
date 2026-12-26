@@ -1,4 +1,20 @@
-//! Read-only filesystem discovery and a presentation-independent spatial model.
+//! Read-only filesystem discovery, asset identity and a presentation-independent
+//! spatial workspace.
 
+pub mod cache;
+pub mod canvas;
+pub mod density;
 pub mod discovery;
-pub mod spatial;
+pub mod document;
+pub mod geometry;
+pub mod history;
+pub mod identity;
+pub mod layout;
+pub mod legacy;
+pub mod previews;
+pub mod recovery;
+pub mod scene;
+pub mod store;
+pub mod survey;
+mod weigh;
+pub mod workspace;
