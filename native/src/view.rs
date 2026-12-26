@@ -26,12 +26,13 @@ use visual_manager_core::{
 
 use crate::{
     canvas::{FrameCost, canvas},
+    compare::Comparing,
     desktop::{
         ActualSize, Cancel, CheckFiles, ClearCache, CloseWindow, Duplicate, FitAll, FitSelection,
         LayOut, LayOutCopies, LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove,
         RemoveFlag, Reveal, Save, SaveAs, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
-        ShowFlagged, ToggleDiagnostics, ToggleFlag, ToggleInspector, TurnBack, TurnLeft, TurnRight,
-        Undo, ZoomIn, ZoomOut, describe_cleared,
+        ShowFlagged, ToggleComparison, ToggleDiagnostics, ToggleFlag, ToggleInspector, TurnBack,
+        TurnLeft, TurnRight, Undo, ZoomIn, ZoomOut, describe_cleared,
     },
     files::{self, Files, Ready},
     find::Find,
@@ -63,7 +64,7 @@ const MAX_READ_AHEAD: usize = 256;
 /// one is there.
 const TURN_AT_ONCE: u64 = 1 << 20;
 /// One step of the zoom commands.
-const ZOOM_STEP: f64 = 1.25;
+pub const ZOOM_STEP: f64 = 1.25;
 
 pub struct WorkspaceView {
     pub workspace: Workspace,
@@ -87,6 +88,8 @@ pub struct WorkspaceView {
     pub finding: Option<Find>,
     /// The panel about the selected file.
     pub inspector: Inspector,
+    /// Photos that take the place of the canvas.
+    pub comparing: Option<Comparing>,
     /// When the open folder was asked for its first entry, until it has answered.
     asked: Option<Instant>,
     /// The folder has not answered for longer than [`PATIENCE`].
@@ -138,6 +141,7 @@ impl WorkspaceView {
             files: Files::default(),
             finding: None,
             inspector: Inspector::default(),
+            comparing: None,
             asked: None,
             unanswered: false,
             notice: None,
@@ -215,6 +219,7 @@ impl WorkspaceView {
     /// Prepares for other contents.
     fn turn_over(&mut self, name: String) {
         self.stop();
+        self.comparing = None;
         self.canvas.reset();
         self.pressed = None;
         self.hint = Hint::Background;
@@ -426,7 +431,32 @@ impl WorkspaceView {
             }
             nearby
         });
-        let wanted: Vec<_> = shown.chain(around.into_iter().flatten()).collect();
+        let wanted = shown.chain(around.into_iter().flatten()).collect();
+        self.demand(wanted, cx);
+    }
+
+    /// Asks for previews of the photos that are compared, which can be larger than
+    /// the window, and for nothing else.
+    pub fn demand_compared(
+        &mut self,
+        places: &[(ObjectId, Rect)],
+        scale: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let demand = |&(object, bounds): &(ObjectId, Rect)| {
+            Some(Demand {
+                asset: self.shown(object).filter(|it| self.has_picture(it.asset))?,
+                pixels: bounds.width.max(bounds.height) * scale,
+                distance: 0.0,
+                selected: false,
+                visible: true,
+            })
+        };
+        let wanted: Vec<_> = places.iter().filter_map(demand).collect();
+        self.demand(wanted, cx);
+    }
+
+    fn demand(&mut self, wanted: Vec<Demand<Shown>>, cx: &mut Context<Self>) {
         self.any_turned |= wanted.iter().any(|demand| demand.asset.turn != Turn::None);
         if self.any_turned {
             self.turn_previews(&wanted);
@@ -736,7 +766,7 @@ impl WorkspaceView {
         if self.canvas.is_idle() && self.escape_spent {
             return;
         }
-        if self.cancel_video() {
+        if self.cancel_video() || self.leave_comparison() {
             self.escape_spent = true;
             return cx.notify();
         }
@@ -765,7 +795,7 @@ impl WorkspaceView {
     }
 
     /// Runs a command that can change which objects are flagged.
-    fn flag(
+    pub fn flag(
         &mut self,
         cx: &mut Context<Self>,
         run: impl FnOnce(&mut Workspace, &mut Canvas) -> bool,
@@ -848,6 +878,54 @@ impl WorkspaceView {
         }
     }
 
+    /// Adds the commands that need the canvas on screen.
+    fn canvas_commands<E: InteractiveElement + FluentBuilder>(
+        &self,
+        div: E,
+        cx: &mut Context<Self>,
+    ) -> E {
+        div.when(!self.canvas.selection().ids().is_empty(), |div| {
+            div.on_action(cx.listener(|view, _: &LayOut, _, cx| {
+                view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Move));
+            }))
+            .on_action(cx.listener(|view, _: &LayOutCopies, _, cx| {
+                view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Copy));
+            }))
+            .on_action(cx.listener(|view, _: &Duplicate, _, cx| {
+                view.edit(cx, Workspace::duplicate);
+            }))
+            .on_action(cx.listener(|view, _: &Remove, _, cx| {
+                view.edit(cx, Workspace::remove);
+            }))
+        })
+        .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
+            view.command(cx, |canvas, w| canvas.select_all(w.scene()));
+        }))
+        .on_action(cx.listener(|view, _: &ShowFlagged, _, cx| view.show_flagged(cx)))
+        .on_action(cx.listener(Self::find))
+        .on_action(cx.listener(|view, _: &SelectLeft, _, cx| view.step(Side::Left, cx)))
+        .on_action(cx.listener(|view, _: &SelectRight, _, cx| view.step(Side::Right, cx)))
+        .on_action(cx.listener(|view, _: &SelectUp, _, cx| view.step(Side::Up, cx)))
+        .on_action(cx.listener(|view, _: &SelectDown, _, cx| view.step(Side::Down, cx)))
+        .on_action(cx.listener(|view, _: &ZoomIn, _, cx| {
+            view.command(cx, |canvas, w| canvas.zoom_by(w.scene_mut(), ZOOM_STEP));
+        }))
+        .on_action(cx.listener(|view, _: &ZoomOut, _, cx| {
+            view.command(cx, |canvas, w| {
+                canvas.zoom_by(w.scene_mut(), 1.0 / ZOOM_STEP)
+            });
+        }))
+        .on_action(cx.listener(|view, _: &ActualSize, _, cx| {
+            view.command(cx, |canvas, w| canvas.reset_zoom(w.scene_mut()));
+        }))
+        .on_action(cx.listener(|view, _: &FitAll, _, cx| {
+            view.command(cx, |canvas, w| canvas.fit_all(w.scene_mut()));
+        }))
+        .on_action(cx.listener(|view, _: &FitSelection, _, cx| {
+            view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()));
+        }))
+    }
+
     fn toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let hover = theme.hover;
         let button = |id: &'static str, label: SharedString| {
@@ -861,6 +939,7 @@ impl WorkspaceView {
         };
         let any = self.workspace.scene().shown().next().is_some();
         let filtered = self.workspace.filter() != Filter::All;
+        let comparing = self.comparing.is_some();
         let selected = self.canvas.selection().ids().len();
         let zoom = self.canvas.camera().zoom() * 100.0;
         // Below 10%, whole numbers would hide most of the change.
@@ -909,12 +988,14 @@ impl WorkspaceView {
             })
             .children(self.find_bar(theme, cx))
             .when(selected > 0, |bar| {
-                bar.child(
-                    div()
-                        .px_2()
-                        .text_color(theme.muted)
-                        .child(format!("{selected} selected")),
-                )
+                bar.when(!comparing, |bar| {
+                    bar.child(
+                        div()
+                            .px_2()
+                            .text_color(theme.muted)
+                            .child(format!("{selected} selected")),
+                    )
+                })
                 .child({
                     let label = match self.selection_is_flagged() {
                         true => "Unflag",
@@ -938,23 +1019,31 @@ impl WorkspaceView {
                         )),
                     )
                 })
-                .child(
-                    button("fit-selection", "Fit Selection".into()).on_click(cx.listener(
-                        |view, _, _, cx| {
+                .when(!comparing && self.can_compare(), |bar| {
+                    bar.child(button("compare", "Compare".into()).on_click(
+                        cx.listener(|view, _, window, cx| view.toggle_comparison(window, cx)),
+                    ))
+                })
+                .when(!comparing, |bar| {
+                    bar.child(button("fit-selection", "Fit Selection".into()).on_click(
+                        cx.listener(|view, _, _, cx| {
                             view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()))
-                        },
-                    )),
-                )
+                        }),
+                    ))
+                })
             })
-            .when(filtered || self.workspace.flagged() > 0, |bar| {
-                let label = format!("Flagged · {}", self.workspace.flagged());
-                bar.child(
-                    button("show-flagged", label.into())
-                        .when(filtered, |button| button.bg(hover).text_color(theme.accent))
-                        .on_click(cx.listener(|view, _, _, cx| view.show_flagged(cx))),
-                )
-            })
-            .when(any, |bar| {
+            .when(
+                !comparing && (filtered || self.workspace.flagged() > 0),
+                |bar| {
+                    let label = format!("Flagged · {}", self.workspace.flagged());
+                    bar.child(
+                        button("show-flagged", label.into())
+                            .when(filtered, |button| button.bg(hover).text_color(theme.accent))
+                            .on_click(cx.listener(|view, _, _, cx| view.show_flagged(cx))),
+                    )
+                },
+            )
+            .when(any && !comparing, |bar| {
                 bar.child(button("fit-all", "Fit All".into()).on_click(cx.listener(
                     |view, _, _, cx| view.command(cx, |canvas, w| canvas.fit_all(w.scene_mut())),
                 )))
@@ -966,26 +1055,29 @@ impl WorkspaceView {
                     })
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_inspector(cx))),
             )
-            .child(
-                button("zoom-out", "−".into()).on_click(cx.listener(|view, _, _, cx| {
-                    view.command(cx, |canvas, w| {
-                        canvas.zoom_by(w.scene_mut(), 1.0 / ZOOM_STEP)
-                    });
-                })),
-            )
-            .child(
-                button("zoom", format!("{zoom:.digits$}%").into())
-                    .min_w(px(56.0))
-                    .text_center()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.command(cx, |canvas, w| canvas.reset_zoom(w.scene_mut()));
+            .children(self.compare_bar(theme, cx))
+            .when(!comparing, |bar| {
+                bar.child(
+                    button("zoom-out", "−".into()).on_click(cx.listener(|view, _, _, cx| {
+                        view.command(cx, |canvas, w| {
+                            canvas.zoom_by(w.scene_mut(), 1.0 / ZOOM_STEP)
+                        });
                     })),
-            )
-            .child(
-                button("zoom-in", "+".into()).on_click(cx.listener(|view, _, _, cx| {
-                    view.command(cx, |canvas, w| canvas.zoom_by(w.scene_mut(), ZOOM_STEP));
-                })),
-            )
+                )
+                .child(
+                    button("zoom", format!("{zoom:.digits$}%").into())
+                        .min_w(px(56.0))
+                        .text_center()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.command(cx, |canvas, w| canvas.reset_zoom(w.scene_mut()));
+                        })),
+                )
+                .child(
+                    button("zoom-in", "+".into()).on_click(cx.listener(|view, _, _, cx| {
+                        view.command(cx, |canvas, w| canvas.zoom_by(w.scene_mut(), ZOOM_STEP));
+                    })),
+                )
+            })
     }
 
     fn status_bar(&self, theme: &Theme) -> impl IntoElement + use<> {
@@ -1117,12 +1209,16 @@ impl Drop for WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.attend(window, cx);
+        self.follow_comparison();
         self.follow_video(window, cx);
         self.inspect(cx);
         let theme = Theme::new(window.appearance());
         div()
             .track_focus(&self.focus)
-            .key_context("Workspace")
+            .key_context(match self.comparing {
+                Some(_) => "Workspace Comparing",
+                None => "Workspace",
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
@@ -1153,11 +1249,11 @@ impl Render for WorkspaceView {
                     view.offer_recovery(window, cx);
                 }))
             })
-            .when(self.workspace.can_undo(), |div| {
-                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.flag(cx, Workspace::undo)))
+            .when(self.can_undo(), |div| {
+                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.travel(false, cx)))
             })
-            .when(self.workspace.can_redo(), |div| {
-                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.flag(cx, Workspace::redo)))
+            .when(self.can_redo(), |div| {
+                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.travel(true, cx)))
             })
             .when(!self.canvas.selection().ids().is_empty(), |div| {
                 div.on_action(cx.listener(|view, _: &ToggleFlag, _, cx| {
@@ -1175,18 +1271,6 @@ impl Render for WorkspaceView {
                 .on_action(cx.listener(|view, _: &TurnBack, _, cx| {
                     view.edit(cx, Workspace::turn_back);
                 }))
-                .on_action(cx.listener(|view, _: &LayOut, _, cx| {
-                    view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Move));
-                }))
-                .on_action(cx.listener(|view, _: &LayOutCopies, _, cx| {
-                    view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Copy));
-                }))
-                .on_action(cx.listener(|view, _: &Duplicate, _, cx| {
-                    view.edit(cx, Workspace::duplicate);
-                }))
-                .on_action(cx.listener(|view, _: &Remove, _, cx| {
-                    view.edit(cx, Workspace::remove);
-                }))
             })
             .when(self.canvas.selection().ids().len() == 1, |div| {
                 div.on_action(cx.listener(Self::reveal))
@@ -1197,34 +1281,17 @@ impl Render for WorkspaceView {
                 }))
             })
             .map(|div| self.video_commands(div, cx))
+            .map(|div| match self.comparing {
+                Some(_) => self.compare_commands(div, cx),
+                None => self.canvas_commands(div, cx),
+            })
+            .when(self.can_compare(), |div| {
+                div.on_action(cx.listener(|view, _: &ToggleComparison, window, cx| {
+                    view.toggle_comparison(window, cx);
+                }))
+            })
             .on_action(cx.listener(Self::cancel))
-            .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
-                view.command(cx, |canvas, w| canvas.select_all(w.scene()));
-            }))
-            .on_action(cx.listener(|view, _: &ShowFlagged, _, cx| view.show_flagged(cx)))
             .on_action(cx.listener(|view, _: &ToggleInspector, _, cx| view.toggle_inspector(cx)))
-            .on_action(cx.listener(Self::find))
-            .on_action(cx.listener(|view, _: &SelectLeft, _, cx| view.step(Side::Left, cx)))
-            .on_action(cx.listener(|view, _: &SelectRight, _, cx| view.step(Side::Right, cx)))
-            .on_action(cx.listener(|view, _: &SelectUp, _, cx| view.step(Side::Up, cx)))
-            .on_action(cx.listener(|view, _: &SelectDown, _, cx| view.step(Side::Down, cx)))
-            .on_action(cx.listener(|view, _: &ZoomIn, _, cx| {
-                view.command(cx, |canvas, w| canvas.zoom_by(w.scene_mut(), ZOOM_STEP));
-            }))
-            .on_action(cx.listener(|view, _: &ZoomOut, _, cx| {
-                view.command(cx, |canvas, w| {
-                    canvas.zoom_by(w.scene_mut(), 1.0 / ZOOM_STEP)
-                });
-            }))
-            .on_action(cx.listener(|view, _: &ActualSize, _, cx| {
-                view.command(cx, |canvas, w| canvas.reset_zoom(w.scene_mut()));
-            }))
-            .on_action(cx.listener(|view, _: &FitAll, _, cx| {
-                view.command(cx, |canvas, w| canvas.fit_all(w.scene_mut()));
-            }))
-            .on_action(cx.listener(|view, _: &FitSelection, _, cx| {
-                view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()));
-            }))
             .on_action(cx.listener(|view, _: &ClearCache, _, cx| view.clear_cache(cx)))
             .on_action(cx.listener(|view, _: &ToggleDiagnostics, _, cx| {
                 view.show_diagnostics = !view.show_diagnostics;
@@ -1243,14 +1310,12 @@ impl Render for WorkspaceView {
                     .min_h_0()
                     .flex()
                     .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(canvas(cx))
-                            .children(self.message(&theme)),
+                        div().relative().flex_1().min_w_0().flex().flex_col().map(
+                            |area| match self.comparison(&theme, window, cx) {
+                                Some(sides) => area.child(sides),
+                                None => area.child(canvas(cx)).children(self.message(&theme)),
+                            },
+                        ),
                     )
                     .children(self.inspector_panel(&theme, window)),
             )
