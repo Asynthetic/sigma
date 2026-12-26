@@ -7,7 +7,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 use visual_manager_core::{
     geometry::Turn,
     identity::{AssetId, Catalog, Fingerprint, Locator, Observation, Reconciled},
-    previews::{Demand, Job, Limits, Outcome, Previews, Shown, Source, Work},
+    previews::{Demand, Failure, Job, Limits, Outcome, Previews, Shown, Source, Work},
 };
 const MIB: u64 = 1 << 20;
 
@@ -365,5 +365,40 @@ fn random_turns_respect_limits_and_settle() {
                 assert_eq!((i.rev, i.turn), (rev, d.asset.turn));
             }
         }
+    }
+}
+
+/// Another reviewer found that this went on forever.
+#[test]
+fn a_file_that_went_away_is_not_read_again_for_every_turn() {
+    let a = assets(1)[0];
+    let [none, right] = [Turn::None, Turn::Right].map(|turn| Shown { asset: a, turn });
+    for recheck in [false, true] {
+        let mut p = Previews::new(LIMITS);
+        frame(&mut p, &[d(none, 1000.)]);
+        work(&mut p, 1);
+        if recheck {
+            frame(&mut p, &[d(right, 1000.)]);
+            work(&mut p, 1);
+            p.recheck();
+        }
+        let mut jobs = 0;
+        for _ in 0..100 {
+            frame(&mut p, &[d(right, 1000.)]);
+            while let Some(job) = p.dispatch() {
+                jobs += 1;
+                p.complete(job.id, Outcome::Failed(Failure::Unavailable));
+                told(&mut p, right);
+            }
+        }
+        assert!(jobs < 10, "{jobs}");
+        assert_eq!(p.failure(right), Some(Failure::Unavailable));
+        // It is back.
+        p.recheck();
+        for _ in 0..3 {
+            frame(&mut p, &[d(right, 1000.)]);
+            work(&mut p, 2);
+        }
+        assert_eq!(p.paint(right, 1000.).unwrap().rev, 2);
     }
 }
