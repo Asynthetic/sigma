@@ -9,7 +9,7 @@ use std::{fs, sync::atomic::AtomicBool, thread, time::Duration};
 use support::{Copy, assert_close, fixture, poster, reference};
 use visual_manager_video::{
     self as video, Codec, Color, Container, Matrix, MediaError, Primaries, Probe, Transfer,
-    supported, working_bytes,
+    details, supported, working_bytes,
 };
 
 const RED: [u8; 3] = [198, 35, 35];
@@ -372,4 +372,24 @@ fn a_large_poster_stays_within_the_estimate() {
     let small = working_bytes(&probe, 256);
     let large = working_bytes(&probe, 4096);
     assert!(small < large && large < 128 << 20, "{small} {large}");
+}
+
+#[test]
+fn a_video_is_described_by_its_headers() {
+    use visual_manager_media::Origin;
+    let lines = |name: &str| {
+        let details = details(&fixture(name), &AtomicBool::new(false)).unwrap();
+        assert_eq!(details.origin, Origin::Frame);
+        let lines = details.lines().into_iter();
+        let lines = lines.map(|line| format!("{}: {}", line.label, line.value.unwrap_or_default()));
+        lines.collect::<Vec<_>>().join("; ")
+    };
+    let mp4 = lines("h264.mp4");
+    assert!(mp4.starts_with("Kind: MPEG-4 video; Size: "), "{mp4}");
+    assert!(
+        mp4.contains("Codec: H.264") && mp4.contains("Length: 0:0"),
+        "{mp4}"
+    );
+    assert!(lines("h264.mov").contains("QuickTime"));
+    assert!(lines("hlg.mkv").contains("HDR shown as SDR"));
 }

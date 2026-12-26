@@ -525,6 +525,11 @@ impl Workspace {
         Some(self.record(asset)?.presence)
     }
 
+    /// What was last known about the file of an asset.
+    pub fn revision(&self, asset: AssetId) -> Option<Revision> {
+        self.record(asset)?.revision
+    }
+
     /// Size of the media of an asset as displayed, once known.
     pub fn pixels(&self, asset: AssetId) -> Option<(u32, u32)> {
         self.record(asset)?.pixels

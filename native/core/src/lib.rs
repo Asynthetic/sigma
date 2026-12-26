@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod canvas;
 pub mod density;
+pub mod details;
 pub mod discovery;
 pub mod document;
 pub mod geometry;
