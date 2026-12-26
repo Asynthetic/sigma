@@ -2137,6 +2137,36 @@ pub mod tests {
     }
 
     #[gpui::test]
+    fn a_turned_photo_that_went_away_says_so_and_is_left_alone(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        finish(&view, cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.canvas.select_all(view.workspace.scene());
+            view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+        });
+        settle(&view, cx);
+        std::fs::write(fixture.0.join("a.png"), b"no picture").unwrap();
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        let before = probes(cx);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        for _ in 0..1_000 {
+            cx.executor().tick();
+        }
+        assert!(probes(cx) - before < 10, "{}", probes(cx) - before);
+        view.read_with(cx, |view, _| {
+            let id = view.workspace.scene().objects()[0].id;
+            assert!(view.remark(id).is_some());
+        });
+    }
+
+    #[gpui::test]
     fn turning_follows_the_keys_and_never_shows_an_empty_tile(cx: &mut TestAppContext) {
         cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
         let fixture = Fixture::new(0);
