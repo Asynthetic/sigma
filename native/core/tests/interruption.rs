@@ -13,7 +13,7 @@ use std::{
 
 use visual_manager_core::{
     document::{Asset, Document, Key, Object, Root},
-    geometry::Rect,
+    geometry::{Rect, Turn},
     identity::Locator,
     recovery::{self, Recovery},
     store::{self, Replace},
@@ -43,6 +43,7 @@ fn document(shift: f64) -> Document {
             asset,
             bounds: Rect::new(index as f64 + shift, shift, 160.0, 160.0),
             settled: true,
+            turn: Turn::None,
         });
     }
     document.next_key = 2 * RECORDS + 1;

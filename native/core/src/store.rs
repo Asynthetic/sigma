@@ -589,7 +589,7 @@ mod tests {
     use super::*;
     use crate::{
         document::{Asset, Key, Object, Root},
-        geometry::Rect,
+        geometry::{Rect, Turn},
         identity::Locator,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -655,6 +655,7 @@ mod tests {
                 asset: Key(2 * index + 1),
                 bounds: Rect::new(index as f64, 0.1, 1.0, 1.0),
                 settled: true,
+                turn: Turn::None,
             });
         }
         document

@@ -32,7 +32,7 @@ use serde::{
 use serde_json::{Map, Value};
 
 use crate::{
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Turn},
     identity::{Locator, Revision},
     weigh::{self, Shape},
 };
@@ -49,7 +49,7 @@ pub const MAX_RECORDS: usize = 1_000_000;
 const MAX_VOLUMES: usize = 10_000;
 /// Farthest position and largest side. Beyond it, `f64` cannot tell positions
 /// apart that differ by less than a thousandth.
-const MAX_LENGTH: f64 = 1e12;
+pub const MAX_LENGTH: f64 = 1e12;
 /// Highest value of the two counters. JSON readers often cannot represent
 /// integers beyond 2^53.
 const MAX_COUNT: u64 = 1 << 53;
@@ -109,6 +109,7 @@ const SHAPE: Shape = Shape::Record(&[
                 ("width", Shape::Plain),
                 ("height", Shape::Plain),
                 ("settled", Shape::Plain),
+                ("rotation", Shape::Plain),
             ]),
         ),
     ),
@@ -191,6 +192,9 @@ pub struct Object {
     /// False while the object has the square it was placed in and still takes on
     /// the proportions of its media. True bounds are never adjusted.
     pub settled: bool,
+    /// How far the user turned the media, after the orientation that its file
+    /// asks for. The bounds are those of the turned media.
+    pub turn: Turn,
 }
 
 /// Files that belong together, such as the still and the motion part of a Live
@@ -405,8 +409,15 @@ struct WireObject {
     width: f64,
     height: f64,
     settled: bool,
+    /// Clockwise, in degrees. Written only when there is one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    rotation: u16,
     #[serde(flatten)]
     extra: Extra,
+}
+
+fn is_zero(degrees: &u16) -> bool {
+    *degrees == 0
 }
 
 /// The lists are read as a whole, but written one record at a time.
@@ -522,6 +533,8 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
             asset: object.asset,
             bounds: Rect::new(object.x, object.y, object.width, object.height),
             settled: object.settled,
+            turn: Turn::from_degrees(object.rotation)
+                .ok_or_else(|| invalid("an object is turned by no right angle"))?,
         });
         remember(object.id, object.extra);
     }
@@ -628,6 +641,7 @@ impl Stored {
         let mut known = HashMap::with_capacity(self.paths.len());
         let mut merged = HashMap::new();
         let mut flagged = HashSet::new();
+        let records = &mut document.record_extra;
         let mut paths = self.paths.into_iter();
         document.assets.retain_mut(|asset| {
             let path = paths.next().expect("one path per asset");
@@ -640,6 +654,10 @@ impl Stored {
                 merged.insert(asset.key, first);
                 if asset.flagged {
                     flagged.insert(first);
+                }
+                for (name, value) in records.remove(&asset.key).unwrap_or_default() {
+                    let kept = records.entry(first).or_default();
+                    kept.entry(name).or_insert(value);
                 }
             }
             first == asset.key
@@ -656,6 +674,17 @@ impl Stored {
         }
         document
     }
+}
+
+/// Whether an object with these bounds can be written and then read again.
+pub fn fits(bounds: Rect) -> bool {
+    let Rect {
+        origin,
+        width,
+        height,
+    } = bounds;
+    let near = |value: f64| value.abs() <= MAX_LENGTH;
+    bounds.is_valid() && [origin.x, origin.y, width, height].into_iter().all(near)
 }
 
 impl Document {
@@ -679,7 +708,6 @@ impl Document {
 
     /// What both reading and writing insist on, so that a document which was
     /// saved can always be opened.
-    /// Whether this can be written and then read again.
     pub fn check(&self) -> Result<(), DocumentError> {
         if self.assets.len() > MAX_RECORDS
             || self.objects.len() > MAX_RECORDS
@@ -709,16 +737,8 @@ impl Document {
         if self.root.as_ref().is_some_and(is_relative) {
             return Err(invalid("it does not say where its folder is"));
         }
-        let near = |value: f64| value.abs() <= MAX_LENGTH;
         for object in &self.objects {
-            let bounds = object.bounds;
-            let values = [
-                bounds.origin.x,
-                bounds.origin.y,
-                bounds.width,
-                bounds.height,
-            ];
-            if !bounds.is_valid() || !values.into_iter().all(near) {
+            if !fits(object.bounds) {
                 return Err(invalid(format_args!(
                     "object {} has no valid position or size",
                     object.key.0
@@ -745,6 +765,7 @@ impl Document {
         {
             return Err(invalid("a file has no valid size in pixels"));
         }
+        let near = |value: f64| value.abs() <= MAX_LENGTH;
         if let Some(view) = self.view
             && !(near(view.center.x) && near(view.center.y) && view.zoom > 0.0 && near(view.zoom))
         {
@@ -811,6 +832,7 @@ impl Document {
                     width: object.bounds.width,
                     height: object.bounds.height,
                     settled: object.settled,
+                    rotation: object.turn.degrees(),
                     extra: extra(object.key),
                 })
             })),

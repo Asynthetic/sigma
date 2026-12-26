@@ -24,6 +24,52 @@ impl Point {
     }
 }
 
+/// How far something is turned clockwise. Only right angles, so its bounds stay
+/// upright and no pixel has to be made up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Turn {
+    #[default]
+    None,
+    Right,
+    Half,
+    Left,
+}
+
+impl Turn {
+    pub const ALL: [Self; 4] = [Self::None, Self::Right, Self::Half, Self::Left];
+
+    pub fn degrees(self) -> u16 {
+        self as u16 * 90
+    }
+
+    pub fn from_degrees(degrees: u16) -> Option<Self> {
+        Self::ALL.into_iter().find(|turn| turn.degrees() == degrees)
+    }
+
+    /// Both turns, one after the other.
+    pub fn and(self, other: Self) -> Self {
+        Self::ALL[(self as usize + other as usize) % 4]
+    }
+
+    /// What still has to be turned after `self` to get to `other`.
+    pub fn until(self, other: Self) -> Self {
+        Self::ALL[(4 + other as usize - self as usize) % 4]
+    }
+
+    /// Whether width and height trade places.
+    pub fn is_sideways(self) -> bool {
+        matches!(self, Self::Right | Self::Left)
+    }
+
+    /// The width and height of something of this size once it is turned.
+    pub fn sides<N>(self, (width, height): (N, N)) -> (N, N) {
+        match self.is_sideways() {
+            true => (height, width),
+            false => (width, height),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
     pub width: f64,
@@ -128,6 +174,17 @@ impl Rect {
             anchor.y + (self.origin.y - anchor.y) * factor,
             self.width * factor,
             self.height * factor,
+        )
+    }
+
+    /// Turned about its middle.
+    pub fn turned(self, turn: Turn) -> Self {
+        let (width, height) = turn.sides((self.width, self.height));
+        Self::new(
+            self.origin.x + (self.width - width) / 2.0,
+            self.origin.y + (self.height - height) / 2.0,
+            width,
+            height,
         )
     }
 
@@ -352,6 +409,25 @@ mod tests {
         assert_eq!(camera.zoom(), 1.0);
         camera.fit(Rect::new(0., 0., 10., 10.), Size::default(), 50., 1.0);
         assert!((camera.zoom() - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn four_quarter_turns_lead_back() {
+        let photo = Rect::new(-10., 20., 160., 90.);
+        let side = photo.turned(Turn::Right);
+        assert_eq!(side, Rect::new(25., -15., 90., 160.));
+        assert_eq!(side, photo.turned(Turn::Left));
+        assert_eq!(side.turned(Turn::Left), photo);
+        assert_eq!(photo.turned(Turn::Half), photo);
+        for from in Turn::ALL {
+            assert_eq!(Turn::from_degrees(from.degrees()), Some(from));
+            for to in Turn::ALL {
+                assert_eq!(from.and(from.until(to)), to);
+            }
+        }
+        assert_eq!(Turn::Right.and(Turn::Right), Turn::Half);
+        assert_eq!(Turn::Right.and(Turn::Left), Turn::None);
+        assert_eq!([45, 360].map(Turn::from_degrees), [None, None]);
     }
 
     #[test]

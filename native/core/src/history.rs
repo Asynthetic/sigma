@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 
 use crate::{
-    geometry::Rect,
+    geometry::{Rect, Turn},
     identity::AssetId,
     scene::{Object, ObjectId},
     workspace::Placed,
@@ -27,6 +27,9 @@ pub enum Change {
         raised: Option<(Vec<ObjectId>, Vec<ObjectId>)>,
         /// Objects whose size the user determined with this change.
         settled: Vec<ObjectId>,
+        /// How far objects were turned before and after, in order of ID. Their
+        /// bounds are listed as well.
+        turns: Vec<(ObjectId, Turn, Turn)>,
     },
     /// Objects that were added, or removed. `absent` holds them while they are
     /// not in the scene.
@@ -49,9 +52,12 @@ impl Change {
                 bounds,
                 raised,
                 settled,
+                turns,
             } => {
                 let order = raised.as_ref().map_or(0, |(a, b)| a.len() + b.len());
-                size_of_val(bounds.as_slice()) + (order + settled.len()) * size_of::<ObjectId>()
+                size_of_val(bounds.as_slice())
+                    + size_of_val(turns.as_slice())
+                    + (order + settled.len()) * size_of::<ObjectId>()
             }
             // Whichever way it is applied, all of the objects may be absent.
             Self::Presence { ids, raised, .. } => {
@@ -152,12 +158,30 @@ impl History {
 
     /// Adjusts an object in the entries up to the one where the user determined
     /// its size, once the proportions of its media are known. Otherwise, undoing
-    /// a move from before would bring the square back.
-    pub fn refit(&mut self, id: ObjectId, aspect: f64) {
+    /// a move from before would bring the square back. `aspect` is that of the
+    /// media as its file has it, and `turn` how far the object is turned now.
+    pub fn refit(&mut self, id: ObjectId, aspect: f64, turn: Turn) {
         let mut chosen = false;
+        let turns = |change: &Change| match change {
+            Change::Arrange { turns, .. } => {
+                let index = turns.binary_search_by_key(&id, |entry| entry.0).ok()?;
+                Some((turns[index].1, turns[index].2))
+            }
+            _ => None,
+        };
+        // Each entry needs the turn that the object had back then.
+        let mut entries = self.done.iter().chain(self.undone.iter().rev());
+        let first = entries.find_map(|entry| turns(&entry.change));
+        let mut turn = first.map_or(turn, |(before, _)| before);
+        let fit = |bounds: Rect, turn: Turn| {
+            let (width, height) = turn.sides((aspect, 1.0));
+            bounds.fit_aspect(width / height)
+        };
         // In the order in which they were made.
         for entry in self.done.iter_mut().chain(self.undone.iter_mut().rev()) {
             let bytes = entry.change.bytes();
+            let (earlier, later) = turns(&entry.change).unwrap_or((turn, turn));
+            turn = later;
             match &mut entry.change {
                 Change::Arrange { .. } if chosen => {}
                 Change::Arrange {
@@ -170,9 +194,9 @@ impl History {
                     }
                     if let Ok(index) = bounds.binary_search_by_key(&id, |entry| entry.0) {
                         let (_, before, after) = &mut bounds[index];
-                        *before = before.fit_aspect(aspect);
+                        *before = fit(*before, earlier);
                         if !chosen {
-                            *after = after.fit_aspect(aspect);
+                            *after = fit(*after, later);
                         }
                     }
                 }
@@ -180,7 +204,7 @@ impl History {
                     if let Ok(index) = absent.binary_search_by_key(&id, |object| object.id) {
                         let object = &mut absent[index];
                         if !std::mem::replace(&mut object.payload.settled, true) {
-                            object.bounds = object.bounds.fit_aspect(aspect);
+                            object.bounds = fit(object.bounds, object.payload.turn);
                         }
                     }
                 }

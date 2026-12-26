@@ -16,21 +16,22 @@ use visual_manager_core::{
     canvas::{Canvas, Hint, Side},
     density::Plan,
     discovery::{self, Discovery, Poll, Progress, QUEUE_BATCHES, ScanEnd},
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Turn},
     identity::{AssetId, Locator},
-    previews::{Demand, Failure, JobId, Outcome, Previews},
+    previews::{Demand, Failure, JobId, Outcome, Previews, Shown},
     scene::ObjectId,
     survey::{Absence, Known},
-    workspace::{Filter, Ingestion, Presence, Workspace},
+    workspace::{Filter, Ingestion, Presence, Sheet, Workspace},
 };
 
 use crate::{
     canvas::{FrameCost, canvas},
     desktop::{
         ActualSize, Cancel, CheckFiles, ClearCache, CloseWindow, Duplicate, FitAll, FitSelection,
-        LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove, RemoveFlag, Reveal, Save,
-        SaveAs, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, ShowFlagged,
-        ToggleDiagnostics, ToggleFlag, Undo, ZoomIn, ZoomOut, describe_cleared,
+        LayOut, LayOutCopies, LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove,
+        RemoveFlag, Reveal, Save, SaveAs, SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp,
+        ShowFlagged, ToggleDiagnostics, ToggleFlag, TurnBack, TurnLeft, TurnRight, Undo, ZoomIn,
+        ZoomOut, describe_cleared,
     },
     files::{self, Files, Ready},
     find::Find,
@@ -55,6 +56,10 @@ const MIN_PREVIEW_PIXELS: f64 = 8.0;
 /// Files around the screen that are read ahead at a time. None are when even
 /// more are on screen.
 const MAX_READ_AHEAD: usize = 256;
+/// Previews turned while the window waits, in bytes per frame. This takes less than
+/// a millisecond, and what the user just turned does not go blank until the sharp
+/// one is there.
+const TURN_AT_ONCE: u64 = 1 << 20;
 /// One step of the zoom commands.
 const ZOOM_STEP: f64 = 1.25;
 
@@ -88,7 +93,9 @@ pub struct WorkspaceView {
     cleared: Option<String>,
     /// Files in the open folder that may have a preview, by their extension.
     images: HashSet<AssetId>,
-    pub previews: Previews<Image>,
+    pub previews: Previews<Image, Shown>,
+    /// Something was shown turned since the workspace was opened.
+    any_turned: bool,
     /// Previews on disk, shared with the jobs that read and write them.
     pub cache: Arc<Cache>,
     trace: Option<Trace>,
@@ -131,6 +138,7 @@ impl WorkspaceView {
             cleared: None,
             images: HashSet::new(),
             previews: Previews::new(LIMITS),
+            any_turned: false,
             cache: Arc::new(loader::cache()),
             trace: None,
             focus,
@@ -187,6 +195,7 @@ impl WorkspaceView {
         self.discovery.stop();
         self.images.clear();
         self.previews.clear();
+        self.any_turned = false;
         self.retry = None;
         self.overdue = None;
     }
@@ -358,8 +367,8 @@ impl WorkspaceView {
     pub fn demand_previews(&mut self, plan: &Plan, scale: f64, cx: &mut Context<Self>) {
         let (scene, camera) = (self.workspace.scene(), self.canvas.camera());
         let viewport = self.canvas.viewport();
-        let demand = |asset, bounds: Rect, selected, visible| Demand {
-            asset,
+        let demand = |shown, bounds: Rect, selected, visible| Demand {
+            asset: shown,
             pixels: bounds.width.max(bounds.height) * scale,
             distance: (bounds.origin.x + (bounds.width - viewport.width) / 2.0)
                 .hypot(bounds.origin.y + (bounds.height - viewport.height) / 2.0),
@@ -367,9 +376,9 @@ impl WorkspaceView {
             visible,
         };
         let shown = plan.drawn.iter().filter_map(|drawn| {
-            let asset = scene.get(drawn.id)?.payload.asset;
-            let demand = demand(asset, drawn.bounds, drawn.selected, true);
-            (self.has_picture(asset) && demand.pixels >= MIN_PREVIEW_PIXELS).then_some(demand)
+            let shown = scene.get(drawn.id)?.payload.shown();
+            let demand = demand(shown, drawn.bounds, drawn.selected, true);
+            (self.has_picture(shown.asset) && demand.pixels >= MIN_PREVIEW_PIXELS).then_some(demand)
         });
         // Files change what is around while they arrive, and reading them ahead
         // would compete with finding them.
@@ -392,21 +401,41 @@ impl WorkspaceView {
             let mut nearby: Vec<_> = scene
                 .visible(area)
                 .filter(|object| self.has_picture(object.payload.asset))
-                .map(|object| (object.payload.asset, camera.project(object.bounds)))
+                .map(|object| (object.payload.shown(), camera.project(object.bounds)))
                 .filter(|(_, bounds)| !bounds.intersects(on_screen))
-                .map(|(asset, bounds)| demand(asset, bounds, false, false))
+                .map(|(shown, bounds)| demand(shown, bounds, false, false))
                 .filter(|demand| demand.pixels >= MIN_PREVIEW_PIXELS)
                 .collect();
             if nearby.len() > MAX_READ_AHEAD {
-                let nearer = |a: &Demand, b: &Demand| a.distance.total_cmp(&b.distance);
+                let nearer = |a: &Demand<_>, b: &Demand<_>| a.distance.total_cmp(&b.distance);
                 nearby.select_nth_unstable_by(MAX_READ_AHEAD, nearer);
                 nearby.truncate(MAX_READ_AHEAD);
             }
             nearby
         });
         let wanted: Vec<_> = shown.chain(around.into_iter().flatten()).collect();
+        self.any_turned |= wanted.iter().any(|demand| demand.asset.turn != Turn::None);
+        if self.any_turned {
+            self.turn_previews(&wanted);
+        }
         self.previews.want(wanted);
         self.load_previews(cx);
+    }
+
+    /// Lets what is shown turned for the first time begin with what is known about
+    /// its file, and with a small picture if there is one.
+    fn turn_previews(&mut self, wanted: &[Demand<Shown>]) {
+        let new = wanted.iter().map(|demand| demand.asset);
+        let new: Vec<_> = new.filter(|&shown| !self.previews.knows(shown)).collect();
+        // The same for each, so that they do not appear in different ways.
+        let share = TURN_AT_ONCE / new.len().max(1) as u64;
+        for shown in new {
+            for other in shown.others() {
+                let by = other.turn.until(shown.turn);
+                let turned = |image: &Image| loader::turned(image, by);
+                self.previews.adopt(shown, other, share, turned);
+            }
+        }
     }
 
     /// Starts as many jobs as the limits allow.
@@ -414,8 +443,15 @@ impl WorkspaceView {
         loop {
             let mut jobs = Vec::new();
             for job in self.previews.dispatch_batch() {
-                match self.workspace.catalog().get(job.asset) {
-                    Some(asset) => jobs.push((job, asset.locator.clone())),
+                match self.workspace.catalog().get(job.asset.asset) {
+                    Some(asset) => {
+                        let mut others = job.asset.others();
+                        let near = others.find_map(|other| {
+                            let image = self.previews.held(other, &job)?.clone();
+                            Some((image, other.turn.until(job.asset.turn)))
+                        });
+                        jobs.push((job, asset.locator.clone(), near));
+                    }
                     None => {
                         let failed = Outcome::Failed(Failure::Unavailable);
                         self.previews.complete(job.id, failed);
@@ -476,15 +512,15 @@ impl WorkspaceView {
     }
 
     fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
-        for (id, asset, outcome) in batch.collect() {
-            self.finish_preview(id, asset, outcome, cx);
+        for (id, shown, outcome) in batch.collect() {
+            self.finish_preview(id, shown, outcome, cx);
         }
     }
 
     fn finish_preview(
         &mut self,
         id: JobId,
-        asset: AssetId,
+        shown: Shown,
         outcome: Outcome<Image>,
         cx: &mut Context<Self>,
     ) {
@@ -492,11 +528,17 @@ impl WorkspaceView {
         let changed = self.previews.complete(id, outcome);
         if changed
             && probed
-            && let Some(source) = self.previews.source(asset)
+            && let Some(source) = self.previews.source(shown)
         {
             let (width, height) = (source.width, source.height);
             self.workspace
-                .learn_size(&mut self.canvas, asset, width, height);
+                .learn_size(&mut self.canvas, shown.asset, width, height);
+        }
+        // Its other turns may still be those of an older file.
+        if let Some(source) = self.previews.source(shown).copied() {
+            for other in shown.others() {
+                self.previews.outdate(other, source.fingerprint);
+            }
         }
         if changed {
             cx.notify();
@@ -624,9 +666,15 @@ impl WorkspaceView {
         Some(self.workspace.scene().get(object)?.payload.asset)
     }
 
-    /// Size of the media that an object shows, once known.
+    /// What an object shows, and which way up.
+    pub fn shown(&self, object: ObjectId) -> Option<Shown> {
+        Some(self.workspace.scene().get(object)?.payload.shown())
+    }
+
+    /// Size of the media the way that an object shows it, once known.
     pub fn pixels(&self, object: ObjectId) -> Option<(u32, u32)> {
-        self.workspace.pixels(self.asset(object)?)
+        let shown = self.shown(object)?;
+        Some(shown.turn.sides(self.workspace.pixels(shown.asset)?))
     }
 
     /// Why an object has no preview, unless it may still get one.
@@ -641,7 +689,7 @@ impl WorkspaceView {
             });
         }
         let failure = match self.images.contains(&asset) {
-            true => self.previews.failure(asset)?,
+            true => self.previews.failure(self.shown(object)?)?,
             false => Failure::Unsupported,
         };
         Some(loader::describe(failure))
@@ -844,6 +892,20 @@ impl WorkspaceView {
                     }))
                 })
                 .child(
+                    button("rotate", "Rotate".into()).on_click(cx.listener(|view, _, _, cx| {
+                        view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+                    })),
+                )
+                .when(selected > 1, |bar| {
+                    bar.child(
+                        button("lay-out", "Contact Sheet".into()).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Move));
+                            },
+                        )),
+                    )
+                })
+                .child(
                     button("fit-selection", "Fit Selection".into()).on_click(cx.listener(
                         |view, _, _, cx| {
                             view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()))
@@ -948,13 +1010,13 @@ impl WorkspaceView {
         let &[object] = self.canvas.selection().ids() else {
             return String::new();
         };
-        let Some(asset) = self.asset(object) else {
+        let Some(shown) = self.shown(object) else {
             return String::new();
         };
         if let Some(remark) = self.remark(object) {
             return format!(" · selected: {remark}");
         }
-        let (held, wanted) = self.previews.tiers(asset);
+        let (held, wanted) = self.previews.tiers(shown);
         let wanted = wanted.map_or("nothing".into(), |side| format!("{side} px"));
         format!(" · selected: has {held:?} px, wants {wanted}")
     }
@@ -965,8 +1027,12 @@ impl WorkspaceView {
             return None;
         }
         let (title, detail) = match self.workspace.ingestion() {
+            // The flags of files whose objects were removed are kept.
             _ if !self.workspace.scene().objects().is_empty() => (
-                "Nothing is flagged",
+                match self.workspace.flagged() {
+                    0 => "Nothing is flagged",
+                    _ => "Nothing on the canvas is flagged",
+                },
                 "Press ⇧F to show everything, and F to flag what is selected.".into(),
             ),
             _ if self.notice.is_some() => ("Something went wrong", self.status()),
@@ -1052,6 +1118,21 @@ impl Render for WorkspaceView {
                 }))
                 .on_action(cx.listener(|view, _: &RemoveFlag, _, cx| {
                     view.flag(cx, |workspace, canvas| workspace.flag(canvas, false));
+                }))
+                .on_action(cx.listener(|view, _: &TurnRight, _, cx| {
+                    view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+                }))
+                .on_action(cx.listener(|view, _: &TurnLeft, _, cx| {
+                    view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Left));
+                }))
+                .on_action(cx.listener(|view, _: &TurnBack, _, cx| {
+                    view.edit(cx, Workspace::turn_back);
+                }))
+                .on_action(cx.listener(|view, _: &LayOut, _, cx| {
+                    view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Move));
+                }))
+                .on_action(cx.listener(|view, _: &LayOutCopies, _, cx| {
+                    view.edit(cx, |w, canvas| w.lay_out(canvas, Sheet::Copy));
                 }))
                 .on_action(cx.listener(|view, _: &Duplicate, _, cx| {
                     view.edit(cx, Workspace::duplicate);
@@ -1609,7 +1690,7 @@ pub mod tests {
     fn held(view: &Entity<WorkspaceView>, index: usize, cx: &mut VisualTestContext) -> Vec<u32> {
         view.read_with(cx, |view, _| {
             let object = &view.workspace.scene().objects()[index];
-            view.previews.tiers(object.payload.asset).0
+            view.previews.tiers(object.payload.shown()).0
         })
     }
 
@@ -1650,7 +1731,7 @@ pub mod tests {
         assert!(after.last() > before.last(), "{after:?}");
 
         let image = view.update(cx, |view, _| {
-            let asset = view.workspace.scene().objects()[399].payload.asset;
+            let asset = view.workspace.scene().objects()[399].payload.shown();
             Arc::downgrade(view.previews.paint(asset, 100.).unwrap())
         });
         view.update(cx, |view, cx| view.open(plain.0.clone(), cx));
@@ -1702,7 +1783,7 @@ pub mod tests {
                 }
                 let x = bounds.origin.x + (bounds.width - screen.width) / 2.;
                 let y = bounds.origin.y + (bounds.height - screen.height) / 2.;
-                match view.previews.tiers(object.payload.asset).0.is_empty() {
+                match view.previews.tiers(object.payload.shown()).0.is_empty() {
                     true => missing.push(x.hypot(y)),
                     false => loaded.push(x.hypot(y)),
                 }
@@ -1752,7 +1833,7 @@ pub mod tests {
         settle(&view, cx);
         let image = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
             view.update(cx, |view, _| {
-                let asset = view.workspace.scene().objects()[0].payload.asset;
+                let asset = view.workspace.scene().objects()[0].payload.shown();
                 view.previews.paint(asset, 100.).map(|image| image.id)
             })
         };
@@ -1801,7 +1882,10 @@ pub mod tests {
                 view.previews.pace(100, Duration::from_micros(1));
             }
             let objects = view.workspace.scene().objects();
-            let ids: Vec<_> = objects.iter().map(|object| object.payload.asset).collect();
+            let ids: Vec<_> = objects
+                .iter()
+                .map(|object| object.payload.shown())
+                .collect();
             view.previews.want(ids.iter().map(|&asset| Demand {
                 asset,
                 pixels: 100.0,
@@ -1809,15 +1893,15 @@ pub mod tests {
                 selected: false,
                 visible: true,
             }));
-            let locator = |job: &Job| {
-                let asset = view.workspace.catalog().get(job.asset);
+            let locator = |job: &Job<Shown>| {
+                let asset = view.workspace.catalog().get(job.asset.asset);
                 asset.unwrap().locator.clone()
             };
             let jobs = view.previews.dispatch_batch().into_iter();
             let jobs: Vec<_> = jobs.map(|job| (locator(&job), job)).collect();
             assert_eq!(jobs.len(), 3);
             // Its thread never gets anywhere.
-            let jobs = jobs.into_iter().map(|(locator, job)| (job, locator));
+            let jobs = jobs.into_iter().map(|(locator, job)| (job, locator, None));
             view.batches.push(Arc::new(Batch::new(jobs.collect())));
             view.load_previews(cx);
         });
@@ -1854,7 +1938,10 @@ pub mod tests {
         let hung = view.update(cx, |view, cx| {
             let ids: Vec<_> = {
                 let objects = view.workspace.scene().objects();
-                objects.iter().map(|object| object.payload.asset).collect()
+                objects
+                    .iter()
+                    .map(|object| object.payload.shown())
+                    .collect()
             };
             let need = |id| {
                 let source = view.previews.source(id).unwrap();
@@ -1876,8 +1963,8 @@ pub mod tests {
             }));
             for _ in &ids {
                 let job = view.previews.dispatch().unwrap();
-                let path = view.workspace.catalog().get(job.asset).unwrap();
-                let outcome = loader::run(&job, path.locator.as_path(), &view.cache);
+                let path = view.workspace.catalog().get(job.asset.asset).unwrap();
+                let outcome = loader::run(&job, path.locator.as_path(), None, &view.cache);
                 view.previews.complete(job.id, outcome);
             }
             let hung = view.previews.dispatch().unwrap();
@@ -2050,6 +2137,125 @@ pub mod tests {
     }
 
     #[gpui::test]
+    fn a_turned_photo_that_went_away_says_so_and_is_left_alone(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        finish(&view, cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.canvas.select_all(view.workspace.scene());
+            view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+        });
+        settle(&view, cx);
+        std::fs::write(fixture.0.join("a.png"), b"no picture").unwrap();
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        let before = probes(cx);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        for _ in 0..1_000 {
+            cx.executor().tick();
+        }
+        assert!(probes(cx) - before < 10, "{}", probes(cx) - before);
+        view.read_with(cx, |view, _| {
+            let id = view.workspace.scene().objects()[0].id;
+            assert!(view.remark(id).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn turning_follows_the_keys_and_never_shows_an_empty_tile(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        fixture.image("b.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        cx.update(|window, _| window.activate_window());
+        settle(&view, cx);
+        let turns = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                let objects = view.workspace.scene().objects().iter();
+                objects
+                    .map(|object| object.payload.turn.degrees())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let picture = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                let shown = view.workspace.scene().objects()[0].payload.shown();
+                let size = view.previews.paint(shown, 100.).unwrap().size(0);
+                (size.width.0, size.height.0)
+            })
+        };
+        let upright = picture(cx);
+        assert!(upright.0 > upright.1);
+
+        // In the very frame that follows, before anything ran in the background.
+        choose_objects(&view, &[0], cx);
+        view.update(cx, |view, cx| {
+            view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Left));
+            let plan = Plan::new(
+                view.workspace.scene(),
+                view.canvas.camera(),
+                view.canvas.viewport(),
+                view.canvas.selection(),
+                100,
+            );
+            let before = view.previews.stats().probes;
+            view.demand_previews(&plan, 1.0, cx);
+            let shown = view.workspace.scene().objects()[0].payload.shown();
+            let size = view.previews.paint(shown, 100.).unwrap().size(0);
+            assert!(size.width.0 < size.height.0);
+            assert_eq!(view.previews.stats().probes, before);
+        });
+        settle(&view, cx);
+        assert_eq!(picture(cx), (upright.1, upright.0));
+        view.read_with(cx, |view, _| {
+            let first = view.workspace.scene().objects()[0].id;
+            let (width, height) = view.pixels(first).unwrap();
+            assert!(width < height, "as it is seen");
+        });
+
+        cx.simulate_keystrokes("secondary-a r r");
+        assert_eq!(turns(cx), [90, 180]);
+        cx.simulate_keystrokes("shift-r");
+        assert_eq!(turns(cx), [0, 90]);
+        cx.simulate_keystrokes("secondary-z secondary-z");
+        assert_eq!(turns(cx), [0, 90]);
+        // In the search field they are letters.
+        cx.simulate_keystrokes("secondary-f r shift-r escape");
+        assert_eq!(turns(cx), [0, 90]);
+        settle(&view, cx);
+        assert_eq!(picture(cx), upright);
+    }
+
+    #[gpui::test]
+    fn a_contact_sheet_is_one_step_from_the_keyboard(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys(crate::desktop::key_bindings()));
+        let (view, cx) = opened(12, cx);
+        cx.update(|window, _| window.activate_window());
+        choose_objects(&view, &[9, 1, 4], cx);
+        cx.simulate_keystrokes("secondary-l");
+        let count = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let objects = view.workspace.scene().objects().len();
+                (objects, view.canvas.selection().ids().len())
+            })
+        };
+        assert_eq!(count(cx), (12, 3));
+        assert!(view.read_with(cx, |view, _| view.is_edited()));
+        cx.simulate_keystrokes("shift-secondary-l");
+        assert_eq!(count(cx), (15, 3));
+        cx.simulate_keystrokes("secondary-z secondary-z");
+        assert_eq!(count(cx).0, 12);
+        assert!(!view.read_with(cx, |view, _| view.is_edited()));
+    }
+
+    #[gpui::test]
     fn hidden_pictures_are_not_loaded(cx: &mut TestAppContext) {
         let fixture = Fixture::new(0);
         for name in ["a.png", "b.png", "c.png"] {
@@ -2066,7 +2272,7 @@ pub mod tests {
         settle(&view, cx);
         view.read_with(cx, |view, _| {
             let on_screen: Vec<_> = view.previews.on_screen().map(|(asset, ..)| asset).collect();
-            let flagged = view.workspace.scene().objects()[1].payload.asset;
+            let flagged = view.workspace.scene().objects()[1].payload.shown();
             assert_eq!(on_screen, [flagged]);
             assert_eq!(view.previews.stats().held, 1);
         });
