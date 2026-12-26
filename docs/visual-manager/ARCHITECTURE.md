@@ -294,16 +294,31 @@ One file per source was faster than one per preview (298 against 1,144 ms to wri
 
 **In the app**, a video is a picture like any other. It goes through the same scheduler, limits and cache. It is the first keyframe from a tenth into the film on that is not black or blank.
 
-**Playback stays an experiment** in `native/video/playback`. It works without dropped frames, but these questions are open before it can enter the app:
+**Playback** in the app is for one selected video, silent and in SDR. Selecting it opens nothing: the first command does. `core/src/playback.rs` decides what should happen and knows no decoder. `src/playback.rs` compares that with the selection, the screen and the player in every frame, and gives the player its orders. `native/video/playback` remains an experiment that measures the player outside of the app.
+
+| What happens | Playback |
+| --- | --- |
+| Another selection, none or several; the object is removed; other contents; the window closes | Stops at once. The poster comes back. |
+| The file changes, disappears or cannot be decoded | Stops and says why. Playing again opens it anew. |
+| The object leaves the screen, or the window is covered or minimized | Pauses, and stops after 10 seconds. The next play continues there. |
+| Another window becomes active | Goes on. GPUI draws at most 30 frames per second then. |
+| The end | Stays on the last frame. Playing again starts over. |
+
+- **Seeking.** One target at a time is on its way to the decoder. Of those that follow meanwhile, only the latest is kept. A drag along the track holds playback, and **Escape** goes back to where it began.
+- **Budget.** It is separate from that of the previews, because a player cannot give up single frames. Its surfaces have the size of the object on screen, in steps of 480, 960, 1,920 and 3,840 pixels, and at most 10 are in use: 119 MiB in 4K. With the decoder, playing 4K took about 160 MiB. When the zoom has settled, the player changes the size without opening the file again.
+- **Closing** never waits. The thread of a closed player ends on its own and counts until then. One player may be open while another closes, and a third waits.
+- **Paint order.** GPUI draws a surface in its place among overlapping quads and images, but above everything in the same `paint_layer`. The app paints it outside of layers. A surface has no opacity, rounded corners or rotation, so the player turns the frames.
+- **Leftovers.** GPUI's texture cache keeps the last frames of a closed video until another surface is drawn. The app draws one of a single point, hidden below the background, 1.2 seconds later.
+
+These limits remain:
 
 - **Sound** and its clock are missing.
-- **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR. Correct HDR needs a native layer.
-- **Memory.** A 4K player holds 110 to 120 MB outside the preview budget. GPUI also keeps the textures of a closed video until another surface is drawn. The experiment draws one of a single point for that reason.
-- **Inactive windows** draw at most 30 frames per second.
+- **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR, and the status bar says so. Correct HDR needs a native layer.
 - **Old color standards.** Videos tagged as PAL or NTSC have slightly different saturated colors in the player than in their still frame, which is right. Small videos without a tag are taken for BT.709 in both, while QuickTime assumes NTSC.
-- **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, the file has to be opened again.
+- **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, playback stops as if the file were damaged, and playing again opens it anew.
+- **Unfinished recordings** without a duration play, but have no track to drag along.
 
-Images are no alternative: they took 23 to 38% of the main thread, against 3% for surfaces.
+Images are no alternative to surfaces: they took 23 to 38% of the main thread, against 3%.
 
 ## Finding and moving around
 

@@ -38,6 +38,7 @@ use crate::{
     inspect::Inspector,
     loader::{self, Batch, Image, LIMITS},
     platform::{OPEN_SHORTCUT, UNANSWERED},
+    playback::Playback,
     theme::Theme,
     trace::Trace,
 };
@@ -101,6 +102,7 @@ pub struct WorkspaceView {
     any_turned: bool,
     /// Previews on disk, shared with the jobs that read and write them.
     pub cache: Arc<Cache>,
+    pub playback: Playback,
     trace: Option<Trace>,
     pub focus: FocusHandle,
     _ingesting: Option<Task<()>>,
@@ -144,6 +146,7 @@ impl WorkspaceView {
             previews: Previews::new(LIMITS),
             any_turned: false,
             cache: Arc::new(loader::cache()),
+            playback: Playback::new(window, cx),
             trace: None,
             focus,
             _ingesting: None,
@@ -161,6 +164,8 @@ impl WorkspaceView {
                 cx.observe_window_activation(window, |view, window, cx| {
                     if !window.is_window_active() {
                         view.release();
+                        view.release_video();
+                        view.spoil_tap();
                         view.space_held = false;
                         view.escape_spent = false;
                     } else {
@@ -197,6 +202,7 @@ impl WorkspaceView {
 
     /// Cancels background work. Nothing here waits for it to finish.
     fn stop(&mut self) {
+        self.playback.stop();
         self.discovery.stop();
         self.images.clear();
         self.previews.clear();
@@ -724,6 +730,10 @@ impl WorkspaceView {
         if self.canvas.is_idle() && self.escape_spent {
             return;
         }
+        if self.cancel_video() {
+            self.escape_spent = true;
+            return cx.notify();
+        }
         self.escape_spent = !self.canvas.is_idle();
         self.canvas.cancel(self.workspace.scene_mut());
         self.pressed = None;
@@ -801,6 +811,9 @@ impl WorkspaceView {
             && !event.keystroke.modifiers.platform
             && !std::mem::replace(&mut self.space_held, true)
         {
+            if !event.keystroke.modifiers.modified() {
+                self.space_down(cx);
+            }
             cx.notify();
         }
     }
@@ -812,6 +825,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if event.modifiers.platform && std::mem::take(&mut self.space_held) {
+            self.spoil_tap();
             cx.notify();
         }
     }
@@ -820,6 +834,7 @@ impl WorkspaceView {
         match event.keystroke.key.as_str() {
             "space" => {
                 self.space_held = false;
+                self.space_up(cx);
                 cx.notify();
             }
             "escape" => self.escape_spent = false,
@@ -982,6 +997,7 @@ impl WorkspaceView {
                     stats.waiting,
                     self.explain_selection(),
                 ));
+                let bar = bar.child(self.video_diagnostics());
                 // The cost is that of the previous frame.
                 bar.child(format!(
                     "{} objects · {} visible · {} drawn · {} areas · plan {} µs · paint {} µs",
@@ -1009,6 +1025,9 @@ impl WorkspaceView {
         }
         if self.selection_is_flagged() {
             text.push_str(" · flagged");
+        }
+        if let Some(remark) = self.video_remark(object) {
+            text.push_str(&format!(" · {remark}"));
         }
         Some(text)
     }
@@ -1077,6 +1096,7 @@ impl Drop for WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.attend(window, cx);
+        self.follow_video(window, cx);
         self.inspect(cx);
         let theme = Theme::new(window.appearance());
         div()
@@ -1155,6 +1175,7 @@ impl Render for WorkspaceView {
                     view.locate(window, cx);
                 }))
             })
+            .map(|div| self.video_commands(div, cx))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
                 view.command(cx, |canvas, w| canvas.select_all(w.scene()));

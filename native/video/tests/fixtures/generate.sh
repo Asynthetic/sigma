@@ -89,4 +89,27 @@ ff -itsoffset 10 -i h264.mkv -c copy late.mkv
 ff -itsoffset 1 -i h264.mp4 -c copy late.mp4
 # An unfinished recording that is black for longer than a poster looks at.
 ff -f lavfi -i "$(quarters 320x192 24 8),drawbox=enable='lt(t,3.5)':color=black:t=fill,$(to709)" "${x264[@]}" -g 12 -f matroska -live 1 -cluster_time_limit 400 black-live.mkv
+# Every frame carries its number: eight bars across the upper half, white for a
+# one, with the lowest bit on the left. The lower half stays gray.
+count() {
+  local size=$1 rate=$2 length=$3 bars=""
+  for bit in 0 1 2 3 4 5 6 7; do
+    bars+=",drawbox=x=iw*$bit/8:y=0:w=iw/8:h=ih/2:color=white:t=fill:enable='mod(floor(n/$((1 << bit))),2)'"
+  done
+  echo "color=c=black:s=$size:r=$rate:d=$length,format=gbrp,drawbox=x=0:y=ih/2:w=iw:h=ih/2:color=gray:t=fill$bars"
+}
+hd=(-g 30 -bf 3 -sc_threshold 0)
+ff -f lavfi -i "$(count 1920x1080 30 2),$(to709)" "${x264[@]}" "${hd[@]}" -movflags +faststart count-h264-1080p30.mp4
+ff -f lavfi -i "$(count 1920x1080 60 2),$(to709)" "${x264[@]}" "${hd[@]}" count-h264-1080p60.mkv
+ff -f lavfi -i "$(count 1920x1080 60 2),$(to709)" "${x265[@]}" -x265-params "$quiet:keyint=30:bframes=3:scenecut=0" count-hevc-1080p60.mov
+ff -f lavfi -i "$(count 3840x2160 30 1),$(to709)" "${x265[@]}" -x265-params "$quiet:keyint=15:bframes=3:scenecut=0" count-hevc-4k30.mkv
+ff -f lavfi -i "$(count 3840x2160 60 1),$(to709)" "${x264[@]}" "${hd[@]}" count-h264-4k60.mp4
+# Frame n is shown after 40 ms for each one before it, and 20 more in odd ones.
+vary="setpts='(N*0.04+mod(N,2)*0.02)/TB'"
+ff -f lavfi -i "$(count 320x192 25 2),$(to709),settb=1/1000,$vary" -fps_mode passthrough -enc_time_base 1:1000 "${x264[@]}" "${hd[@]}" count-vfr.mp4
+ff -i count-vfr.mp4 -c copy count-vfr.mkv
+ff -display_rotation:v:0 -90 -i count-h264-1080p30.mp4 -c copy count-turned.mov
+# Codecs that macOS does not decode.
+ff -f lavfi -i "$(quarters 320x192 24 1),$(to709)" -c:v libvpx-vp9 -b:v 0 -crf 40 -flags +bitexact vp9.mkv
+ff -f lavfi -i "$(quarters 320x192 24 0.2),$(to709 tv yuv422p)" -c:v dnxhd -profile:v dnxhr_lb dnxhr.mov
 ls -l

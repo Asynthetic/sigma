@@ -9,8 +9,8 @@ use std::{
 };
 
 use gpui::{
-    Bounds, ContentMask, DevicePixels, PaintSurface, PlatformHeadlessRenderer, ScaledPixels, Scene,
-    point, size,
+    Bounds, ContentMask, DevicePixels, PaintSurface, PlatformHeadlessRenderer, Quad, ScaledPixels,
+    Scene, point, size,
 };
 use gpui_platform_macos::metal_renderer::MetalHeadlessRenderer;
 use objc2_core_foundation::CFRetained;
@@ -147,6 +147,57 @@ fn gpui_rejects_the_formats_that_decoders_prefer() {
     ] {
         assert_eq!(draw(&blank(format)).is_some(), accepted, "{format:#x}");
     }
+}
+
+/// The app paints a video between other objects, and its controls after that.
+#[test]
+fn a_surface_keeps_its_place_in_the_paint_order_outside_of_layers() {
+    let area = |x: f32, y: f32, width: f32, height: f32| {
+        let place = ScaledPixels::from;
+        Bounds::new(point(place(x), place(y)), size(place(width), place(height)))
+    };
+    let whole = area(0., 0., 64., 64.);
+    // Black, in the middle of the picture.
+    let surface = PaintSurface {
+        order: 0,
+        bounds: area(16., 0., 32., 64.),
+        content_mask: ContentMask { bounds: whole },
+        image_buffer: blank(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+    };
+    let quad = |bounds, color: gpui::Rgba| Quad {
+        bounds,
+        content_mask: ContentMask { bounds: whole },
+        background: color.into(),
+        ..Quad::default()
+    };
+    let below = quad(whole, gpui::rgb(0xff0000));
+    let above = quad(area(0., 32., 64., 32.), gpui::rgb(0x0000ff));
+    let mut renderer = MetalHeadlessRenderer::new().expect("a GPU");
+    let mut colors = |layer: bool| {
+        let mut scene = Scene::default();
+        if layer {
+            scene.push_layer();
+        }
+        scene.insert_primitive(below);
+        scene.insert_primitive(surface.clone());
+        scene.insert_primitive(above);
+        if layer {
+            scene.pop_layer();
+        }
+        scene.finish();
+        let target = size(DevicePixels(64), DevicePixels(64));
+        let image = renderer.render_scene_to_image(&scene, target).unwrap();
+        // On the left without the surface, and in the middle with it. The surface is
+        // whatever is neither red nor blue.
+        [(8, 16), (32, 16), (8, 48), (32, 48)].map(|(x, y)| match image.get_pixel(x, y).0 {
+            [255, 0, 0, _] => "below",
+            [0, 0, 255, _] => "above",
+            _ => "surface",
+        })
+    };
+    assert_eq!(colors(false), ["below", "surface", "above", "above"]);
+    // Within a layer, it covers what is painted after it.
+    assert_eq!(colors(true), ["below", "surface", "above", "surface"]);
 }
 
 fn blank(format: u32) -> CFRetained<CVPixelBuffer> {
