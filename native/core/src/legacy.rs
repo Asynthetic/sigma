@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     document::{Asset, Document, DocumentError, Extra, Key, Object, Root},
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Turn},
     identity::Locator,
     weigh::{self, Shape},
 };
@@ -185,6 +185,7 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
                 pixels: side(item.source_width)
                     .zip(side(item.source_height))
                     .map(|(width, height)| (width as u32, height as u32)),
+                flagged: false,
             });
             asset
         });
@@ -194,6 +195,7 @@ pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
             asset,
             bounds,
             settled: true,
+            turn: Turn::None,
         });
 
         let mut rest = item.rest;

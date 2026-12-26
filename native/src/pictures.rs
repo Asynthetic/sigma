@@ -1,9 +1,16 @@
 //! One picture of a file, whatever it is: the image itself, the preview that a
 //! camera stored in a RAW file, or a frame of a video.
 
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
 
-use visual_manager_core::previews::{Source, TIERS};
+use visual_manager_core::{
+    details::Details,
+    previews::{Source, TIERS},
+};
 use visual_manager_media as media;
 #[cfg(target_os = "macos")]
 use visual_manager_video as video;
@@ -25,6 +32,31 @@ pub fn is_video(path: &Path) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn is_video(_: &Path) -> bool {
     false
+}
+
+/// Whether [`probe`] and [`decode`] show the preview in a RAW file, if any.
+#[cfg(target_os = "macos")]
+pub fn is_raw(path: &Path) -> bool {
+    media::is_raw(path)
+}
+
+/// RAW files are not read on this platform yet.
+#[cfg(not(target_os = "macos"))]
+pub fn is_raw(_: &Path) -> bool {
+    false
+}
+
+/// Reads what there is to tell about a file, without decoding it. A panic of a
+/// library counts as damage, because one on a system thread ends the app.
+pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
+    let read = AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if is_video(path) {
+            return video::details(path, cancelled);
+        }
+        media::details(path, cancelled)
+    });
+    catch_unwind(read).unwrap_or(Err(MediaError::Corrupt))
 }
 
 /// Reads the size without decoding. `side` is the smallest that will be asked of

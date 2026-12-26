@@ -33,7 +33,7 @@ cargo +1.100.1 build --locked --manifest-path native/Cargo.toml
 cargo +1.100.1 run --locked --manifest-path native/Cargo.toml -- public/fixtures
 ```
 
-Scroll with two fingers to pan and pinch to zoom. Click or drag a rectangle to select, drag a selected image to move it, and drag a corner to resize it. **Cmd+1** fits everything in the window and **Escape** cancels a drag. The argument is optional and can be a folder or a workspace. **Cmd+O** opens another one, and **Cmd+S** saves the arrangement. Use the [macOS smoke procedure](docs/visual-manager/NATIVE-SMOKE.md) to verify menus, gestures, and image display. The core has no GPUI dependency and can be tested on its own with `cargo test --locked --manifest-path native/core/Cargo.toml`.
+Scroll with two fingers to pan and pinch to zoom. Click or drag a rectangle to select, drag a selected image to move it, and drag a corner to resize it. **Cmd+1** fits everything in the window and **Escape** cancels a drag. The argument is optional and can be a folder or a workspace. **Cmd+O** opens another one, and **Cmd+S** saves the arrangement. **F** flags what is selected, **R** turns it, **C** compares photos, and the space bar plays a selected video. [Packaging](docs/visual-manager/NATIVE-PACKAGING.md) explains how to build an app bundle. Use the [macOS smoke procedure](docs/visual-manager/NATIVE-SMOKE.md) to verify menus, gestures, and image display. The core has no GPUI dependency and can be tested on its own with `cargo test --locked --manifest-path native/core/Cargo.toml`.
 
 ## Verification and architecture
 

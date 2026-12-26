@@ -30,7 +30,11 @@ use std::{
 };
 
 use image::{DynamicImage, RgbaImage, metadata::Orientation};
-pub use visual_manager_core::identity::Fingerprint;
+use visual_manager_core::details::{exif_in_jpeg, profile_name};
+pub use visual_manager_core::{
+    details::{Details, Origin, Shot, Video},
+    identity::Fingerprint,
+};
 
 /// Largest file that is read.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -137,6 +141,55 @@ pub fn probe(path: &Path, cancelled: &AtomicBool) -> Result<Probe, MediaError> {
             fingerprint,
         }
     })
+}
+
+/// Reads what [`probe`] does and what the camera noted, from at most the first few
+/// MiB. `cancelled` is checked between reads.
+pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
+    if !supported(path) {
+        return Err(MediaError::Unsupported);
+    }
+    let (mut file, fingerprint) = open(path)?;
+    let result = read_details(&mut file, fingerprint, cancelled);
+    if !matches!(result, Err(MediaError::Cancelled)) {
+        unchanged(&file, fingerprint)?;
+    }
+    result
+}
+
+fn read_details(
+    file: &mut File,
+    fingerprint: Fingerprint,
+    cancelled: &AtomicBool,
+) -> Result<Details, MediaError> {
+    let size = fingerprint.size;
+    let mut found = Err(MediaError::Corrupt);
+    for limit in [HEADER_BYTES, SHARED_BYTES] {
+        file.rewind().map_err(unavailable)?;
+        let start = read(file, size.min(limit), || proceed(cancelled))?;
+        found = Header::new(&start).map(|header| {
+            let (width, height) = oriented(header.size(), header.orientation());
+            let (format, exif) = match &header {
+                Header::Jpeg(_) => ("JPEG", exif_in_jpeg(&start)),
+                Header::Png(png) => ("PNG", png.exif.as_deref()),
+            };
+            Details {
+                fingerprint,
+                format: format.into(),
+                width,
+                height,
+                origin: Origin::Image,
+                profile: header.profile().and_then(profile_name),
+                shot: exif.map(Shot::parse).unwrap_or_default(),
+                video: None,
+            }
+        });
+        // More bytes may have the size.
+        if !matches!(found, Err(MediaError::Corrupt)) || size <= limit {
+            break;
+        }
+    }
+    found
 }
 
 /// Decodes the image, oriented for display and converted to sRGB, with its

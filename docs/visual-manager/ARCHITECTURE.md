@@ -241,6 +241,7 @@ A preview belongs to the fingerprint of the file it was read from. The media cra
 
 - When the window becomes active again, or with **Look for Files Again**, files on screen are checked. A changed file keeps its old preview until the new one is ready.
 - An object whose image changed its proportions keeps its center and its longest side.
+- Each turn of a photo has previews of its own. What a read finds out about the file reaches all of them, so they never show two versions of it.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
 - Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
 
@@ -294,16 +295,80 @@ One file per source was faster than one per preview (298 against 1,144 ms to wri
 
 **In the app**, a video is a picture like any other. It goes through the same scheduler, limits and cache. It is the first keyframe from a tenth into the film on that is not black or blank.
 
-**Playback stays an experiment** in `native/video/playback`. It works without dropped frames, but these questions are open before it can enter the app:
+**Playback** in the app is for one selected video, silent and in SDR. Selecting it opens nothing: the first command does. `core/src/playback.rs` decides what should happen and knows no decoder. `src/playback.rs` compares that with the selection, the screen and the player in every frame, and gives the player its orders. `native/video/playback` remains an experiment that measures the player outside of the app.
+
+| What happens | Playback |
+| --- | --- |
+| Another selection, none or several; the object is removed; other contents; the window closes | Stops at once. The poster comes back. |
+| The file changes, disappears or cannot be decoded | Stops and says why. Playing again opens it anew. |
+| The object leaves the screen, or the window is covered or minimized | Pauses, and stops after 10 seconds. The next play continues there. |
+| Another window becomes active | Goes on. GPUI draws at most 30 frames per second then. |
+| The end | Stays on the last frame. Playing again starts over. |
+
+- **Seeking.** One target at a time is on its way to the decoder. Of those that follow meanwhile, only the latest is kept. A drag along the track holds playback, and **Escape** goes back to where it began.
+- **Budget.** It is separate from that of the previews, because a player cannot give up single frames. Its surfaces have the size of the object on screen, in steps of 480, 960, 1,920 and 3,840 pixels, and at most 10 are in use: 119 MiB in 4K. With the decoder, playing 4K took about 160 MiB. When the zoom has settled, the player changes the size without opening the file again.
+- **Closing** never waits. The thread of a closed player ends on its own and counts until then. One player may be open while another closes, and a third waits.
+- **Paint order.** GPUI draws a surface in its place among overlapping quads and images, but above everything in the same `paint_layer`. The app paints it outside of layers. A surface has no opacity, rounded corners or rotation, so the player turns the frames.
+- **Leftovers.** GPUI's texture cache keeps the last frames of a closed video until another surface is drawn. The app draws one of a single point, hidden below the background, 1.2 seconds later.
+
+These limits remain:
 
 - **Sound** and its clock are missing.
-- **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR. Correct HDR needs a native layer.
-- **Memory.** A 4K player holds 110 to 120 MB outside the preview budget. GPUI also keeps the textures of a closed video until another surface is drawn. The experiment draws one of a single point for that reason.
-- **Inactive windows** draw at most 30 frames per second.
+- **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR, and the status bar says so. Correct HDR needs a native layer.
 - **Old color standards.** Videos tagged as PAL or NTSC have slightly different saturated colors in the player than in their still frame, which is right. Small videos without a tag are taken for BT.709 in both, while QuickTime assumes NTSC.
-- **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, the file has to be opened again.
+- **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, playback stops as if the file were damaged, and playing again opens it anew.
+- **Unfinished recordings** without a duration play, but have no track to drag along.
 
-Images are no alternative: they took 23 to 38% of the main thread, against 3% for surfaces.
+Images are no alternative to surfaces: they took 23 to 38% of the main thread, against 3%.
+
+### What sound, HDR and tiles would take
+
+Findings from reading GPUI 0.3.0 and Apple's interfaces, and from the measurements in [Campaign III-A](CAMPAIGN-III-MACOS.md#findings-for-later-work). None of this is built.
+
+- **Sound.** An `AVSampleBufferRenderSynchronizer` with an `AVSampleBufferAudioRenderer` would own the clock, and `Player::position` would read its time instead of counting from `Instant`. The rest of the player stays: frames are already picked by a position. A second reader delivers the audio of MP4 and MOV. MKV needs its audio packets from `native/matroska`, which skips them now, and a format description for AAC, Opus or FLAC. Open questions are the latency of Bluetooth devices, a device that changes while playing, and one sound at a time.
+- **HDR.** GPUI's window is one `CAMetalLayer` with 8 bits per channel in Display P3, and its surface shader accepts one 8-bit format. Values above white cannot pass through it. Correct HDR needs a layer of its own in the window, such as an `AVSampleBufferDisplayLayer`, placed by the camera in every frame. It would lie above or below everything that GPUI draws, so the bar, marks and overlapping objects need another arrangement. SDR in more colors than sRGB needs the same.
+- **Tiles.** See [the measurement](CAMPAIGN-III-MACOS.md#deep-zoom).
+
+## Choosing photos (CUR-01 to CUR-06)
+
+| Command | Keys | Effect |
+| --- | --- | --- |
+| Flag | **F** | Flags what is selected, or takes the flags away if all of it has one |
+| Show only flagged | **Shift+F** | Hides everything else, and again shows everything as before |
+| Turn | **R**, **Shift+R** | A quarter turn to the right or left, each object around its own center |
+| Arrange as contact sheet | **Cmd+L** | Moves what is selected into rows |
+| Copy to contact sheet | **Shift+Cmd+L** | The same with copies, beside everything else |
+| Information | **I** | A panel about the selected file |
+| Compare | **C** | Two of the selected photos side by side, in place of the canvas |
+
+Nothing of this writes to a photo or next to it. The workspace is the only place that knows about flags and turns.
+
+- **Flags** belong to the file and not to an object, so all copies on the canvas have the same. They follow a file that is found again elsewhere, and stay when its object is removed.
+- **The filter** is a way to look. It is not saved, and neither is where it looks: a document keeps the view of everything. Hidden objects cannot be selected, hit or moved, need no previews, and still keep their places from new files. A flag that is taken away hides the object at once.
+- **Turns** belong to the object. The bounds change with them, so hit testing, handles and the density plan know nothing about turning. GPUI cannot draw an image turned, so the pixels are turned once after loading. Until then, the smallest preview that is there is turned on the main thread, which costs at most 1 MiB of pixels per frame. The cache on disk keeps the upright picture only.
+- **Contact sheets** keep proportions, use the order of the paths, and never cover another object, including hidden ones. A sheet is one step to undo.
+
+### The information panel
+
+It is open or closed for the whole window and never blocks the canvas. It reads in the background, at most two files at a time and each once, and shows a result only if it is still about the selected file. What it says comes from the headers: 256 KiB of most files, or a bounded walk through the directories of a RAW file.
+
+- **What is shown.** For RAW files it says that the picture is the embedded preview, with its real size next to that of the sensor. So a soft picture is not mistaken for a soft photo.
+- **Missing values** are left out if a format has none, and named if they could not be read. Loading, unavailable and unsupported files each have their own text.
+- **Location** is never shown. The panel only says that the file has one, because it matters before a file is given away.
+
+### Comparing
+
+It takes the place of the canvas until **C** or **Escape**, which bring back the canvas with its view and selection. Two photos are shown, and the arrow keys go through the others on the active side. **Tab** changes the side. Zoom and place are linked, as parts of the picture, so two files of different sizes show the same detail. **Shift+L** separates them.
+
+The photo on the active side is what is selected. So flags, turns and the information panel work as always. **Undo** goes back to the beginning of the comparison and no further, because nobody would see what it does to the canvas. Previews come from the same scheduler with the same limits, and the canvas asks for none meanwhile. It holds up to 1,000 candidates and compares no videos.
+
+### An older version of the app
+
+An app from before flags and turns opens these documents and keeps both when it saves, with these limits:
+
+- It shows turned photos upright, squeezed into the turned bounds.
+- Copies that it makes of turned objects lose the turn.
+- If a photo was turned before its size was known, it settles the bounds in the wrong proportions.
 
 ## Finding and moving around
 
@@ -338,15 +403,15 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 | `paths` | `"unix"`. Names the rules that paths follow, so that another system can add its own. |
 | `root` | The folder that is shown: absolute, and relative to the document. `scan` says whether new files in it are added. |
 | `volumes` | Mount points that held the files, as evidence that a disk is absent |
-| `assets` | `id`, `path` (below the root, else absolute), and what identified the file: number, size, modification time. Also its size in pixels once known. A path that is not UTF-8 is `{"bytes": "hex"}`. |
-| `objects` | **Every** object from back to front: `id`, `asset`, `x`, `y`, `width`, `height`, `settled` |
+| `assets` | `id`, `path` (below the root, else absolute), and what identified the file: number, size, modification time. Also its size in pixels once known, and `flagged` if it is. A path that is not UTF-8 is `{"bytes": "hex"}`. |
+| `objects` | **Every** object from back to front: `id`, `asset`, `x`, `y`, `width`, `height`, `settled`, and `rotation` if it is turned: 90, 180 or 270 degrees clockwise. The bounds are those after turning. |
 | `view` | World position in the middle of the window, and zoom |
 | `links` | Files that belong together, such as HEIC with MOV or RAW with JPEG, each member with a role. Reserved: nothing creates them yet, and a name alone never will. |
 
 - **Unknown fields** of the document, assets, objects and links are kept and written back, also those inside `root` and `view`. Their order and the spelling of numbers can change.
 - **Limits:** 256 MiB, a million records, and 512 MiB of memory for unknown fields, which is estimated before anything is kept. Every number, key and reference is checked before anything is shown.
 - **`st_dev` is not stored.** It changes when a disk is connected again.
-- **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know.
+- **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know. `flagged` and `rotation` were added this way. [What an older version does with them](#an-older-version-of-the-app) is described below.
 
 ### Rules
 
@@ -399,7 +464,7 @@ macOS can end the app without asking, for example at logout. GPUI 0.3 cannot del
 
 ### Undo
 
-A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplicating and removing can be undone, up to 1,000 steps or 64 MiB. Pointing an asset to another file cannot. Each step has a name, so undoing back to the saved contents clears the edited marker.
+A finished gesture is one step. **Escape** leaves none. Moving, resizing, turning, arranging, flagging, duplicating and removing can be undone, up to 1,000 steps or 64 MiB. Looking is not an edit: the filter, a comparison and the information panel change nothing. Pointing an asset to another file cannot. Each step has a name, so undoing back to the saved contents clears the edited marker.
 
 ### Known limits
 
@@ -408,7 +473,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplic
 - On a volume without hard links, a crash in the instant after the name was reserved leaves an empty file.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
-- The build is not an app bundle, so the Finder cannot open `.vmanager` files with it.
+- The Finder opens `.vmanager` files only with the [app bundle](NATIVE-PACKAGING.md), not with a plain build.
 
 ## GPUI selection and open questions
 

@@ -15,7 +15,7 @@ use objc2_core_video::{
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferUnlockBaseAddress,
 };
-use visual_manager_video::player::{Options, Output, Picture, Player};
+use visual_manager_video::player::{Options, Output, Picture, Player, blank};
 
 /// One frame that was drawn for the first time.
 #[derive(Clone, Copy, Debug)]
@@ -194,7 +194,7 @@ impl Render for Stage {
                     move |bounds, _, window, _| {
                         if evicting {
                             let corner = Bounds::new(bounds.origin, size(px(1.), px(1.)));
-                            window.paint_surface(corner, crate::surfaces::tiny());
+                            window.paint_surface(corner, blank().expect("memory"));
                         }
                         let columns = (tiles.len() as f32).sqrt().ceil().max(1.) as usize;
                         for (index, (picture, image, shown)) in tiles.into_iter().enumerate() {

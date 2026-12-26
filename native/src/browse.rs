@@ -19,7 +19,7 @@ use gpui::{
     profiler::{FrameTimingCollector, set_trace_enabled},
     px,
 };
-use visual_manager_core::{cache, identity::AssetId, previews::Stats, workspace::Ingestion};
+use visual_manager_core::{cache, previews::Shown, previews::Stats, workspace::Ingestion};
 
 use crate::{
     view::WorkspaceView,
@@ -110,9 +110,9 @@ struct Seen {
     /// Another app was in front for a while. macOS then draws covered windows at
     /// a quarter of the rate, so the phase says nothing about speed.
     inactive: bool,
-    blank_since: HashMap<AssetId, Instant>,
-    blurred_since: HashMap<AssetId, Instant>,
-    shown: HashSet<AssetId>,
+    blank_since: HashMap<Shown, Instant>,
+    blurred_since: HashMap<Shown, Instant>,
+    shown: HashSet<Shown>,
     on_time: usize,
     first: Option<Duration>,
     blank: Vec<Duration>,
@@ -358,7 +358,7 @@ impl Session {
 
 /// Physical footprint of this process in MiB, which includes GPU memory.
 #[cfg(target_os = "macos")]
-fn footprint() -> String {
+pub fn footprint() -> String {
     let pid = std::process::id().to_string();
     let output = std::process::Command::new("/usr/bin/footprint")
         .args(["-f", "bytes", &pid])

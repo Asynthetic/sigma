@@ -1,5 +1,7 @@
 # Native macOS smoke test
 
+This uses the plain executable. [Packaging](NATIVE-PACKAGING.md) covers the app bundle, the Finder and the Dock.
+
 Use an unlocked Apple Silicon desktop with Xcode selected. Record the commit, macOS build, CPU, RAM, display scale, and Rust version. Start from the repository root.
 
 ```sh
@@ -77,6 +79,29 @@ Everything so far used generated images. This is the operator's check. The app o
 10. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
 
 Report what is wrong, slow or missing, with the file type and size. The [macOS qualification](VM-Q2-MACOS.md#for-the-operator) lists what only a person can still check.
+
+## Choosing photos and playing videos
+
+This is the operator's check of [Campaign III-A](CAMPAIGN-III-MACOS.md). Nobody has done it yet: synthetic input and tests cover the logic, but not how it feels. Use the [app bundle](NATIVE-PACKAGING.md) and a folder of photos that you know. The app never writes to it.
+
+**Choosing**
+
+- [ ] Select a few photos and press **F**. Each gets a mark that is visible on light and dark pictures. Press **Shift+F**: only those remain. Press it again: everything is back, with the same view.
+- [ ] Save, quit and open the workspace from the Finder. The flags are there.
+- [ ] Turn a portrait photo with **R** and **Shift+R**. It is sharp a moment later. Undo it.
+- [ ] Select twenty photos and press **Cmd+L**, then undo. Try **Shift+Cmd+L** for copies.
+- [ ] Press **I** and walk through photos with the arrow keys. Compare camera, lens and exposure with Preview. For a RAW file, the panel names the size of the embedded preview.
+- [ ] Select several similar photos and press **C**. Zoom into a detail: both sides show the same one. Go through the candidates with the arrow keys, change the side with **Tab**, flag the better one with **F**, and leave with **Escape**.
+- [ ] Try **F**, **R**, **I**, **C**, **J**, **K** and **L** while typing in the search field. They must be letters there.
+
+**Playing**
+
+- [ ] Select a video and tap the space bar, or press **K**. Motion should look like in QuickTime Player, on battery too. There is no sound.
+- [ ] Drag along the track, press **Escape** during a drag, and step with **J** and **L**.
+- [ ] Hold the space bar and drag: that pans and must not play or pause.
+- [ ] While it plays: zoom, turn it, move it, flag it, cover the window, minimize it, and let the Mac sleep and wake.
+- [ ] Play an HDR video. The status bar says that it is shown as SDR. Judge whether that is acceptable.
+- [ ] Unplug the disk of a playing video. It should stop with a reason, and the app should stay responsive.
 
 ## Video playback experiment
 

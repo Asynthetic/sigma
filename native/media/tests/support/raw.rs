@@ -5,6 +5,8 @@
 pub const ASCII: u16 = 2;
 pub const SHORT: u16 = 3;
 pub const LONG: u16 = 4;
+/// Given as two numbers for each value.
+pub const RATIO: u16 = 5;
 
 pub struct Tiff {
     pub bytes: Vec<u8>,
@@ -54,7 +56,11 @@ impl Tiff {
             data.resize(4, 0);
             directory.extend(self.number((*tag).into(), 2));
             directory.extend(self.number((*kind).into(), 2));
-            directory.extend(self.number(values.len() as u32, 4));
+            let count = match *kind {
+                RATIO => values.len() / 2,
+                _ => values.len(),
+            };
+            directory.extend(self.number(count as u32, 4));
             directory.extend(data);
         }
         directory.extend(self.number(next, 4));

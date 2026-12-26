@@ -14,10 +14,11 @@ use crate::{
     canvas::{Canvas, Edit},
     discovery::{Batch, Generation, Progress, ScanEnd},
     document::{self, Document, DocumentId, Extra, Key, Link, Member, Root, View},
-    geometry::{Point, Rect},
+    geometry::{Point, Rect, Turn},
     history::{Change, History, State},
     identity::{AssetId, Catalog, Locator, Observation, Reconciled, RelocateError, Revision},
     layout,
+    previews::Shown,
     scene::{Object, ObjectId, Scene, Selection},
     survey::{Absence, Finding, Known},
 };
@@ -41,6 +42,28 @@ pub struct Placed {
     /// The bounds are final. Until then, the object takes on the proportions of
     /// its media as soon as they are known.
     pub settled: bool,
+    /// How far the user turned the media. Other objects of the same asset may show
+    /// it another way.
+    pub turn: Turn,
+}
+
+impl Placed {
+    /// What its preview has to show.
+    pub fn shown(self) -> Shown {
+        Shown {
+            asset: self.asset,
+            turn: self.turn,
+        }
+    }
+}
+
+/// What [`Workspace::lay_out`] puts on the contact sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    /// The selected objects themselves.
+    Move,
+    /// Further objects of the same assets.
+    Copy,
 }
 
 /// What is known about the file of an asset.
@@ -58,7 +81,18 @@ struct Record {
     key: Key,
     revision: Option<Revision>,
     pixels: Option<(u32, u32)>,
+    flagged: bool,
     presence: Presence,
+}
+
+/// Which objects are shown. Belongs to the session: a workspace opens with all of
+/// them, so that nothing seems to be missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    /// Only those whose asset is flagged.
+    Flagged,
 }
 
 /// Assets that a batch affected.
@@ -78,6 +112,11 @@ pub struct Workspace {
     /// Which objects show an asset.
     placements: BTreeSet<(AssetId, ObjectId)>,
     history: History,
+    filter: Filter,
+    /// Where the canvas looked before the filter, to return there.
+    unfiltered: Option<(Point, f64)>,
+    /// How many assets are flagged.
+    flagged: usize,
     generation: Option<Generation>,
     ingestion: Ingestion,
     /// See [`Self::exchanged`].
@@ -104,6 +143,9 @@ impl Default for Workspace {
             records: Vec::new(),
             placements: BTreeSet::new(),
             history: History::default(),
+            filter: Filter::All,
+            unfiltered: None,
+            flagged: 0,
             generation: None,
             ingestion: Ingestion::None,
             exchanged: 0,
@@ -190,8 +232,10 @@ impl Workspace {
                 key: asset.key,
                 revision: asset.revision,
                 pixels: asset.pixels,
+                flagged: asset.flagged,
                 presence: Presence::Unchecked,
             });
+            self.flagged += usize::from(asset.flagged);
         }
         for object in document.objects {
             if let Some(&asset) = ids.get(&object.asset) {
@@ -201,6 +245,7 @@ impl Workspace {
                         asset,
                         key: object.key,
                         settled: object.settled,
+                        turn: object.turn,
                     },
                 );
             }
@@ -234,6 +279,7 @@ impl Workspace {
                     locator: asset.locator.clone(),
                     revision: record.revision,
                     pixels: record.pixels,
+                    flagged: record.flagged,
                 })
                 .collect(),
             objects: self
@@ -244,6 +290,7 @@ impl Workspace {
                     asset: keys(object.payload.asset),
                     bounds: object.bounds,
                     settled: object.payload.settled,
+                    turn: object.payload.turn,
                 })
                 .collect(),
             links: self.links.clone(),
@@ -290,6 +337,7 @@ impl Workspace {
                         key,
                         revision,
                         pixels: None,
+                        flagged: false,
                         presence: Presence::Found,
                     });
                     let (index, slot) = slots.next().expect("one per file");
@@ -301,6 +349,7 @@ impl Workspace {
                             asset: id,
                             key,
                             settled: false,
+                            turn: Turn::None,
                         },
                     );
                     applied.added.push(id);
@@ -314,6 +363,9 @@ impl Workspace {
                     }
                 }
             }
+        }
+        if !applied.added.is_empty() && self.filter != Filter::All {
+            self.hide_others();
         }
         if !batch.volumes.is_empty() {
             self.volumes = batch.volumes;
@@ -384,7 +436,7 @@ impl Workspace {
                 break;
             }
             if round == ROUNDS {
-                let beyond = self.scene.extent().and_then(layout::first_slot_beyond);
+                let beyond = self.scene.full_extent().and_then(layout::first_slot_beyond);
                 next = next.max(beyond.unwrap_or(next));
             }
             let slots: Vec<_> = (next..next + count - free.len())
@@ -394,7 +446,7 @@ impl Workspace {
             let area = slots.iter().map(|(_, slot)| *slot).reduce(Rect::union);
             let nearby: Vec<_> = area
                 .into_iter()
-                .flat_map(|area| self.scene.visible(area))
+                .flat_map(|area| self.scene.occupying(area))
                 .map(|object| object.bounds)
                 .collect();
             // Nothing lies beyond everything, unless that would be too far away.
@@ -473,9 +525,107 @@ impl Workspace {
         Some(self.record(asset)?.presence)
     }
 
+    /// What was last known about the file of an asset.
+    pub fn revision(&self, asset: AssetId) -> Option<Revision> {
+        self.record(asset)?.revision
+    }
+
     /// Size of the media of an asset as displayed, once known.
     pub fn pixels(&self, asset: AssetId) -> Option<(u32, u32)> {
         self.record(asset)?.pixels
+    }
+
+    pub fn is_flagged(&self, asset: AssetId) -> bool {
+        self.record(asset).is_some_and(|record| record.flagged)
+    }
+
+    /// How many assets are flagged, also those without an object.
+    pub fn flagged(&self) -> usize {
+        self.flagged
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.filter
+    }
+
+    /// Shows only some of the objects, or all again. Nothing moves, and this is no
+    /// edit. The canvas stays where it is if that shows something, and otherwise
+    /// goes to what is left. Showing all of them returns to the earlier view.
+    pub fn show(&mut self, canvas: &mut Canvas, filter: Filter) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.hide_others();
+        canvas.prune(&self.scene);
+        if filter == Filter::All {
+            if let Some((center, zoom)) = self.unfiltered.take() {
+                canvas.look_at(center, zoom);
+            }
+            return;
+        }
+        self.unfiltered = Some(canvas.looks_at());
+        let area = canvas.camera().visible_world(canvas.viewport());
+        if self.scene.visible(area).next().is_none() {
+            canvas.fit_all(&mut self.scene);
+        }
+    }
+
+    /// Where the user looks when everything is shown, which is what a document keeps.
+    pub fn looks_at(&self, canvas: &Canvas) -> (Point, f64) {
+        self.unfiltered.unwrap_or_else(|| canvas.looks_at())
+    }
+
+    /// Hides what the filter leaves out.
+    fn hide_others(&mut self) {
+        let (catalog, records) = (&self.catalog, &self.records);
+        match self.filter {
+            Filter::All => self.scene.hide(|_| false),
+            Filter::Flagged => self.scene.hide(|object| {
+                let record = catalog.index(object.payload.asset);
+                !record.is_some_and(|index| records[index].flagged)
+            }),
+        }
+    }
+
+    /// Flags what the selected objects show, or removes the flag if all of it has
+    /// one. All objects of an asset share its flag.
+    pub fn toggle_flag(&mut self, canvas: &mut Canvas) -> bool {
+        let assets = self.selected_assets(canvas);
+        let flagged = assets.iter().all(|&asset| self.is_flagged(asset));
+        self.flag(canvas, !flagged)
+    }
+
+    /// Sets the flag of everything that the selected objects show. Returns false
+    /// if nothing changed. When the filter then hides the whole selection, the
+    /// nearest object that is left takes its place, to go on from there.
+    pub fn flag(&mut self, canvas: &mut Canvas, flagged: bool) -> bool {
+        let mut assets = self.selected_assets(canvas);
+        assets.retain(|&asset| self.is_flagged(asset) != flagged);
+        if assets.is_empty() {
+            return false;
+        }
+        let selected = canvas.selection().ids().iter().copied();
+        let from = self.scene.bounds_of(selected).map(Rect::middle);
+        let mut change = Change::Flag { assets, flagged };
+        self.apply_change(canvas, &mut change, true);
+        self.history.record(change);
+        if canvas.selection().ids().is_empty()
+            && let Some(from) = from
+        {
+            canvas.select_nearest(&mut self.scene, from);
+        }
+        true
+    }
+
+    /// What the selected objects show, each once.
+    fn selected_assets(&self, canvas: &Canvas) -> Vec<AssetId> {
+        let objects = canvas.selection().ids().iter();
+        let assets = objects.filter_map(|&id| Some(self.scene.get(id)?.payload.asset));
+        let mut assets: Vec<_> = assets.collect();
+        assets.sort_unstable();
+        assets.dedup();
+        assets
     }
 
     /// The files that could not be found.
@@ -523,11 +673,14 @@ impl Workspace {
         for id in ids {
             self.fit(canvas, id);
         }
-        let absent = self.history.absent().filter(|o| o.payload.asset == asset);
-        let absent: Vec<_> = absent.map(|object| object.id).collect();
-        for id in absent {
+        // As on the canvas, a size that was settled stays. If that is undone later,
+        // `travel` fits the object.
+        let is_open = |placed: &Placed| placed.asset == asset && !placed.settled;
+        let absent = self.history.absent().filter(|o| is_open(&o.payload));
+        let absent: Vec<_> = absent.map(|o| (o.id, o.payload.turn)).collect();
+        for (id, turn) in absent {
             let aspect = f64::from(width) / f64::from(height);
-            self.history.refit(id, aspect);
+            self.history.refit(id, aspect, turn);
         }
     }
 
@@ -538,10 +691,12 @@ impl Workspace {
         let Some((width, height)) = self.pixels(placed.asset).filter(|_| !placed.settled) else {
             return;
         };
-        let aspect = f64::from(width) / f64::from(height);
-        canvas.resolve_aspect(&mut self.scene, id, aspect);
+        let (across, down) = placed.turn.sides((width, height));
+        let shown = f64::from(across) / f64::from(down);
+        canvas.resolve_aspect(&mut self.scene, id, shown);
         self.scene.payload_mut(id).expect("just seen").settled = true;
-        self.history.refit(id, aspect);
+        let aspect = f64::from(width) / f64::from(height);
+        self.history.refit(id, aspect, placed.turn);
     }
 
     /// Records what the user did with the canvas.
@@ -560,7 +715,138 @@ impl Workspace {
             bounds: edit.bounds,
             raised: edit.raised,
             settled,
+            turns: Vec::new(),
         });
+    }
+
+    /// Turns each selected object about its own middle, further than it already
+    /// is.
+    pub fn turn(&mut self, canvas: &mut Canvas, by: Turn) -> bool {
+        self.set_turns(canvas, |turn| turn.and(by))
+    }
+
+    /// Shows the selected objects the way their files say.
+    pub fn turn_back(&mut self, canvas: &mut Canvas) -> bool {
+        self.set_turns(canvas, |_| Turn::None)
+    }
+
+    fn set_turns(&mut self, canvas: &mut Canvas, turned: impl Fn(Turn) -> Turn) -> bool {
+        let (mut bounds, mut turns) = (Vec::new(), Vec::new());
+        for &id in canvas.selection().ids() {
+            let Some(object) = self.scene.get(id) else {
+                continue;
+            };
+            let (before, after) = (object.payload.turn, turned(object.payload.turn));
+            let rect = object.bounds.turned(before.until(after));
+            if before != after && document::fits(rect) {
+                bounds.push((id, object.bounds, rect));
+                turns.push((id, before, after));
+            }
+        }
+        self.arrange(canvas, bounds, turns)
+    }
+
+    fn arrange(
+        &mut self,
+        canvas: &mut Canvas,
+        bounds: Vec<(ObjectId, Rect, Rect)>,
+        turns: Vec<(ObjectId, Turn, Turn)>,
+    ) -> bool {
+        if bounds.is_empty() {
+            return false;
+        }
+        let mut change = Change::Arrange {
+            bounds,
+            raised: None,
+            settled: Vec::new(),
+            turns,
+        };
+        self.apply_change(canvas, &mut change, true);
+        self.history.record(change);
+        true
+    }
+
+    /// Puts what is selected on a contact sheet, in the order of the paths, and
+    /// shows it. Everything gets the same room and keeps its proportions. The
+    /// sheet starts where the selection does, unless it would cover something else
+    /// there or be made of copies: then it goes beside all other objects, including
+    /// hidden ones. Returns false if that changes nothing.
+    pub fn lay_out(&mut self, canvas: &mut Canvas, sheet: Sheet) -> bool {
+        let selection = canvas.selection().clone();
+        let selected = selection.ids().iter();
+        let mut objects: Vec<_> = selected.filter_map(|&id| self.scene.get(id)).collect();
+        let Some(frame) = objects.iter().map(|o| o.bounds).reduce(Rect::union) else {
+            return false;
+        };
+        objects.sort_by_cached_key(|object| {
+            let asset = self.catalog.get(object.payload.asset);
+            let path = asset.map(|asset| asset.locator.as_path().as_os_str().to_owned());
+            (path, object.id)
+        });
+        // The sheet from its own origin. What is not settled fills its place until
+        // its proportions are known.
+        let mut places: Vec<Rect> = layout::sheet(objects.len()).collect();
+        for (place, object) in places.iter_mut().zip(&objects) {
+            if object.payload.settled {
+                *place = place.fit_aspect(object.bounds.width / object.bounds.height);
+            }
+        }
+        let size = places.iter().copied().reduce(Rect::union);
+        let size = size.expect("something is selected");
+        let is_other = |id| sheet == Sheet::Copy || !selection.contains(id);
+        let is_free = |corner: Point| {
+            const GAP: f64 = layout::CAPTION;
+            let area = Rect::new(
+                corner.x - GAP,
+                corner.y - GAP,
+                size.width + 2.0 * GAP,
+                size.height + 2.0 * GAP,
+            );
+            let far = [area.origin.x, area.origin.y, area.right(), area.bottom()];
+            far.iter().all(|side| side.abs() <= document::MAX_LENGTH)
+                && !self.scene.occupying(area).any(|object| is_other(object.id))
+        };
+        let others = self.scene.objects().iter().filter(|o| is_other(o.id));
+        let others = others.map(|object| object.bounds).reduce(Rect::union);
+        let beside = others.map(|all| layout::beside(all, frame.origin, size.width, size.height));
+        let mut corners = [frame.origin]
+            .into_iter()
+            .chain(beside.into_iter().flatten());
+        let Some(corner) = corners.find(|&corner| is_free(corner)) else {
+            return false;
+        };
+        let delta = Point {
+            x: corner.x - size.origin.x,
+            y: corner.y - size.origin.y,
+        };
+        let places = places.into_iter().map(|place| place.translated(delta));
+        let changed = match sheet {
+            Sheet::Move => {
+                let moved = objects.iter().zip(places);
+                let mut bounds: Vec<_> = moved
+                    .map(|(object, place)| (object.id, object.bounds, place))
+                    .collect();
+                bounds.sort_unstable_by_key(|&(id, ..)| id);
+                // Rounding must not make an edit of laying it out again.
+                let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+                let stays = |&(_, a, b): &(_, Rect, Rect)| {
+                    near(a.origin.x, b.origin.x)
+                        && near(a.origin.y, b.origin.y)
+                        && near(a.width, b.width)
+                        && near(a.height, b.height)
+                };
+                !bounds.iter().all(stays) && self.arrange(canvas, bounds, Vec::new())
+            }
+            Sheet::Copy => {
+                let copies = objects.iter().zip(places);
+                let copies = copies.map(|(object, place)| (place, object.payload));
+                let copies = copies.collect();
+                self.add_copies(canvas, copies);
+                true
+            }
+        };
+        canvas.show_selection(&mut self.scene);
+        changed
     }
 
     /// Removes objects from the canvas. The files stay where they are, and the
@@ -584,23 +870,34 @@ impl Workspace {
 
     /// Places copies of the selected objects beside them and selects those.
     pub fn duplicate(&mut self, canvas: &mut Canvas) -> bool {
-        let selected = canvas.selection().ids().iter();
-        let originals: Vec<_> = selected
-            .filter_map(|&id| self.scene.get(id))
-            .map(|object| (object.bounds, object.payload))
-            .collect();
-        if originals.is_empty() {
-            return false;
-        }
         let offset = Point {
             x: COPY_OFFSET,
             y: COPY_OFFSET,
         };
-        let ids: Vec<_> = originals
+        let selected = canvas.selection().ids().iter();
+        let copies: Vec<_> = selected
+            .filter_map(|&id| self.scene.get(id))
+            .map(|object| (object.bounds.translated(offset), object.payload))
+            .filter(|&(bounds, _)| document::fits(bounds))
+            .collect();
+        if copies.is_empty() {
+            return false;
+        }
+        self.add_copies(canvas, copies);
+        true
+    }
+
+    /// Adds objects above all others, each with a key of its own, and selects them.
+    fn add_copies(&mut self, canvas: &mut Canvas, copies: Vec<(Rect, Placed)>) {
+        let ids: Vec<_> = copies
             .into_iter()
             .map(|(bounds, placed)| {
                 let key = self.new_key();
-                self.place(bounds.translated(offset), Placed { key, ..placed })
+                // What a later version has noted about an object is true of its copy.
+                if let Some(extra) = self.record_extra.get(&placed.key).cloned() {
+                    self.record_extra.insert(key, extra);
+                }
+                self.place(bounds, Placed { key, ..placed })
             })
             .collect();
         let copies: Selection = ids.iter().copied().collect();
@@ -612,7 +909,6 @@ impl Workspace {
             absent: Vec::new(),
             raised: self.scene.raised().to_vec(),
         });
-        true
     }
 
     /// Takes back the latest action. Returns false if there is none.
@@ -651,6 +947,7 @@ impl Workspace {
                 bounds,
                 raised,
                 settled,
+                turns,
             } => {
                 for &(id, before, after) in bounds.iter() {
                     self.scene
@@ -659,6 +956,11 @@ impl Workspace {
                 for &id in settled.iter() {
                     if let Some(placed) = self.scene.payload_mut(id) {
                         placed.settled = forward;
+                    }
+                }
+                for &(id, before, after) in turns.iter() {
+                    if let Some(placed) = self.scene.payload_mut(id) {
+                        placed.turn = if forward { after } else { before };
                     }
                 }
                 if let Some((before, after)) = raised {
@@ -683,6 +985,21 @@ impl Workspace {
                     for Object { id, payload, .. } in absent {
                         self.placements.remove(&(payload.asset, *id));
                     }
+                }
+                // What was put back may have been hidden when it was taken out.
+                self.hide_others();
+                canvas.prune(&self.scene);
+            }
+            Change::Flag { assets, flagged } => {
+                let flagged = *flagged == forward;
+                for &asset in assets.iter() {
+                    let record = self.record_mut(asset);
+                    let before = std::mem::replace(&mut record.flagged, flagged);
+                    self.flagged += usize::from(flagged);
+                    self.flagged -= usize::from(before);
+                }
+                if self.filter != Filter::All {
+                    self.hide_others();
                     canvas.prune(&self.scene);
                 }
             }

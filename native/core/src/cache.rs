@@ -30,6 +30,7 @@ use std::{
 };
 
 use crate::{
+    geometry::Turn,
     identity::Fingerprint,
     previews::{Source, TIERS},
 };
@@ -97,6 +98,44 @@ pub struct Picture {
 }
 
 impl Picture {
+    /// Copies pixels like those of a picture, turned.
+    pub fn turned(width: u32, height: u32, bgra: &[u8], turn: Turn) -> Self {
+        /// Side of the squares that are copied at a time. Following whole columns
+        /// would miss the processor's cache with every pixel.
+        const BLOCK: usize = 32;
+        let (across, down) = (width as usize, height as usize);
+        let (width, height) = turn.sides((width, height));
+        let from = bgra.as_chunks::<4>().0;
+        assert_eq!(from.len(), across * down);
+        let mut bgra = match turn {
+            Turn::None => bgra.to_vec(),
+            Turn::Half => from.iter().rev().copied().flatten().collect(),
+            Turn::Right | Turn::Left => vec![0; bgra.len()],
+        };
+        if turn.is_sideways() {
+            let to = bgra.as_chunks_mut::<4>().0;
+            for top in (0..down).step_by(BLOCK) {
+                for left in (0..across).step_by(BLOCK) {
+                    for y in top..(top + BLOCK).min(down) {
+                        let end = (left + BLOCK).min(across);
+                        for (x, pixel) in (left..).zip(&from[y * across + left..y * across + end]) {
+                            let place = match turn {
+                                Turn::Right => x * down + (down - 1 - y),
+                                _ => (across - 1 - x) * down + y,
+                            };
+                            to[place] = *pixel;
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            bgra,
+        }
+    }
+
     /// A copy with the longest side at most `side`, each pixel the average of
     /// those it replaces. Transparent ones do not count for the color.
     pub fn reduced(&self, side: u32) -> Self {
@@ -1711,6 +1750,26 @@ mod tests {
         let half = picture.reduced(2);
         assert_eq!((half.width, half.height), (2, 1));
         assert_eq!(half.bgra, [50, 25, 5, 255, 200, 0, 0, 128]);
+        for (turn, corner) in Turn::ALL.into_iter().zip([0, 2, 7, 5]) {
+            // The sizes cross the edges of the squares that are copied at once.
+            let (width, height) = (70_u32, 41_u32);
+            let pixel = |x: u32, y: u32| [x as u8, y as u8, 7, 255];
+            let bgra = (0..height).flat_map(|y| (0..width).flat_map(move |x| pixel(x, y)));
+            let bgra: Vec<_> = bgra.collect();
+            let turned = Picture::turned(width, height, &bgra, turn);
+            let first = &turned.bgra[..4];
+            let expected = match corner {
+                0 => pixel(0, 0),
+                2 => pixel(0, height - 1),
+                7 => pixel(width - 1, height - 1),
+                _ => pixel(width - 1, 0),
+            };
+            assert_eq!(first, expected, "upper left after {turn:?}");
+            assert_eq!((turned.width, turned.height), turn.sides((width, height)));
+            let back = turn.until(Turn::None);
+            let again = Picture::turned(turned.width, turned.height, &turned.bgra, back);
+            assert_eq!(again.bgra, bgra);
+        }
         assert_eq!(picture.reduced(4), picture);
         assert_eq!(picture.reduced(1).bgra.len(), 4);
         // The proportions stay, and no side becomes zero.

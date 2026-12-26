@@ -13,7 +13,7 @@ use std::{
 
 use visual_manager_core::{
     document::{Asset, Document, Key, Object, Root},
-    geometry::Rect,
+    geometry::{Rect, Turn},
     identity::Locator,
     recovery::{self, Recovery},
     store::{self, Replace},
@@ -36,12 +36,14 @@ fn document(shift: f64) -> Document {
             locator: Locator::new(format!("/media/{index}.jpg").into()),
             revision: None,
             pixels: None,
+            flagged: false,
         });
         document.objects.push(Object {
             key: Key(2 * index + 2),
             asset,
             bounds: Rect::new(index as f64 + shift, shift, 160.0, 160.0),
             settled: true,
+            turn: Turn::None,
         });
     }
     document.next_key = 2 * RECORDS + 1;

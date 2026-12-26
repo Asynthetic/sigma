@@ -16,6 +16,7 @@ use visual_manager_core::cache::Usage;
 
 use crate::{
     find::CONTEXT,
+    launch::{self, Requests},
     loader,
     platform::{self, shortcut},
     view::WorkspaceView,
@@ -46,6 +47,20 @@ actions!(
         FindPrevious,
         StopFinding,
         EraseLetter,
+        ToggleFlag,
+        RemoveFlag,
+        ShowFlagged,
+        ToggleInspector,
+        ToggleComparison,
+        CompareNext,
+        ComparePrevious,
+        SwitchSide,
+        LinkSides,
+        TurnRight,
+        TurnLeft,
+        TurnBack,
+        LayOut,
+        LayOutCopies,
         SelectLeft,
         SelectRight,
         SelectUp,
@@ -57,6 +72,10 @@ actions!(
         FitAll,
         FitSelection,
         ToggleDiagnostics,
+        TogglePlayback,
+        SeekBack,
+        SeekForward,
+        ReturnToPoster,
     ]
 );
 
@@ -104,6 +123,11 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Before the app runs, because a document that starts it arrives first.
+    let requests = Requests::default();
+    let inbox = requests.clone();
+    application.on_open_urls(move |urls| inbox.receive(&urls));
+    application.on_reopen(launch::reopen);
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
     application.run(move |cx| {
@@ -141,7 +165,27 @@ pub fn run() -> ExitCode {
                 MenuItem::separator(),
                 MenuItem::action("Find by Name…", FindFile),
             ]),
+            Menu::new("Photo").items([
+                MenuItem::action("Flag or Unflag", ToggleFlag),
+                MenuItem::action("Remove Flag", RemoveFlag),
+                MenuItem::separator(),
+                MenuItem::action("Rotate Clockwise", TurnRight),
+                MenuItem::action("Rotate Counterclockwise", TurnLeft),
+                MenuItem::action("Reset Rotation", TurnBack),
+                MenuItem::separator(),
+                MenuItem::action("Arrange as Contact Sheet", LayOut),
+                MenuItem::action("New Contact Sheet of Copies", LayOutCopies),
+            ]),
             Menu::new("View").items([
+                MenuItem::action("Show Only Flagged or All", ShowFlagged),
+                MenuItem::action("Show or Hide Info", ToggleInspector),
+                MenuItem::separator(),
+                MenuItem::action("Compare Selected Photos or Stop", ToggleComparison),
+                MenuItem::action("Next Candidate", CompareNext),
+                MenuItem::action("Previous Candidate", ComparePrevious),
+                MenuItem::action("Other Side", SwitchSide),
+                MenuItem::action("Link or Unlink Sides", LinkSides),
+                MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ActualSize),
@@ -151,8 +195,17 @@ pub fn run() -> ExitCode {
                 MenuItem::separator(),
                 MenuItem::action("Show Diagnostics", ToggleDiagnostics),
             ]),
+            Menu::new("Playback").items([
+                MenuItem::action("Play/Pause", TogglePlayback),
+                MenuItem::separator(),
+                MenuItem::action("Back 5 s", SeekBack),
+                MenuItem::action("Forward 5 s", SeekForward),
+                MenuItem::separator(),
+                MenuItem::action("Return to Poster", ReturnToPoster),
+            ]),
         ]);
 
+        let documents = requests.clone();
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let result = cx.open_window(
             WindowOptions {
@@ -166,7 +219,7 @@ pub fn run() -> ExitCode {
             move |window, cx| {
                 #[cfg(feature = "workloads")]
                 let (path, objects) = crate::workload::arguments(path);
-                let quietly = path.is_some();
+                let quietly = path.is_some() || documents.is_waiting();
                 let view = cx.new(|cx| WorkspaceView::new(path, window, cx));
                 if let Some(folder) = recovery_folder() {
                     view.update(cx, |view, cx| {
@@ -179,7 +232,10 @@ pub fn run() -> ExitCode {
             },
         );
         cx.spawn(async move |cx| match result.await {
-            Ok(_) => window_opened.set(true),
+            Ok(window) => {
+                window_opened.set(true);
+                cx.update(|cx| requests.connect(window, cx));
+            }
             Err(error) => {
                 eprintln!("Could not open the Visual Manager window: {error:#}");
                 cx.update(|cx| cx.quit());
@@ -229,6 +285,13 @@ fn recovery_folder() -> Option<PathBuf> {
     Some(platform::data_folder()?.join(app).join("Recovery"))
 }
 
+/// While photos are compared, some keys mean something else.
+const COMPARING: &str = "Comparing";
+
+/// For keys that would otherwise be typed into the search field. A negation alone
+/// matches nothing.
+const ELSEWHERE: Option<&str> = Some("Workspace && !Find");
+
 /// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -262,6 +325,24 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(shortcut!("1"), FitAll, None),
         KeyBinding::new(shortcut!("2"), FitSelection, None),
         KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
+        KeyBinding::new("f", ToggleFlag, ELSEWHERE),
+        KeyBinding::new("shift-f", ShowFlagged, ELSEWHERE),
+        KeyBinding::new("i", ToggleInspector, ELSEWHERE),
+        KeyBinding::new("c", ToggleComparison, ELSEWHERE),
+        KeyBinding::new("tab", SwitchSide, Some(COMPARING)),
+        KeyBinding::new("left", ComparePrevious, Some(COMPARING)),
+        KeyBinding::new("right", CompareNext, Some(COMPARING)),
+        KeyBinding::new("shift-l", LinkSides, Some(COMPARING)),
+        KeyBinding::new("r", TurnRight, ELSEWHERE),
+        KeyBinding::new("shift-r", TurnLeft, ELSEWHERE),
+        KeyBinding::new(shortcut!("l"), LayOut, None),
+        KeyBinding::new(shortcut!("shift-l"), LayOutCopies, None),
+        // Keys without a modifier must not work in the find bar, which types them.
+        // `!Find` alone never matches, because it needs some context to look at. A
+        // tap of the space bar plays and pauses as well, see `Tap`.
+        KeyBinding::new("k", TogglePlayback, ELSEWHERE),
+        KeyBinding::new("j", SeekBack, ELSEWHERE),
+        KeyBinding::new("l", SeekForward, ELSEWHERE),
         // The last one wins where several fit, so these stay at the end.
         KeyBinding::new("enter", FindNext, Some(CONTEXT)),
         KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),

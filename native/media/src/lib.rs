@@ -20,6 +20,7 @@
 
 mod companion;
 mod container;
+mod details;
 mod heif;
 mod imageio;
 mod movie;
@@ -44,9 +45,13 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 
 pub use companion::{Evidence, Pairing, evidence};
+pub use details::details;
 use imageio::{Drawing, Header, Source};
 use raw::Raw;
-pub use visual_manager_core::identity::Fingerprint;
+pub use visual_manager_core::{
+    details::{Details, Origin, Shot, Video},
+    identity::Fingerprint,
+};
 
 /// Largest file that is read, which holds a 16-bit RGB TIFF of 44 megapixels.
 pub const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -137,7 +142,7 @@ pub fn supported(path: &Path) -> bool {
 }
 
 /// Whether the file is named like a RAW file. Its contents look like any TIFF.
-fn is_raw(path: &Path) -> bool {
+pub fn is_raw(path: &Path) -> bool {
     has_extension(path, &["arw", "dng"])
 }
 

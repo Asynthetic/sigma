@@ -37,6 +37,9 @@ const HANDLE: f64 = 7.0;
 /// Pictures of videos below this width have no mark.
 const MIN_BADGE_WIDTH: f64 = 40.0;
 const BADGE_GAP: f64 = 4.0;
+/// Marks of flagged objects, from the largest that fits: the width that an object
+/// needs on screen, and the diameter.
+const FLAGS: [(f64, f64); 3] = [(64.0, 12.0), (24.0, 8.0), (8.0, 4.0)];
 /// Lines that one notch of a mouse wheel stands for.
 const WHEEL_LINE: Pixels = px(18.0);
 
@@ -117,15 +120,15 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
 /// The preview to show for each drawn object, if there is one.
 fn pictures(view: &mut WorkspaceView, plan: &Plan, scale: f64) -> Vec<Option<Image>> {
     let picture = |drawn: &Drawn| {
-        let asset = view.asset(drawn.id)?;
+        let shown = view.shown(drawn.id)?;
         let pixels = drawn.bounds.width.max(drawn.bounds.height) * scale;
-        view.previews.paint(asset, pixels).cloned()
+        view.previews.paint(shown, pixels).cloned()
     };
     plan.drawn.iter().map(picture).collect()
 }
 
 fn paint(
-    view: &WorkspaceView,
+    view: &mut WorkspaceView,
     plan: &Plan,
     pictures: &[Option<Image>],
     bounds: Bounds<Pixels>,
@@ -134,6 +137,7 @@ fn paint(
 ) {
     let theme = Theme::new(window.appearance());
     let place = |rect: Rect| to_pixels(rect, bounds.origin);
+    view.flush_video(bounds.origin, window);
     window.paint_quad(fill(bounds, theme.canvas));
 
     // Primitives in one layer share a place in the drawing order, which saves
@@ -146,6 +150,18 @@ fn paint(
     });
     let (mut rest, mut images) = (plan.drawn.as_slice(), pictures);
     while let Some(first) = rest.first() {
+        if view.playback.shows(first.id) {
+            let shown = contain(first.bounds, view.video_size(first.id));
+            if shown != first.bounds {
+                window.paint_quad(fill(place(first.bounds), theme.tile));
+            }
+            view.paint_video(first.id, place(shown), window);
+            if let Some(mark) = flag_area(view, first) {
+                window.paint_quad(paint_flag(place(mark), &theme));
+            }
+            (rest, images) = (&rest[1..], &images[1..]);
+            continue;
+        }
         if let Some(image) = &images[0] {
             let shown = contain(first.bounds, view.pixels(first.id));
             if shown != first.bounds {
@@ -159,15 +175,22 @@ fn paint(
             {
                 window.paint_quad(fill(area, theme.tile));
             }
+            if let Some(mark) = flag_area(view, first) {
+                window.paint_quad(paint_flag(place(mark), &theme));
+            }
             (rest, images) = (&rest[1..], &images[1..]);
             continue;
         }
-        let plain = images.iter().position(Option::is_some);
+        let mut both = rest.iter().zip(images);
+        let plain = both.position(|(it, image)| image.is_some() || view.playback.shows(it.id));
         let (group, remaining) = rest.split_at(plain.unwrap_or(rest.len()));
         images = &images[group.len()..];
         window.paint_layer(|window| {
             for drawn in group {
                 window.paint_quad(fill(place(drawn.bounds), theme.tile));
+                if let Some(mark) = flag_area(view, drawn) {
+                    window.paint_quad(paint_flag(place(mark), &theme));
+                }
             }
         });
         rest = remaining;
@@ -175,6 +198,34 @@ fn paint(
 
     paint_text(view, plan, pictures, &theme, bounds, window, cx);
     paint_selection(view, plan, &theme, bounds, window);
+    view.paint_controls(bounds.origin, window, cx);
+}
+
+/// Where the mark of a flagged object goes: its upper right corner. It is painted
+/// right after the object, so that whatever covers the object covers the mark.
+fn flag_area(view: &WorkspaceView, drawn: &Drawn) -> Option<Rect> {
+    if !view.workspace.is_flagged(view.asset(drawn.id)?) {
+        return None;
+    }
+    let bounds = drawn.bounds;
+    let side = bounds.width.min(bounds.height);
+    let (_, diameter) = FLAGS.into_iter().find(|&(needed, _)| side >= needed)?;
+    let gap = diameter / 2.0;
+    Some(Rect::new(
+        bounds.right() - diameter - gap,
+        bounds.origin.y + gap,
+        diameter,
+        diameter,
+    ))
+}
+
+/// The dark edge keeps it visible on a picture of the same color.
+pub fn paint_flag(area: Bounds<Pixels>, theme: &Theme) -> gpui::PaintQuad {
+    let mut quad = fill(area, theme.flag);
+    quad.corner_radii = (area.size.width / 2.0).into();
+    quad.border_widths = px(1.0).into();
+    quad.border_color = gpui::black().opacity(0.6);
+    quad
 }
 
 /// Where a picture goes in bounds that need not have its proportions: a file can
@@ -264,6 +315,7 @@ fn paint_text(
         };
         if !label_hidden
             && picture.is_none()
+            && !view.playback.shows(drawn.id)
             && drawn.bounds.height >= f64::from(CAPTION_LINE.as_f32())
             && let Some(kind) = locator.as_path().extension()
         {
@@ -288,6 +340,7 @@ fn paint_text(
         if picture.is_some()
             && drawn.bounds.width >= MIN_BADGE_WIDTH
             && !above_badge
+            && !(drawn.selected && view.has_controls())
             && pictures::is_video(locator.as_path())
         {
             paint_badge(area, &run("▶", gpui::white()), window, cx);
@@ -410,6 +463,10 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
                 pan: view.space_held || event.button != MouseButton::Left,
             };
             let at = to_canvas(event.position);
+            view.spoil_tap();
+            if !press.pan && view.canvas.is_idle() && view.press_video(at, cx) {
+                return cx.notify();
+            }
             view.canvas.press(view.workspace.scene(), at, press);
             view.commit(); // Of a gesture that this press has ended.
             view.pressed = Some(event.button);
@@ -425,7 +482,9 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
         }
         target.update(cx, |view, cx| {
             let at = to_canvas(event.position);
-            if !view.canvas.is_idle() {
+            if view.drag_video(at, event.pressed_button.is_some()) {
+                cx.notify();
+            } else if !view.canvas.is_idle() {
                 if event.pressed_button.is_some() {
                     view.canvas.drag(view.workspace.scene_mut(), at);
                 } else {
@@ -445,7 +504,9 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             return;
         }
         target.update(cx, |view, cx| {
-            if view
+            if same(MouseButton::Left, event.button) && view.release_video() {
+                cx.notify();
+            } else if view
                 .pressed
                 .is_some_and(|pressed| same(pressed, event.button))
             {
@@ -462,16 +523,12 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             return;
         }
         target.update(cx, |view, cx| {
-            let delta = event.delta.pixel_delta(WHEEL_LINE);
-            let (x, y) = (f64::from(delta.x.as_f32()), f64::from(delta.y.as_f32()));
-            let wheel = matches!(event.delta, ScrollDelta::Lines(_)) && y != 0.0;
             let scene = view.workspace.scene_mut();
-            if wheel || event.modifiers.platform || event.modifiers.control {
-                let factor = (y / 200.0).clamp(-1.0, 1.0).exp();
-                view.canvas
-                    .zoom_at(scene, to_canvas(event.position), factor);
-            } else {
-                view.canvas.pan(scene, Point { x, y });
+            match wheel_zoom(event) {
+                Ok(factor) => view
+                    .canvas
+                    .zoom_at(scene, to_canvas(event.position), factor),
+                Err(by) => view.canvas.pan(scene, by),
             }
             cx.notify();
         });
@@ -492,6 +549,17 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
     });
 }
 
+/// The factor that a scroll zooms by, or else the distance that it pans.
+pub fn wheel_zoom(event: &ScrollEvent) -> Result<f64, Point> {
+    let delta = event.delta.pixel_delta(WHEEL_LINE);
+    let (x, y) = (f64::from(delta.x.as_f32()), f64::from(delta.y.as_f32()));
+    let wheel = matches!(event.delta, ScrollDelta::Lines(_)) && y != 0.0;
+    match wheel || event.modifiers.platform || event.modifiers.control {
+        true => Ok((y / 200.0).clamp(-1.0, 1.0).exp()),
+        false => Err(Point { x, y }),
+    }
+}
+
 /// macOS reports the left button as the right one while Control is held, which
 /// can change between press and release.
 fn same(a: MouseButton, b: MouseButton) -> bool {
@@ -509,7 +577,7 @@ fn cursor(hint: Hint, space_held: bool) -> CursorStyle {
     }
 }
 
-fn to_pixels(rect: Rect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
+pub fn to_pixels(rect: Rect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
     Bounds {
         origin: origin + point(px(rect.origin.x as f32), px(rect.origin.y as f32)),
         size: size(px(rect.width as f32), px(rect.height as f32)),
