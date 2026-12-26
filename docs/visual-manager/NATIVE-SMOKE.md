@@ -76,7 +76,7 @@ Everything so far used generated images. This is the operator's check. The app o
 9. Press **Cmd+F** and type part of a file name. Go through the matches with Enter, close the search with Escape, and walk with the arrow keys.
 10. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
 
-Report what is wrong, slow or missing, with the file type and size.
+Report what is wrong, slow or missing, with the file type and size. The [macOS qualification](VM-Q2-MACOS.md#for-the-operator) lists what only a person can still check.
 
 ## Video playback experiment
 

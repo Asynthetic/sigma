@@ -101,8 +101,7 @@ The contract of `native/media-linux` is that of `native/media`: same errors, lim
 
 ## Still to verify on macOS
 
-- [ ] All suites, including the playback tests that CI now runs for the first time
-- [ ] Saving to APFS, exFAT and SMB: hard links, the fallback without them, and locks
-- [ ] Reopening a workspace that was moved with its media, and one whose disk is absent
-- [ ] **File → Clear Preview Cache**, and the 2 GiB reserve, where APFS reports purgeable space differently
-- [ ] MKV files in the app after the reader moved to its own crate. It compiles and passes Clippy for macOS here, and did not run.
+[Done on macOS](VM-Q2-MACOS.md), except:
+
+- [ ] Saving to SMB
+- [ ] An external APFS disk, which was only simulated
