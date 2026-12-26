@@ -13,12 +13,12 @@ use std::{
 };
 
 use objc2::runtime::ProtocolObject;
-use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+use objc2_core_foundation::CFRetained;
 use objc2_core_video::*;
 use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLTexture,
 };
-use visual_manager_video::player::{Options, Picture, Player};
+use visual_manager_video::player::{Options, Picture, Player, blank};
 
 use crate::measure::own;
 
@@ -53,7 +53,7 @@ pub fn follow(path: &Path, options: Options) {
     std::thread::sleep(Duration::from_secs(2));
     print!("  2 s later {} MB", megabytes());
     // GPUI has no way to flush its cache. Drawing a tiny surface does instead.
-    drop(texture(&cache, &tiny(), 0));
+    drop(texture(&cache, &blank().expect("memory"), 0));
     print!(", after a texture of another surface {} MB", megabytes());
     cache.flush(0);
     println!(", without cached textures {} MB", megabytes());
@@ -151,25 +151,6 @@ fn texture(
         );
         assert_eq!(status, 0, "GPUI could not draw this format");
         CFRetained::from_raw(NonNull::new(texture).unwrap())
-    }
-}
-
-/// A black surface of 16 x 16 pixels.
-pub fn tiny() -> CFRetained<CVPixelBuffer> {
-    let shared = CFDictionary::<CFString, CFType>::empty();
-    let mut buffer = ptr::null_mut();
-    // SAFETY: the key is a valid string, and a successful call hands over one
-    // reference.
-    unsafe {
-        let attributes = CFDictionary::<CFString, CFType>::from_slices(
-            &[kCVPixelBufferIOSurfacePropertiesKey],
-            &[shared.as_ref()],
-        );
-        let format = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-        let out = NonNull::from(&mut buffer);
-        let status = CVPixelBufferCreate(None, 16, 16, format, Some(attributes.as_opaque()), out);
-        assert_eq!(status, 0);
-        CFRetained::from_raw(NonNull::new(buffer).unwrap())
     }
 }
 

@@ -57,6 +57,10 @@ actions!(
         FitAll,
         FitSelection,
         ToggleDiagnostics,
+        TogglePlayback,
+        SeekBack,
+        SeekForward,
+        ReturnToPoster,
     ]
 );
 
@@ -151,6 +155,14 @@ pub fn run() -> ExitCode {
                 MenuItem::separator(),
                 MenuItem::action("Show Diagnostics", ToggleDiagnostics),
             ]),
+            Menu::new("Playback").items([
+                MenuItem::action("Play/Pause", TogglePlayback),
+                MenuItem::separator(),
+                MenuItem::action("Back 5 s", SeekBack),
+                MenuItem::action("Forward 5 s", SeekForward),
+                MenuItem::separator(),
+                MenuItem::action("Return to Poster", ReturnToPoster),
+            ]),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
@@ -229,6 +241,8 @@ fn recovery_folder() -> Option<PathBuf> {
     Some(platform::data_folder()?.join(app).join("Recovery"))
 }
 
+const ELSEWHERE: Option<&str> = Some("Workspace && !Find");
+
 /// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -262,6 +276,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(shortcut!("1"), FitAll, None),
         KeyBinding::new(shortcut!("2"), FitSelection, None),
         KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
+        // Keys without a modifier must not work in the find bar, which types them.
+        // `!Find` alone never matches, because it needs some context to look at. A
+        // tap of the space bar plays and pauses as well, see `Tap`.
+        KeyBinding::new("k", TogglePlayback, ELSEWHERE),
+        KeyBinding::new("j", SeekBack, ELSEWHERE),
+        KeyBinding::new("l", SeekForward, ELSEWHERE),
         // The last one wins where several fit, so these stay at the end.
         KeyBinding::new("enter", FindNext, Some(CONTEXT)),
         KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),

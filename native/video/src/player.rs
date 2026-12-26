@@ -20,6 +20,9 @@
 //!   back. Nothing writes to a surface that somebody still holds.
 //! - **Failures** end a generation, after the frames in front of them. The next
 //!   seek clears them and tries again, unless the file could not be opened.
+//! - **The file** is compared with what was opened at every seek and once a second.
+//!   One that was replaced, edited or removed is a failure, although the system
+//!   might still read the old contents.
 //! - **Closing** is dropping the player. It never waits. The decoding thread ends
 //!   after the call it is in and releases the session and both pools.
 //!
@@ -34,10 +37,11 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -46,13 +50,15 @@ use std::{
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{
-    CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelFormatType_32BGRA,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 
 use crate::{
-    MediaError, Probe,
-    convert::{Converter, Pool, Turner},
+    Fingerprint, MediaError, Probe,
+    convert::{self, Converter, Pool, Turner},
     decoder::{Decoder, Frame, Layout},
+    media,
     poster::fit,
     reading,
     source::{Crop, Sample, Source, turned},
@@ -72,6 +78,8 @@ const AHEAD: usize = 4;
 const STALL: Duration = Duration::from_millis(500);
 /// Frames that fail in a row before a generation ends.
 const MAX_FAILURES: u32 = 60;
+/// How often the file is looked at while it plays.
+const LOOK: Duration = Duration::from_secs(1);
 const CLOSED: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +87,9 @@ pub struct Options {
     /// Longest side of a surface in pixels. Never enlarged.
     pub max_pixel: u32,
     pub output: Output,
+    /// Clockwise quarter turns, 0 to 3, on top of the rotation that the file asks
+    /// for. [`Output::Unconverted`] ignores both.
+    pub turn: u8,
 }
 
 impl Default for Options {
@@ -86,6 +97,7 @@ impl Default for Options {
         Self {
             max_pixel: u32::MAX,
             output: Output::Surface,
+            turn: 0,
         }
     }
 }
@@ -109,6 +121,26 @@ pub struct Picture {
     pub time: Duration,
     pub generation: u64,
     pub surface: CFRetained<CVPixelBuffer>,
+    /// [`Options::max_pixel`] when it was made.
+    max_pixel: u32,
+}
+
+impl Picture {
+    /// Width and height of the surface in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        let surface = &self.surface;
+        (
+            CVPixelBufferGetWidth(surface) as u32,
+            CVPixelBufferGetHeight(surface) as u32,
+        )
+    }
+}
+
+/// A surface of 16 x 16 pixels that GPUI can draw. Its texture cache keeps the
+/// frames of the last second until it makes another texture, and no call empties
+/// it. Drawing this one a little later does.
+pub fn blank() -> Result<CFRetained<CVPixelBuffer>, MediaError> {
+    convert::buffer(16, 16, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
 }
 
 // SAFETY: CoreVideo buffers may be retained, released and read on any thread, and
@@ -160,6 +192,9 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     generation: AtomicU64,
+    /// [`Options::max_pixel`] and [`Options::turn`], which can change.
+    max_pixel: AtomicU32,
+    turn: AtomicU8,
 }
 
 impl Shared {
@@ -204,6 +239,8 @@ impl Player {
             state: Mutex::default(),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
+            max_pixel: AtomicU32::new(options.max_pixel),
+            turn: AtomicU8::new(options.turn),
         });
         let worker = shared.clone();
         let thread = thread::Builder::new()
@@ -231,6 +268,16 @@ impl Player {
 
     pub fn pause(&mut self, now: Instant) {
         self.clock = Clock::Paused(self.position(now));
+        self.sharpen(now);
+    }
+
+    /// Decodes a still frame again if it was queued before the size changed.
+    fn sharpen(&mut self, now: Instant) {
+        let max_pixel = self.shared.max_pixel.load(Ordering::Relaxed);
+        let is_old = (self.shown.as_ref()).is_some_and(|shown| shown.max_pixel != max_pixel);
+        if is_old && !self.is_playing() && !self.is_waiting() {
+            self.seek(self.position(now));
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -266,6 +313,19 @@ impl Player {
             true => Clock::Waiting(to),
             false => Clock::Paused(to),
         };
+    }
+
+    /// Makes surfaces of another size or turn from now on, without opening the file
+    /// again. Queued ones keep their size, so for a moment there are both. A player
+    /// that is paused, or pauses at one of those, decodes its frame once more, which
+    /// counts as a seek. So does another
+    /// turn, because the queued frames would lie on their side.
+    pub fn reshape(&mut self, max_pixel: u32, turn: u8, now: Instant) {
+        let size = self.shared.max_pixel.swap(max_pixel, Ordering::Relaxed) != max_pixel;
+        let turned = self.shared.turn.swap(turn, Ordering::Relaxed) != turn;
+        if turned || size && !self.is_playing() {
+            self.seek(self.position(now));
+        }
     }
 
     /// Whether the frame that is shown is not from the last seek yet.
@@ -316,7 +376,9 @@ impl Player {
         drop(state);
         self.shared.wake.notify_one();
         // Replacing the frame releases the one before outside the lock.
-        Some(self.shown.insert(next))
+        self.shown = Some(next);
+        self.sharpen(now);
+        self.shown.as_ref()
     }
 
     pub fn shown(&self) -> Option<&Picture> {
@@ -369,13 +431,15 @@ impl Drop for Player {
     }
 }
 
-fn run(shared: &Shared, path: &std::path::Path, options: Options) {
+fn run(shared: &Shared, path: &Path, options: Options) {
     // SAFETY: changes only the priority of this thread, to that of work that the
     // user waits for.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
-    let result = autoreleasepool(|_| decode(shared, path, options));
+    // A panic would otherwise leave the presenter waiting for ever.
+    let work = AssertUnwindSafe(|| autoreleasepool(|_| decode(shared, path, options)));
+    let result = catch_unwind(work).unwrap_or(Err(MediaError::Corrupt));
     if let Err(error) = result
         && error != MediaError::Cancelled
     {
@@ -385,7 +449,7 @@ fn run(shared: &Shared, path: &std::path::Path, options: Options) {
     }
 }
 
-fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(), MediaError> {
+fn decode(shared: &Shared, path: &Path, options: Options) -> Result<(), MediaError> {
     let (mut source, probe) = reading(path, &false.into(), |fingerprint| {
         let source = Source::open(path, &|| shared.is_closed())?;
         let probe = source.probe(fingerprint);
@@ -406,8 +470,8 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
         Some(format) => Some(Finisher::new(
             &probe,
             source.crop,
-            options.max_pixel,
             format,
+            (options.max_pixel, options.turn),
         )?),
     };
     {
@@ -417,6 +481,9 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
     }
     let mut run = Run {
         shared,
+        path,
+        fingerprint: probe.fingerprint,
+        looked: Instant::now(),
         source: &mut source,
         decoder,
         finisher,
@@ -424,7 +491,13 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
         target_ns: 0,
     };
     loop {
-        let result = run.generation();
+        let mut result = run.generation();
+        // A file that is being replaced looks damaged.
+        if result.is_err_and(|error| error != MediaError::Cancelled)
+            && let Err(changed) = run.look()
+        {
+            result = Err(changed);
+        }
         let mut state = shared.lock();
         if state.generation == run.generation && result != Err(MediaError::Cancelled) {
             state.failure = result.err();
@@ -447,6 +520,10 @@ fn decode(shared: &Shared, path: &std::path::Path, options: Options) -> Result<(
 /// The decoding thread at work on one generation after the other.
 struct Run<'a> {
     shared: &'a Shared,
+    path: &'a Path,
+    /// Of the file that was opened, and when it was last compared.
+    fingerprint: Fingerprint,
+    looked: Instant,
     source: &'a mut Source,
     decoder: Decoder,
     finisher: Option<Finisher>,
@@ -457,6 +534,7 @@ struct Run<'a> {
 impl Run<'_> {
     /// Decodes from the target to the end, or until it is outdated.
     fn generation(&mut self) -> Result<(), MediaError> {
+        self.look()?;
         // The frame that is shown at the target can start before the video does. A
         // target beyond the end means the last frame.
         let last = self.source.end_ns.map_or(i64::MAX, |end| end - 1);
@@ -469,6 +547,15 @@ impl Run<'_> {
         match queued {
             true => result,
             false => result.and(Err(MediaError::Corrupt)),
+        }
+    }
+
+    /// Whether the path still leads to the file that was opened, unchanged.
+    fn look(&mut self) -> Result<(), MediaError> {
+        self.looked = Instant::now();
+        match media::fingerprint(self.path)? == self.fingerprint {
+            true => Ok(()),
+            false => Err(MediaError::ChangedWhileReading),
         }
     }
 
@@ -517,6 +604,9 @@ impl Run<'_> {
                         read_all = true;
                     }
                 }
+            }
+            if self.looked.elapsed() >= LOOK {
+                self.look()?;
             }
             let sample = ahead.pop_front();
             let done = sample.is_none();
@@ -585,7 +675,7 @@ impl Run<'_> {
     }
 
     /// Prepares a frame and queues it, as soon as there is room.
-    fn show(&self, frame: Frame) -> Result<(), MediaError> {
+    fn show(&mut self, frame: Frame) -> Result<(), MediaError> {
         let shared = self.shared;
         let mut state = shared.lock();
         while state.generation == self.generation && state.queue.len() >= QUEUE {
@@ -595,14 +685,18 @@ impl Run<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         drop(state);
+        let max_pixel = shared.max_pixel.load(Ordering::Relaxed);
+        if let Some(finisher) = &mut self.finisher {
+            finisher.reshape(max_pixel, shared.turn.load(Ordering::Relaxed));
+        }
         let start = Instant::now();
         let surface = match &self.finisher {
             Some(finisher) => {
-                let mut target = finisher.pool.take(SURFACES)?;
+                let mut target = finisher.shape.pool.take(SURFACES)?;
                 while target.is_none() && !shared.outdated(self.generation) {
                     // Nobody tells when the GPU lets go of a surface.
                     thread::sleep(Duration::from_millis(1));
-                    target = finisher.pool.take(SURFACES)?;
+                    target = finisher.shape.pool.take(SURFACES)?;
                 }
                 shared.lock().stats.starved += start.elapsed();
                 let start = Instant::now();
@@ -628,6 +722,7 @@ impl Run<'_> {
                     time: Duration::from_nanos(frame.pts_ns.max(self.source.start_ns).max(0) as u64),
                     generation: self.generation,
                     surface,
+                    max_pixel,
                 });
                 Ok(())
             }
@@ -642,40 +737,83 @@ impl Run<'_> {
 /// Makes a decoded frame into one that GPUI can draw.
 struct Finisher {
     converter: Converter,
+    probe: Probe,
+    format: u32,
+    /// What was asked for, and what came of it.
+    asked: (u32, u8),
+    shape: Shape,
+}
+
+/// Where converted frames of one size and turn go.
+struct Shape {
+    size: (u32, u32),
+    /// Clockwise degrees, with the rotation of the file.
+    rotation: u16,
     pool: Pool,
     /// The frame lies here before it is turned.
     turn: Option<(Turner, CFRetained<CVPixelBuffer>)>,
+}
+
+impl Shape {
+    fn new(probe: &Probe, format: u32, (max_pixel, turn): (u32, u8)) -> Result<Self, MediaError> {
+        let (size, rotation) = Self::of(probe, max_pixel, turn);
+        let pool = Pool::new(size.0, size.1, format)?;
+        let turn = match rotation {
+            0 => None,
+            _ => {
+                let (width, height) = turned(size, rotation);
+                let scratch = convert::buffer(width, height, format)?;
+                Some((Turner::new(rotation)?, scratch))
+            }
+        };
+        Ok(Self {
+            size,
+            rotation,
+            pool,
+            turn,
+        })
+    }
+
+    /// Size and rotation after all turns.
+    fn of(probe: &Probe, max_pixel: u32, turn: u8) -> ((u32, u32), u16) {
+        let extra = u16::from(turn % 4) * 90;
+        let (width, height) = turned(fit(probe.width, probe.height, max_pixel), extra);
+        // Two by two pixels share their color.
+        let size = (width.next_multiple_of(2), height.next_multiple_of(2));
+        (size, (probe.rotation + extra) % 360)
+    }
 }
 
 impl Finisher {
     fn new(
         probe: &Probe,
         crop: Option<Crop>,
-        max_pixel: u32,
         format: u32,
+        asked: (u32, u8),
     ) -> Result<Self, MediaError> {
-        let (width, height) = fit(probe.width, probe.height, max_pixel);
-        // Two by two pixels share their color.
-        let even = |side: u32| side.next_multiple_of(2);
-        let (width, height) = (even(width), even(height));
-        let turn = match probe.rotation {
-            0 => None,
-            rotation => {
-                let (width, height) = turned((width, height), rotation);
-                let scratch = Pool::new(width, height, format)?.take(1)?;
-                let scratch = scratch.ok_or(MediaError::TooLarge)?;
-                Some((Turner::new(rotation)?, scratch))
-            }
-        };
         Ok(Self {
             converter: Converter::new(probe.color, crop)?,
-            pool: Pool::new(width, height, format)?,
-            turn,
+            probe: *probe,
+            format,
+            asked,
+            shape: Shape::new(probe, format, asked)?,
         })
     }
 
+    /// Goes on with surfaces of another size or turn. Where that fails, those of
+    /// before are still good.
+    fn reshape(&mut self, max_pixel: u32, turn: u8) {
+        let asked = (max_pixel, turn);
+        if std::mem::replace(&mut self.asked, asked) != asked
+            && Shape::of(&self.probe, max_pixel, turn) != (self.shape.size, self.shape.rotation)
+            && let Ok(shape) = Shape::new(&self.probe, self.format, asked)
+        {
+            self.shape = shape;
+        }
+    }
+
     fn run(&self, frame: &CVPixelBuffer, target: &CVPixelBuffer) -> Result<(), MediaError> {
-        match &self.turn {
+        match &self.shape.turn {
             None => self.converter.run(frame, target),
             Some((turner, scratch)) => {
                 self.converter.run(frame, scratch)?;
