@@ -181,7 +181,7 @@ fn a_seek_in_a_turned_file_shows_the_frame_of_its_time() {
 }
 
 #[test]
-fn a_larger_size_needs_no_new_player() {
+fn another_size_or_turn_needs_no_new_player() {
     let mut player = open(&fixture("count-h264-1080p30.mp4"), 320);
     let start = Instant::now();
     first(&mut player, start);
@@ -189,17 +189,17 @@ fn a_larger_size_needs_no_new_player() {
     assert_eq!(first(&mut player, start).size(), (320, 180));
 
     // Paused, the same frame comes again.
-    player.resize(960);
+    player.reshape(960, 0, start);
     let picture = first(&mut player, start);
     assert_eq!((picture.size(), number(&picture)), ((960, 540), 30));
     assert_eq!(player.position(start), 1_010 * MS);
-    player.resize(960);
+    player.reshape(960, 0, start);
     assert!(!player.is_waiting(), "nothing has changed");
 
     // Playing, it goes on without a gap.
     player.play(start);
     settle(&player);
-    player.resize(480);
+    player.reshape(480, 0, start);
     let (mut now, mut next, mut sizes) = (start, 31, vec![(960, 540)]);
     while next < 60 {
         settle(&player);
@@ -212,6 +212,10 @@ fn a_larger_size_needs_no_new_player() {
     }
     sizes.dedup();
     assert_eq!(sizes, [(960, 540), (480, 270)]);
+
+    player.reshape(480, 1, now);
+    assert!(player.is_waiting(), "no frame may lie on its side");
+    assert_eq!(first(&mut player, now).size(), (270, 480));
 }
 
 #[test]

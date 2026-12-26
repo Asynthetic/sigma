@@ -37,10 +37,11 @@
 
 use std::{
     collections::VecDeque,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -189,8 +190,9 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     generation: AtomicU64,
-    /// [`Options::max_pixel`], which can change.
+    /// [`Options::max_pixel`] and [`Options::turn`], which can change.
     max_pixel: AtomicU32,
+    turn: AtomicU8,
 }
 
 impl Shared {
@@ -236,6 +238,7 @@ impl Player {
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
             max_pixel: AtomicU32::new(options.max_pixel),
+            turn: AtomicU8::new(options.turn),
         });
         let worker = shared.clone();
         let thread = thread::Builder::new()
@@ -300,15 +303,15 @@ impl Player {
         };
     }
 
-    /// Makes surfaces of another size from now on, without opening the file again.
-    /// Those that are queued keep theirs, so for a moment there are both. A paused
-    /// player decodes its frame once more, which counts as a seek.
-    pub fn resize(&mut self, max_pixel: u32) {
-        let before = self.shared.max_pixel.swap(max_pixel, Ordering::Relaxed);
-        if let Clock::Paused(at) = self.clock
-            && before != max_pixel
-        {
-            self.seek(at);
+    /// Makes surfaces of another size or turn from now on, without opening the file
+    /// again. Queued ones keep their size, so for a moment there are both. A paused
+    /// player decodes its frame once more, which counts as a seek. So does another
+    /// turn, because the queued frames would lie on their side.
+    pub fn reshape(&mut self, max_pixel: u32, turn: u8, now: Instant) {
+        let size = self.shared.max_pixel.swap(max_pixel, Ordering::Relaxed) != max_pixel;
+        let turned = self.shared.turn.swap(turn, Ordering::Relaxed) != turn;
+        if turned || size && !self.is_playing() {
+            self.seek(self.position(now));
         }
     }
 
@@ -419,7 +422,9 @@ fn run(shared: &Shared, path: &Path, options: Options) {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
-    let result = autoreleasepool(|_| decode(shared, path, options));
+    // A panic would otherwise leave the presenter waiting for ever.
+    let work = AssertUnwindSafe(|| autoreleasepool(|_| decode(shared, path, options)));
+    let result = catch_unwind(work).unwrap_or(Err(MediaError::Corrupt));
     if let Err(error) = result
         && error != MediaError::Cancelled
     {
@@ -450,9 +455,8 @@ fn decode(shared: &Shared, path: &Path, options: Options) -> Result<(), MediaErr
         Some(format) => Some(Finisher::new(
             &probe,
             source.crop,
-            options.max_pixel,
             format,
-            options.turn,
+            (options.max_pixel, options.turn),
         )?),
     };
     {
@@ -661,16 +665,19 @@ impl Run<'_> {
         }
         drop(state);
         if let Some(finisher) = &mut self.finisher {
-            finisher.resize(shared.max_pixel.load(Ordering::Relaxed));
+            finisher.reshape(
+                shared.max_pixel.load(Ordering::Relaxed),
+                shared.turn.load(Ordering::Relaxed),
+            );
         }
         let start = Instant::now();
         let surface = match &self.finisher {
             Some(finisher) => {
-                let mut target = finisher.pool.take(SURFACES)?;
+                let mut target = finisher.shape.pool.take(SURFACES)?;
                 while target.is_none() && !shared.outdated(self.generation) {
                     // Nobody tells when the GPU lets go of a surface.
                     thread::sleep(Duration::from_millis(1));
-                    target = finisher.pool.take(SURFACES)?;
+                    target = finisher.shape.pool.take(SURFACES)?;
                 }
                 shared.lock().stats.starved += start.elapsed();
                 let start = Instant::now();
@@ -712,85 +719,86 @@ struct Finisher {
     converter: Converter,
     probe: Probe,
     format: u32,
-    /// Degrees on top of the rotation of the file.
-    extra: u16,
-    max_pixel: u32,
+    /// What was asked for, and what came of it.
+    asked: (u32, u8),
+    shape: Shape,
+}
+
+/// Where converted frames of one size and turn go.
+struct Shape {
     size: (u32, u32),
+    /// Clockwise degrees, with the rotation of the file.
+    rotation: u16,
     pool: Pool,
     /// The frame lies here before it is turned.
     turn: Option<(Turner, CFRetained<CVPixelBuffer>)>,
+}
+
+impl Shape {
+    fn new(probe: &Probe, format: u32, (max_pixel, turn): (u32, u8)) -> Result<Self, MediaError> {
+        let (size, rotation) = Self::of(probe, max_pixel, turn);
+        let pool = Pool::new(size.0, size.1, format)?;
+        let turn = match rotation {
+            0 => None,
+            _ => {
+                let (width, height) = turned(size, rotation);
+                let scratch = convert::buffer(width, height, format)?;
+                Some((Turner::new(rotation)?, scratch))
+            }
+        };
+        Ok(Self {
+            size,
+            rotation,
+            pool,
+            turn,
+        })
+    }
+
+    /// Size and rotation after all turns.
+    fn of(probe: &Probe, max_pixel: u32, turn: u8) -> ((u32, u32), u16) {
+        let extra = u16::from(turn % 4) * 90;
+        let (width, height) = turned(fit(probe.width, probe.height, max_pixel), extra);
+        // Two by two pixels share their color.
+        let size = (width.next_multiple_of(2), height.next_multiple_of(2));
+        (size, (probe.rotation + extra) % 360)
+    }
 }
 
 impl Finisher {
     fn new(
         probe: &Probe,
         crop: Option<Crop>,
-        max_pixel: u32,
         format: u32,
-        turn: u8,
+        asked: (u32, u8),
     ) -> Result<Self, MediaError> {
-        let extra = u16::from(turn % 4) * 90;
-        let size = target(probe, max_pixel, extra);
         Ok(Self {
             converter: Converter::new(probe.color, crop)?,
             probe: *probe,
             format,
-            extra,
-            max_pixel,
-            size,
-            pool: Pool::new(size.0, size.1, format)?,
-            turn: turner(probe.rotation + extra, size, format)?,
+            asked,
+            shape: Shape::new(probe, format, asked)?,
         })
     }
 
-    /// Goes on with surfaces of another size. Where that fails, the old ones are
-    /// still good.
-    fn resize(&mut self, max_pixel: u32) {
-        if std::mem::replace(&mut self.max_pixel, max_pixel) == max_pixel {
-            return;
-        }
-        let size = target(&self.probe, max_pixel, self.extra);
-        if size == self.size {
-            return;
-        }
-        let rotation = self.probe.rotation + self.extra;
-        if let Ok(pool) = Pool::new(size.0, size.1, self.format)
-            && let Ok(turn) = turner(rotation, size, self.format)
+    /// Goes on with surfaces of another size or turn. Where that fails, those of
+    /// before are still good.
+    fn reshape(&mut self, max_pixel: u32, turn: u8) {
+        let asked = (max_pixel, turn);
+        if std::mem::replace(&mut self.asked, asked) != asked
+            && Shape::of(&self.probe, max_pixel, turn) != (self.shape.size, self.shape.rotation)
+            && let Ok(shape) = Shape::new(&self.probe, self.format, asked)
         {
-            (self.size, self.pool, self.turn) = (size, pool, turn);
+            self.shape = shape;
         }
     }
 
     fn run(&self, frame: &CVPixelBuffer, target: &CVPixelBuffer) -> Result<(), MediaError> {
-        match &self.turn {
+        match &self.shape.turn {
             None => self.converter.run(frame, target),
             Some((turner, scratch)) => {
                 self.converter.run(frame, scratch)?;
                 turner.run(scratch, target)
             }
-        }
-    }
-}
-
-/// The size of a surface, after all turns.
-fn target(probe: &Probe, max_pixel: u32, extra: u16) -> (u32, u32) {
-    let (width, height) = turned(fit(probe.width, probe.height, max_pixel), extra);
-    // Two by two pixels share their color.
-    (width.next_multiple_of(2), height.next_multiple_of(2))
-}
-
-/// Turns by `rotation` degrees into surfaces of this size, if that is not nothing.
-fn turner(
-    rotation: u16,
-    (width, height): (u32, u32),
-    format: u32,
-) -> Result<Option<(Turner, CFRetained<CVPixelBuffer>)>, MediaError> {
-    match rotation % 360 {
-        0 => Ok(None),
-        rotation => {
-            let (width, height) = turned((width, height), rotation);
-            let scratch = convert::buffer(width, height, format)?;
-            Ok(Some((Turner::new(rotation)?, scratch)))
         }
     }
 }
