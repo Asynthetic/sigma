@@ -656,3 +656,50 @@ Not covered: sound, playing for longer than 17 seconds, battery, Intel Macs and 
 ### Qualification of both systems (VM-Q2)
 
 See [macOS](VM-Q2-MACOS.md#performance), [Linux](VM-Q2-LINUX.md#performance), and [both side by side](VM-Q2-CROSS-PLATFORM.md#comparable-workloads).
+
+## Campaign III-A
+
+Release builds of `bd53a68` and of the campaign on the same Mac as [VM-Q2](VM-Q2-MACOS.md#machine), on AC power, without builds or agents running. See [the campaign](CAMPAIGN-III-MACOS.md) for what was built.
+
+### Canvas
+
+100,000 objects, 64 images, 240 frames per phase at 120 Hz. Two runs of each build. `Draw` is the work on the main thread in milliseconds.
+
+| Phase | p50 before | p50 after | p99 before | p99 after | Missed before | Missed after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pan at 100% | 1.6, 1.9 | 1.7, 2.0 | 3.3, 4.1 | 3.8, 4.2 | 0, 1 | 1, 2 |
+| Zoom sweep | 2.0, 2.1 | 2.4, 2.5 | 4.7, 5.0 | 4.3, 4.8 | 0, 0 | 0, 2 |
+| Pan with 11,088 objects drawn | 2.3, 2.8 | 2.6, 2.7 | 4.6, 4.7 | 4.2, 4.3 | 0, 1 | 0, 0 |
+| Pan with everything in view | 2.8, 3.1 | 2.7, 3.0 | 4.0, 4.0 | 3.7, 3.8 | 0, 1 | 0, 0 |
+| Rectangle selection | 2.7, 2.8 | 2.7, 2.8 | 4.1, 4.3 | 3.6, 4.7 | 0, 0 | 0, 3 |
+| Move everything | 2.7, 2.8 | 2.9, 2.9 | 3.2, 4.3 | 3.2, 3.3 | 0, 1 | 0, 3 |
+
+With 1,000 objects, both builds took 0.4 to 1.9 ms at p50 and missed at most three frames of a phase. Two runs were left out, one with each number of objects: another app was in front, and GPUI draws 30 frames per second then.
+
+**Expected of later changes:** p99 below 6 ms in every phase, and at most three missed frames of 240 while the window is active.
+
+### Editing
+
+Median of nine, in a release build of the core.
+
+| | 1,000 objects | 10,000 | 100,000 |
+| --- | ---: | ---: | ---: |
+| Turn | 0.03 ms | 0.2 ms | 1.2 ms |
+| Undo and redo a turn | 0.009 ms | 0.08 ms | 0.5 ms |
+| Lay out copies, and undo | 0.3 ms | 2.3 ms | 21 ms |
+| Show only flagged, or all | below 0.001 ms | 0.01 ms | 0.12 ms |
+| Flag the selection | 0.008 ms | 0.07 ms | 0.7 ms |
+
+```sh
+cargo +1.100.1 test --release --locked --manifest-path native/core/Cargo.toml -- --ignored --nocapture what_
+```
+
+The command covers the first three rows. The last two came from a script that was not kept.
+
+### Information panel
+
+788 real files on two disks: at most 5 ms at p50 for each kind of file, and 56 ms for the slowest one.
+
+STARTMEM
+
+ENDUR2
