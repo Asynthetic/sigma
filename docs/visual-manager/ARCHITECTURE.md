@@ -360,7 +360,7 @@ It is open or closed for the whole window and never blocks the canvas. It reads 
 
 It takes the place of the canvas until **C** or **Escape**, which bring back the canvas with its view and selection. Two photos are shown, and the arrow keys go through the others on the active side. **Tab** changes the side. Zoom and place are linked, as parts of the picture, so two files of different sizes show the same detail. **Shift+L** separates them.
 
-The photo on the active side is what is selected. So flags, turns and the information panel work as always. Previews come from the same scheduler with the same limits, and the canvas asks for none meanwhile. It holds up to 1,000 candidates and compares no videos.
+The photo on the active side is what is selected. So flags, turns and the information panel work as always. **Undo** goes back to the beginning of the comparison and no further, because nobody would see what it does to the canvas. Previews come from the same scheduler with the same limits, and the canvas asks for none meanwhile. It holds up to 1,000 candidates and compares no videos.
 
 ### An older version of the app
 
