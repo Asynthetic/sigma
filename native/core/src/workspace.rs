@@ -571,6 +571,11 @@ impl Workspace {
         }
     }
 
+    /// Where the user looks when everything is shown, which is what a document keeps.
+    pub fn looks_at(&self, canvas: &Canvas) -> (Point, f64) {
+        self.unfiltered.unwrap_or_else(|| canvas.looks_at())
+    }
+
     /// Hides what the filter leaves out.
     fn hide_others(&mut self) {
         let (catalog, records) = (&self.catalog, &self.records);
@@ -668,7 +673,10 @@ impl Workspace {
         for id in ids {
             self.fit(canvas, id);
         }
-        let absent = self.history.absent().filter(|o| o.payload.asset == asset);
+        // As on the canvas, a size that was settled stays. If that is undone later,
+        // `travel` fits the object.
+        let is_open = |placed: &Placed| placed.asset == asset && !placed.settled;
+        let absent = self.history.absent().filter(|o| is_open(&o.payload));
         let absent: Vec<_> = absent.map(|o| (o.id, o.payload.turn)).collect();
         for (id, turn) in absent {
             let aspect = f64::from(width) / f64::from(height);
@@ -730,10 +738,7 @@ impl Workspace {
             };
             let (before, after) = (object.payload.turn, turned(object.payload.turn));
             let rect = object.bounds.turned(before.until(after));
-            // Farther out, it could not be saved.
-            let edges = [rect.origin.x, rect.origin.y, rect.width, rect.height];
-            let fits = edges.iter().all(|v| v.abs() <= document::MAX_LENGTH);
-            if before != after && rect.is_valid() && fits {
+            if before != after && document::fits(rect) {
                 bounds.push((id, object.bounds, rect));
                 turns.push((id, before, after));
             }
@@ -865,22 +870,20 @@ impl Workspace {
 
     /// Places copies of the selected objects beside them and selects those.
     pub fn duplicate(&mut self, canvas: &mut Canvas) -> bool {
-        let selected = canvas.selection().ids().iter();
-        let originals: Vec<_> = selected
-            .filter_map(|&id| self.scene.get(id))
-            .map(|object| (object.bounds, object.payload))
-            .collect();
-        if originals.is_empty() {
-            return false;
-        }
         let offset = Point {
             x: COPY_OFFSET,
             y: COPY_OFFSET,
         };
-        let copies = originals
-            .into_iter()
-            .map(|(bounds, placed)| (bounds.translated(offset), placed));
-        self.add_copies(canvas, copies.collect());
+        let selected = canvas.selection().ids().iter();
+        let copies: Vec<_> = selected
+            .filter_map(|&id| self.scene.get(id))
+            .map(|object| (object.bounds.translated(offset), object.payload))
+            .filter(|&(bounds, _)| document::fits(bounds))
+            .collect();
+        if copies.is_empty() {
+            return false;
+        }
+        self.add_copies(canvas, copies);
         true
     }
 
@@ -890,6 +893,10 @@ impl Workspace {
             .into_iter()
             .map(|(bounds, placed)| {
                 let key = self.new_key();
+                // What a later version has noted about an object is true of its copy.
+                if let Some(extra) = self.record_extra.get(&placed.key).cloned() {
+                    self.record_extra.insert(key, extra);
+                }
                 self.place(bounds, Placed { key, ..placed })
             })
             .collect();
