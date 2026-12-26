@@ -545,13 +545,15 @@ fn a_cancelled_decode_does_not_open_the_file() {
 
 #[test]
 fn extensions_select_supported_files_without_reading_them() {
-    for name in ["a.jpg", "a.JPEG", "b.c.png", "a.tif", "a.HEIC", "a.webp"] {
+    for name in [
+        "a.jpg", "a.JPEG", "b.c.png", "a.tif", "a.HEIC", "a.webp", "a.ARW", "a.dng",
+    ] {
         assert!(supported(Path::new(name)), "{name}");
     }
     let directory = Directory::new();
     let png = encode("public.png", &Source::opaque(48, 32, &corners(48, 32)));
     for name in [
-        "png", ".png", "a.txt", "a.mp4", "a.svg", "a.dng", "a.cr2", "a.nef", "a.arw",
+        "png", ".png", "a.txt", "a.mp4", "a.svg", "a.cr2", "a.nef", "a.raf",
     ] {
         assert!(!supported(Path::new(name)), "{name}");
         assert_eq!(error(&directory.file(name, &png)), MediaError::Unsupported);

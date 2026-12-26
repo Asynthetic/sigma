@@ -1,0 +1,25 @@
+[package]
+name = "visual-manager-media-linux"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/Asynthetic/visual-manager"
+
+[dependencies]
+visual-manager-core = { path = "../core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "=0.25.10", default-features = false }
+libc = "0.2"
+moxcms = "0.8.2"
+png = "0.18.1"
+# Builds libjpeg-turbo from source, which needs CMake and NASM. With
+# TURBOJPEG_SOURCE=pkg-config it links an installed version 3 instead.
+turbojpeg = { version = "1.6.0", default-features = false, features = ["cmake", "pkg-config", "require-simd"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+jpeg-decoder = { version = "0.3.2", default-features = false }
+zune-jpeg = "0.5"
+zune-png = "0.5"

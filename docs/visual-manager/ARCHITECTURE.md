@@ -18,7 +18,7 @@
 
 ## Native workspace
 
-`native/core` has no dependencies and no GPUI types. `native/src` turns its state into pixels and input into calls.
+`native/core` has no GPUI types and depends only on `serde` and `serde_json`. `native/src` turns its state into pixels and input into calls.
 
 | Module | Owns |
 | --- | --- |
@@ -29,15 +29,30 @@
 | `core/src/layout.rs` | The slot each arriving object gets |
 | `core/src/canvas.rs` | Navigation, selection and direct manipulation as one gesture state |
 | `core/src/previews.rs` | Which previews to load, in what order and resolution, and which to keep |
-| `media/src/` | Reading, checking and decoding image files with ImageIO |
+| `core/src/cache.rs` | Previews on disk: format, checks, limits and cleanup |
+| `media/src/` | Reading, checking and decoding image files with ImageIO, and the pictures embedded in HEIC and RAW files |
+| `media-linux/src/` | The same interface for JPEG and PNG on Linux |
+| `matroska/src/` | Reader for MKV files, without any platform |
+| `video/src/` | Reading video files, still frames, and a player that knows nothing about GPUI |
+| `video/playback/` | An experiment that plays videos in a GPUI window. It is not part of the app. |
 | `core/src/density.rs` | What to draw individually and what to merge at a given zoom |
-| `core/src/workspace.rs` | Applying batches to the catalog and scene, and rejecting stale ones |
+| `core/src/workspace.rs` | Applying batches to the catalog and scene, rejecting stale ones, and turning the contents into a document and back |
+| `core/src/history.rs` | Undo and redo, and naming the contents to tell whether they are saved |
+| `core/src/document.rs` | The file format: reading, checking and writing it |
+| `core/src/store.rs` | Reading and atomically replacing workspace files |
+| `core/src/survey.rs` | What became of the files that a saved workspace knows |
+| `core/src/recovery.rs` | Copies of unsaved work for the time after a crash |
+| `core/src/legacy.rs` | Reading canvases of the Tauri app |
 | `src/desktop.rs` | Application start, actions, key bindings, menus and the window |
-| `src/view.rs` | The window's state: folder picker, ingestion timer, previews, toolbar and status |
+| `src/view.rs` | The window's state: ingestion timer, previews, toolbar and status |
+| `src/files.rs` | Opening, saving, leaving and recovering workspaces, and their questions |
 | `src/canvas.rs` | Painting the canvas and routing pointer input to the core |
 | `src/theme.rs` | Colors for light and dark appearance |
-| `src/workload.rs`, `src/browse.rs` | Frame and preview measurements, compiled only with the `workloads` feature |
+| `src/workload.rs`, `src/browse.rs`, `src/reopen.rs` | Frame, preview and reopening measurements, compiled only with the `workloads` feature |
 | `src/loader.rs` | Running preview jobs, limits, and turning pixels into GPUI images |
+| `src/pictures.rs` | Choosing the crate that reads a file |
+| `src/find.rs` | Finding files by name |
+| `src/platform.rs` | What differs between macOS and Linux: folders, shortcuts and panels |
 | `src/trace.rs` | Opt-in main-thread timing for qualification runs |
 
 ```mermaid
@@ -49,7 +64,7 @@ flowchart LR
   workspace --> plan["Frame plan: what is on screen"]
   plan --> viewport["GPUI canvas"]
   plan -->|"demand, every frame"| previews["Preview scheduler"]
-  previews -->|"at most 6 wanted jobs"| media["ImageIO on system threads"]
+  previews -->|"at most 6 wanted jobs"| media["Preview cache, ImageIO and VideoToolbox on system threads"]
   media -->|"size, pixels, fingerprint"| previews
   previews -->|"at most 8 MiB of new textures per frame"| viewport
 ```
@@ -96,7 +111,7 @@ The locator decides identity. A shared file key is reported and never merges ass
 | Non-UTF-8 names | Separate locators even when they display identically. Tested end to end on Linux, since macOS volumes reject such names. |
 | Rename known to the caller | `Catalog::relocate` keeps the asset and refuses a locator that another asset owns |
 
-A scan cannot tell a rename from a hard link, because the old name may still exist. Persistence and watching (VM-04 and later) can supply that evidence. The app does not call `relocate` yet.
+A scan cannot tell a rename from a hard link, because the old name may still exist. Opening a saved workspace supplies that evidence, as [described below](#finding-the-files-again).
 
 ### Workspace integration
 
@@ -182,7 +197,7 @@ First-time images are uploaded inside `paint_image` on the main thread. A thousa
 
 1. Every frame, the view turns the frame plan into demand: each visible image with its size in physical pixels, its distance from the center and whether it is selected. When nothing on screen is missing, the 256 nearest images around the screen are added, unless they are too small to show.
 2. `Previews::want` replaces the previous demand, picks a resolution for each image and cancels jobs that no longer matter.
-3. `Previews::dispatch` hands out jobs while the limits allow. A job reads either the size of an image or its pixels.
+3. `Previews::dispatch` hands out jobs while the limits allow. A job reads stored previews, the size of an image or its pixels. Up to 32 cheap jobs share a thread, because results arrive once per frame. Their number follows the time they take, so slow files get a thread each, and a batch that hangs gives back the rest after 100 ms.
 4. `Previews::complete` checks a result against the open folder and the file's fingerprint, stores it and releases what no longer fits.
 5. `Previews::paint` picks the best preview for each object. The object shows a placeholder with its file type, or the reason for a failure, until there is one.
 
@@ -198,11 +213,11 @@ There is no stored queue. The next jobs are ranked from the current demand, so s
 | 4 | Checking files for changes |
 | 5 | Images around the screen |
 
-Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it. The exception is when a running job has not returned for three seconds, for example because a network volume does not answer. Then whatever fits may pass, so one stuck file does not stop the rest.
+Within each class, reading the cache comes before decoding. Every eighth job goes to whatever has waited longest. A decoder that needs more memory than is free waits for it, and smaller jobs do not overtake it. The exception is when a running job has not returned for three seconds, for example because a network volume does not answer. Then whatever fits may pass, so one stuck file does not stop the rest.
 
 ### Resolution
 
-Previews have a longest side of 64, 128, 256, 512, 1,024, 2,048 or 4,096 pixels. An image gets the smallest tier that covers its size on screen. While a sharper one loads, the previous one stays. Both stay in memory afterwards as long as there is room, so zooming back and forth does not load anything again. Beyond 4,096 pixels an image is magnified. Tiles for deep zoom are not implemented.
+Previews have a longest side of 16, 32, 64, 128, 256, 512, 1,024, 2,048 or 4,096 pixels. An image gets the smallest tier that covers its size on screen. While a sharper one loads, the previous one stays. Both stay in memory afterwards as long as there is room, so zooming back and forth does not load anything again. Pictures appear from 8 physical pixels on, and smaller objects are plain tiles. Beyond 4,096 pixels an image is magnified. Tiles for deep zoom are not implemented.
 
 If everything on screen does not fit into memory, all visible images use a lower tier. Raising it again needs a quarter of the budget to spare, which prevents loading and dropping in turns.
 
@@ -224,7 +239,7 @@ GPUI keeps the pixels of each image in memory after uploading them, so a visible
 
 A preview belongs to the fingerprint of the file it was read from. The media crate compares the fingerprint before and after reading and discards the result if it changed.
 
-- When the window becomes active again, files on screen are checked. A changed file keeps its old preview until the new one is ready.
+- When the window becomes active again, or with **Look for Files Again**, files on screen are checked. A changed file keeps its old preview until the new one is ready.
 - An object whose image changed its proportions keeps its center and its longest side.
 - A result for a closed folder is dropped. A cancelled job's result is kept only if it matches the current fingerprint.
 - Changes are not noticed while the window stays active. That needs filesystem watching (VM-06).
@@ -243,7 +258,11 @@ A panic is caught and becomes a failure of that file. A crash or endless loop in
 
 ### Formats
 
-JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images. RAW files are not read: ImageIO recognizes many of them, but there is no test corpus. Embedded thumbnails are not used, because they can be outdated or cropped.
+JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientation is applied and colors are converted to sRGB, which clips wide-gamut images.
+
+- **HEIC** previews up to 256 pixels come from the embedded thumbnail. It must belong to the main image, lie completely inside the file, and have the same proportions, rotation and color profile. Cropped and transparent images are decoded in full. Otherwise the image is decoded. An editor that changes the picture but keeps the old thumbnail would go unnoticed at these sizes.
+- **RAW** files (ARW and DNG) show the largest embedded JPEG with the proportions of the photo. They are not developed. Such a preview is its own upper limit: 1,616 pixels in the qualified ARW files and 1,024 in the DNG files. A file without one says **no preview**. Other RAW formats, such as RAF, are not read.
+- **Videos** (MP4, MOV, M4V and MKV) show a frame and a ▶ badge. See [Video](#video-vm-05).
 
 ### Decisions
 
@@ -252,12 +271,148 @@ JPEG, PNG, TIFF, HEIC and HEIF, AVIF, GIF (first frame), WebP and BMP. Orientati
 | ImageIO instead of the `image` crate | JPEG is 1.2 to 3.9 times faster and previews up to 512 pixels need far less memory. It also reads HEIC. PNG is up to 1.3 times slower. |
 | Rank from demand instead of a priority queue with generations, as the Tauri app has | Obsolete requests cannot pile up, and there is one place that decides |
 | Six jobs | Eight were faster for a full overview, but leave little for the main thread and other apps |
-| Previews in memory only | A cache on disk needs a location, a size limit and cleanup. It belongs with VM-04. |
 | A separate media crate | The unsafe ImageIO calls stay in one small place that is tested without a window |
+
+### Preview cache
+
+Small previews are stored in `~/Library/Caches/com.asynthetic.visual-manager.native/previews`, or below `XDG_CACHE_HOME` on Linux. Deleting the folder is safe at any time.
+
+- **Contents.** One file per source with its size and previews of 16 to 128 pixels, and one file for each preview of 256 or 512 pixels. Larger ones are not stored.
+- **Validity.** An entry counts only if the file key, size, modification and change time equal those read in this session, and its checksum matches. FAT and exFAT record no change time of their own, so there the first and last 64 KiB of the file are compared as well. `REPRESENTATION` in `loader.rs` has to be raised whenever the same file would give other pixels. A file that changed less than three seconds before it was read is not stored, because a second change could leave the same time.
+- **Limits.** 1 GiB, of which larger previews may use half. The longest unused entries go first. About 16 MiB may wait to be written, and more is dropped.
+- **Safety.** Entries are written to a temporary file and renamed. They are not synced, because a torn entry fails its checksum. Only files with the cache's own names are ever deleted. A cache that cannot be used is not an error.
+- **Free space.** With less than 2 GiB free on its disk, the cache stores nothing and gives entries back, once a minute, until there is enough again. A full disk costs only entries.
+- **Size.** `VISUAL_MANAGER_CACHE_MIB` replaces the 1 GiB, and `0` turns the cache off.
+- **Privacy.** Previews and the full paths of their sources are stored unencrypted, readable only by the user, and outlive a deleted source until they are evicted. **File → Clear Preview Cache**, or `--clear-preview-cache` without a window, removes all of them and nothing else in that folder.
+- A folder of more than about 10,000 to 20,000 files does not fit, and reading all of it pushes out its own entries.
+
+One file per source was faster than one per preview (298 against 1,144 ms to write 5,500). A single pack file saved about 30 ms of reading and would need compaction and locking.
+
+## Video (VM-05)
+
+`native/video` reads MP4 and MOV with AVFoundation, and MKV with the small bounded reader in `native/matroska`, and decodes with VideoToolbox. The reader depends on no platform, so it is tested on Linux, too. ffmpeg is not used: it is not on every machine, and one process per seek is slow.
+
+**In the app**, a video is a picture like any other. It goes through the same scheduler, limits and cache. It is the first keyframe from a tenth into the film on that is not black or blank.
+
+**Playback stays an experiment** in `native/video/playback`. It works without dropped frames, but these questions are open before it can enter the app:
+
+- **Sound** and its clock are missing.
+- **Color.** `paint_surface` in GPUI 0.3.0 assumes 8 bits, full range and BT.601. Every frame is converted to that first, so the path is not free of copies. HDR is shown as SDR. Correct HDR needs a native layer.
+- **Memory.** A 4K player holds 110 to 120 MB outside the preview budget. GPUI also keeps the textures of a closed video until another surface is drawn. The experiment draws one of a single point for that reason.
+- **Inactive windows** draw at most 30 frames per second.
+- **Old color standards.** Videos tagged as PAL or NTSC have slightly different saturated colors in the player than in their still frame, which is right. Small videos without a tag are taken for BT.709 in both, while QuickTime assumes NTSC.
+- **Rare streams.** A stream that reorders more than four frames loses some of them. After the system has invalidated a decoder, for example, the file has to be opened again.
+
+Images are no alternative: they took 23 to 38% of the main thread, against 3% for surfaces.
+
+## Finding and moving around
+
+**Cmd+F** searches the names of all files. Enter and **Shift+Enter** go through the matches, and each is selected and brought into view. The arrow keys select the nearest object in that direction. The field takes typed letters only. It does not support input methods for languages such as Japanese.
+
+## Linux (VM-L01)
+
+The app builds and runs on Linux with the unmodified GPUI 0.3.0. It was [qualified on one NVIDIA GPU with X11](VM-Q2-LINUX.md). It is not a supported platform.
+
+| Part | State |
+| --- | --- |
+| Core, saving, recovery, file identity | Same code. Tests pass. |
+| Images | JPEG and PNG through `native/media-linux`, with color management. HEIC, RAW and the others say **no preview**. |
+| Videos | No frame and no playback. GPUI draws surfaces only on Apple systems. |
+| Folders | `XDG_STATE_HOME` and `XDG_CACHE_HOME`, with the usual defaults |
+| Menus and panels | No menu bar. **Ctrl** replaces **Cmd**. Files and folders are opened with separate commands, because the panel cannot offer both. |
+| Questions | `src/prompt.rs` draws them. The view that GPUI has for this cut long text off, ignored the keyboard, and let a second **Ctrl+Q** end the app without an answer. |
+| File panels | The desktop portal shows them. If it cannot, the app says so, because GPUI reports that like a cancelled panel. |
+| Renderer | Vulkan. GPUI also accepts a software renderer without saying so; [how to tell](NATIVE-SMOKE.md#linux). |
+| Not verified | Wayland, high-density displays, trackpads, input methods, and any GPU but one |
+
+## Workspace documents (VM-04)
+
+A workspace is one JSON file with the extension `.vmanager`, wherever the user saves it. It refers to media and never contains or changes it.
+
+### Format, version 1
+
+| Field | Content |
+| --- | --- |
+| `format`, `version` | `"visual-manager-workspace"` and `1`. A newer version is refused with a reason and never overwritten. |
+| `id`, `next_key`, `next_slot` | Random identity of the document, the next unused key, and the next layout slot for new files |
+| `paths` | `"unix"`. Names the rules that paths follow, so that another system can add its own. |
+| `root` | The folder that is shown: absolute, and relative to the document. `scan` says whether new files in it are added. |
+| `volumes` | Mount points that held the files, as evidence that a disk is absent |
+| `assets` | `id`, `path` (below the root, else absolute), and what identified the file: number, size, modification time. Also its size in pixels once known. A path that is not UTF-8 is `{"bytes": "hex"}`. |
+| `objects` | **Every** object from back to front: `id`, `asset`, `x`, `y`, `width`, `height`, `settled` |
+| `view` | World position in the middle of the window, and zoom |
+| `links` | Files that belong together, such as HEIC with MOV or RAW with JPEG, each member with a role. Reserved: nothing creates them yet, and a name alone never will. |
+
+- **Unknown fields** of the document, assets, objects and links are kept and written back, also those inside `root` and `view`. Their order and the spelling of numbers can change.
+- **Limits:** 256 MiB, a million records, and 512 MiB of memory for unknown fields, which is estimated before anything is kept. Every number, key and reference is checked before anything is shown.
+- **`st_dev` is not stored.** It changes when a disk is connected again.
+- **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know.
+
+### Rules
+
+| Rule | Reason |
+| --- | --- |
+| Keys belong to the document and are never reused | Session IDs depend on the order of discovery |
+| The view is a center and a zoom | It survives another window size |
+| `settled` bounds never change by themselves | Learning the size of an image must not undo a resize |
+| New files go to free slots after the survey, sorted by path | They never cover a restored object, and the result does not depend on the disk |
+| Finding files, learning sizes and moving the view are not edits | They come back by themselves. Anything else would ask to save after every look at a folder. |
+| Removing an object keeps its asset in the document | Otherwise the file would return as new |
+
+### Finding the files again
+
+If the document has moved, its media may have too. The folder relative to the document is compared with the saved one by up to 32 of the files. It is used only on proof: more than half of the files whose size is known have the same size and time there, or the same size, if these are that many different sizes. Cameras use names again, and uncompressed files all have one size, so neither proves anything. Without proof the saved folder stays, its files are missing, and the user can point to them.
+
+Files in the saved folder that share nothing with the saved ones but the name are used, and the status bar counts them as **replaced**. An editor may have written them again, or another disk may be connected in the same place.
+
+The folder is then read as usual. Files that did not turn up are looked at one by one. What was found arrives through the discovery queue, so the window stays usable.
+
+| Result | Condition |
+| --- | --- |
+| Renamed | The old path is gone, and exactly one new file has the same number, size and modification time. No other missing file may match it. |
+| Spelled differently | The volume finds the old name, but the folder lists it in other case or another Unicode form |
+| Missing | The disk that held it is there and says that the file is not |
+| Disk not connected | A recorded or usual mount point (`/Volumes/…`, `/media/…`) is not a mount point now |
+| No permission, unreadable | Any other error, which says nothing about the file |
+
+An object whose file is absent keeps its place and says why. **Locate Missing File…** points it to another file. If other missing files have the same name and size in the same new folder, the app offers them and changes them only on agreement. Previews are read again when a path or file number has changed.
+
+### Saving
+
+1. Check that the target is a workspace, and the version that was opened or saved last.
+2. Write a temporary file beside it, lock it, and sync it.
+3. Lock the target, check it again, rename, and sync the folder. Where there was no file, a hard link gives the new one its name, because that fails if another program has just taken it. Volumes without links reserve the name with an empty file first.
+
+Running apps take turns through that lock: of several saves that know the same version, one succeeds and the others are told that the file has changed. Other programs do not know about the lock.
+
+An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
+
+Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Questions appear one after the other, never over a file panel.
+
+### Recovery
+
+Five seconds after an edit that has no copy yet, the app writes one to `~/Library/Application Support/com.asynthetic.visual-manager.native/Recovery`, never during a gesture. It holds one copy per session, readable only by the user. Saving, undoing or discarding the work removes it. If a copy cannot be written, the status bar says so and the app tries again.
+
+Each running app keeps a lock file open. A second lock lets only one app at a time create or examine these files. A copy whose lock is free belongs to an app that crashed, and is offered at the next start without a path argument, or with **File → Recover Unsaved Work…**. A recovered workspace counts as edited, and only the user can save it over the original. The ten newest copies of the last 30 days are kept.
+
+macOS can end the app without asking, for example at logout. GPUI 0.3 cannot delay that, so the app writes a copy and offers it at the next start.
+
+### Undo
+
+A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplicating and removing can be undone, up to 1,000 steps or 64 MiB. Pointing an asset to another file cannot. Each step has a name, so undoing back to the saved contents clears the edited marker.
+
+### Known limits
+
+- Another disk that is mounted under the same name makes its files look missing.
+- A program other than this app that writes an existing workspace in the instant between the last check and the rename loses its version.
+- On a volume without hard links, a crash in the instant after the name was reserved leaves an empty file.
+- The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
+- Two windows of the app can open one workspace. The second to save is told that the file has changed.
+- The build is not an app bundle, so the Finder cannot open `.vmanager` files with it.
 
 ## GPUI selection and open questions
 
-The evaluated dependencies are the standalone, Apache-2.0 GPUI 0.3.0 and its macOS backend, with a committed lockfile. The [upstream repository](https://github.com/zed-industries/gpui) documents Metal on Apple, DirectX 11 on Windows, and wgpu-backed Linux/FreeBSD paths. This slice directly selects the macOS backend. The umbrella platform package's Linux accessibility dependency could not resolve against the local offline cache. Validate Linux and Windows separately when they are in scope. The legacy Rust pin remains 1.96.1. GPUI's macro build used unstable `trim_prefix` on that pin and compiled with stable Rust 1.100.1. Runtime Metal shader compilation uses the backend's published `runtime_shaders` feature. The `font-kit` feature is also required: without it the backend selects a no-op text system and draws no text. VM-00 omitted it, so its labels and footer were never visible.
+The evaluated dependencies are the standalone, Apache-2.0 GPUI 0.3.0 and its macOS backend, with a committed lockfile. The [upstream repository](https://github.com/zed-industries/gpui) documents Metal on Apple, DirectX 11 on Windows, and wgpu-backed Linux/FreeBSD paths. This slice directly selects the macOS backend. The umbrella platform package's Linux accessibility dependency could not resolve against the local offline cache. Linux has since been [built and started](#linux-vm-l01). Windows is untested. The legacy Rust pin remains 1.96.1. GPUI's macro build used unstable `trim_prefix` on that pin and compiled with stable Rust 1.100.1. Runtime Metal shader compilation uses the backend's published `runtime_shaders` feature. The `font-kit` feature is also required: without it the backend selects a no-op text system and draws no text. VM-00 omitted it, so its labels and footer were never visible.
 
 GPUI provides native event dispatch, window lifecycle, drawing and retained elements, text shaping, background tasks, application state updates, and AccessKit hooks. Keyboard navigation, drop targets, roles/announcements, focus, VoiceOver, and release signing remain qualification tasks. Upstream also provides custom drawing, input, drag/drop and image examples.
 

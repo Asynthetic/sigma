@@ -16,11 +16,12 @@ pub fn is_complete(format: Format, bytes: &[u8]) -> bool {
         Format::Heic | Format::Avif => iso_media(bytes),
         Format::WebP => number(bytes, 4, 4, false).is_some_and(|size| fits(bytes, 8, size)),
         Format::Bmp => number(bytes, 2, 4, false).is_some_and(|size| fits(bytes, 0, size)),
-        Format::Gif => true,
+        // Its embedded JPEG is checked instead.
+        Format::Gif | Format::Raw => true,
     }
 }
 
-fn number(bytes: &[u8], at: usize, size: usize, big_endian: bool) -> Option<u64> {
+pub fn number(bytes: &[u8], at: usize, size: usize, big_endian: bool) -> Option<u64> {
     let bytes = bytes.get(at..at.checked_add(size)?)?;
     let join = |value, byte: &u8| value << 8 | u64::from(*byte);
     Some(match big_endian {

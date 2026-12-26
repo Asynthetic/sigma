@@ -3,31 +3,39 @@
 use std::{
     collections::HashSet,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
     AnyElement, Context, FocusHandle, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
-    PathPromptOptions, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 use visual_manager_core::{
-    canvas::{Canvas, Hint},
+    cache::Cache,
+    canvas::{Canvas, Hint, Side},
     density::Plan,
     discovery::{self, Discovery, Poll, Progress, QUEUE_BATCHES, ScanEnd},
     geometry::{Point, Rect},
     identity::{AssetId, Locator},
     previews::{Demand, Failure, JobId, Outcome, Previews},
     scene::ObjectId,
-    workspace::{Ingestion, Workspace},
+    survey::{Absence, Known},
+    workspace::{Ingestion, Presence, Workspace},
 };
 
 use crate::{
     canvas::{FrameCost, canvas},
     desktop::{
-        ActualSize, Cancel, CloseWindow, FitAll, FitSelection, OpenFolder, SelectAll,
-        ToggleDiagnostics, ZoomIn, ZoomOut,
+        ActualSize, Cancel, CheckFiles, ClearCache, CloseWindow, Duplicate, FitAll, FitSelection,
+        LocateFile, New, Open, OpenFile, Quit, RecoverWork, Redo, Remove, Reveal, Save, SaveAs,
+        SelectAll, SelectDown, SelectLeft, SelectRight, SelectUp, ToggleDiagnostics, Undo, ZoomIn,
+        ZoomOut, describe_cleared,
     },
-    loader::{self, Image, LIMITS},
+    files::{self, Files, Ready},
+    find::Find,
+    loader::{self, Batch, Image, LIMITS},
+    platform::{OPEN_SHORTCUT, UNANSWERED},
     theme::Theme,
     trace::Trace,
 };
@@ -41,8 +49,9 @@ const DISCOVERY_LIMITS: discovery::Limits = discovery::Limits {
 const INGEST_INTERVAL: Duration = Duration::from_millis(16);
 /// How long a folder may take to answer before the window says what may be wrong.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// Smaller objects are drawn as plain tiles.
-const MIN_PREVIEW_PIXELS: f64 = 16.0;
+/// Objects with a longest side of fewer physical pixels are drawn as plain tiles.
+/// At 2x scale these are the smallest that are drawn one by one.
+const MIN_PREVIEW_PIXELS: f64 = 8.0;
 /// Files around the screen that are read ahead at a time. None are when even
 /// more are on screen.
 const MAX_READ_AHEAD: usize = 256;
@@ -64,29 +73,45 @@ pub struct WorkspaceView {
     pub cost: FrameCost,
     show_diagnostics: bool,
     discovery: Discovery,
-    folder_name: String,
+    /// Of the workspace: its file, or the folder that it shows.
+    pub name: String,
+    pub files: Files,
+    /// The bar for finding files, while it is open.
+    pub finding: Option<Find>,
     /// When the open folder was asked for its first entry, until it has answered.
     asked: Option<Instant>,
     /// The folder has not answered for longer than [`PATIENCE`].
     unanswered: bool,
-    /// A problem outside discovery itself, shown until the next folder opens.
-    notice: Option<String>,
+    /// A problem outside discovery itself, shown until the next one opens.
+    pub notice: Option<String>,
+    /// What clearing the cache did, until something else is opened.
+    cleared: Option<String>,
     /// Files in the open folder that may have a preview, by their extension.
     images: HashSet<AssetId>,
     pub previews: Previews<Image>,
+    /// Previews on disk, shared with the jobs that read and write them.
+    pub cache: Arc<Cache>,
     trace: Option<Trace>,
     pub focus: FocusHandle,
     _ingesting: Option<Task<()>>,
     /// Looks for more previews to load when none has returned for a while.
     retry: Option<Task<()>>,
-    picker: Option<Task<()>>,
+    /// Running batches of several jobs.
+    batches: Vec<Arc<Batch>>,
+    /// Waits to take back what a slow batch has not begun.
+    overdue: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
 }
 
 impl WorkspaceView {
-    pub fn new(directory: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            // Closes the window itself once unsaved work is dealt with.
+            weak.update(cx, |view, cx| view.close(window, cx)).is_err()
+        });
         let mut view = Self {
             workspace: Workspace::default(),
             canvas: Canvas::default(),
@@ -97,19 +122,25 @@ impl WorkspaceView {
             cost: FrameCost::default(),
             show_diagnostics: false,
             discovery: Discovery::default(),
-            folder_name: String::new(),
+            name: String::new(),
+            files: Files::default(),
+            finding: None,
             asked: None,
             unanswered: false,
             notice: None,
+            cleared: None,
             images: HashSet::new(),
             previews: Previews::new(LIMITS),
+            cache: Arc::new(loader::cache()),
             trace: None,
             focus,
             _ingesting: None,
             retry: None,
-            picker: None,
+            batches: Vec::new(),
+            overdue: None,
             _subscriptions: [
-                cx.on_app_quit(|view, _| {
+                cx.on_app_quit(|view, cx| {
+                    view.quit(cx);
                     view.stop();
                     std::future::ready(())
                 }),
@@ -129,10 +160,20 @@ impl WorkspaceView {
                 cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             ],
         };
-        if let Some(directory) = directory {
-            view.open(directory, cx);
+        view.arrived(None);
+        match path {
+            Some(path) if files::names_file(&path) => view.open_path(path, window, cx),
+            Some(directory) => view.open(directory, cx),
+            None => {}
         }
         view
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let close = |_: &mut Self, window: &mut Window, _: &mut Context<Self>| {
+            window.remove_window();
+        };
+        self.leave(Box::new(close), window, cx);
     }
 
     /// Cancels background work. Nothing here waits for it to finish.
@@ -141,37 +182,94 @@ impl WorkspaceView {
         self.images.clear();
         self.previews.clear();
         self.retry = None;
+        self.overdue = None;
     }
 
-    /// Replaces the workspace contents with those of another folder.
-    pub fn open(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
+    /// Prepares for other contents.
+    fn turn_over(&mut self, name: String) {
         self.stop();
         self.canvas.reset();
         self.pressed = None;
         self.hint = Hint::Background;
-        self.folder_name = Locator::new(directory.clone()).display_name().into_owned();
+        self.name = name;
+        if let Some(find) = &mut self.finding {
+            find.reset();
+        }
         self.notice = None;
-        self.asked = Some(Instant::now());
-        self.unanswered = false;
+        self.cleared = None;
         self.trace = Trace::from_env();
-        match self.discovery.start(directory, DISCOVERY_LIMITS) {
+    }
+
+    /// Replaces the contents with those of a folder. Whoever calls this has
+    /// dealt with unsaved work.
+    pub fn open(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
+        // A saved workspace has to find it from anywhere.
+        let directory = std::path::absolute(&directory).unwrap_or(directory);
+        let locator = Locator::new(directory.clone());
+        self.turn_over(locator.display_name().into_owned());
+        match self.discovery.start(directory.clone(), DISCOVERY_LIMITS) {
             Ok(generation) => {
-                self.workspace.begin(generation);
-                self._ingesting = Some(cx.spawn(async move |view, cx| {
-                    loop {
-                        cx.background_executor().timer(INGEST_INTERVAL).await;
-                        if !matches!(view.update(cx, Self::ingest), Ok(true)) {
-                            break;
-                        }
-                    }
-                }));
+                self.workspace.begin(generation, directory);
+                self.listen(cx);
             }
             Err(error) => {
                 self.workspace.close();
                 self.notice = Some(format!("Could not start reading: {error}"));
             }
         }
+        self.arrived(None);
         cx.notify();
+    }
+
+    /// Like [`WorkspaceView::open`], but with no contents.
+    pub fn empty(&mut self, cx: &mut Context<Self>) {
+        self.turn_over(String::new());
+        self.workspace.close();
+        self.arrived(None);
+        cx.notify();
+    }
+
+    /// Like [`WorkspaceView::open`], but for a workspace that was saved.
+    pub fn restore(&mut self, ready: Ready, cx: &mut Context<Self>) {
+        self.turn_over(ready.name);
+        let before = std::mem::replace(&mut self.workspace, ready.workspace);
+        // Freeing a large one takes longer than a frame.
+        let free = cx.background_executor().spawn(async move { drop(before) });
+        free.detach();
+        self.images = ready.images;
+        self.survey(ready.known, cx);
+        cx.notify();
+    }
+
+    /// Finds out what has become of the files, and which ones are new.
+    fn survey(&mut self, known: Vec<Known>, cx: &mut Context<Self>) {
+        let root = self.workspace.root().filter(|root| root.scan);
+        let root = root.map(|root| root.path.clone());
+        let volumes = self.workspace.volumes().to_vec();
+        let survey = self
+            .discovery
+            .survey(root, DISCOVERY_LIMITS, known, volumes);
+        match survey {
+            Ok(generation) => {
+                self.workspace.resume(generation);
+                self.listen(cx);
+            }
+            Err(error) => self.notice = Some(format!("Could not look for the files: {error}")),
+        }
+    }
+
+    /// Collects what discovery finds, until it has ended.
+    fn listen(&mut self, cx: &mut Context<Self>) {
+        self.asked = Some(Instant::now());
+        self.unanswered = false;
+        self._ingesting = Some(cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor().timer(INGEST_INTERVAL).await;
+                if !matches!(view.update(cx, Self::ingest), Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Applies what has been discovered since the last call and returns whether
@@ -184,8 +282,11 @@ impl WorkspaceView {
         for _ in 0..QUEUE_BATCHES {
             match self.discovery.poll() {
                 Poll::Batch(batch) => {
-                    if let Some(added) = self.workspace.apply(batch) {
-                        self.collect_images(added);
+                    if let Some(applied) = self.workspace.apply(batch) {
+                        self.collect_images(applied.added);
+                        if !applied.changed.is_empty() {
+                            self.recheck(applied.changed);
+                        }
                         cx.notify();
                     }
                 }
@@ -221,13 +322,29 @@ impl WorkspaceView {
         }
     }
 
-    fn collect_images(&mut self, added: Vec<AssetId>) {
+    fn collect_images(&mut self, added: impl IntoIterator<Item = AssetId>) {
         let catalog = self.workspace.catalog();
         let image = |&id: &AssetId| {
             let asset = catalog.get(id);
-            asset.is_some_and(|asset| visual_manager_media::supported(asset.locator.as_path()))
+            asset.is_some_and(|asset| files::has_pictures(&asset.locator))
         };
         self.images.extend(added.into_iter().filter(image));
+    }
+
+    /// These assets have another file now, or the same one somewhere else.
+    pub fn recheck(&mut self, changed: impl IntoIterator<Item = AssetId>) {
+        let changed: Vec<_> = changed.into_iter().collect();
+        for asset in &changed {
+            self.images.remove(asset);
+        }
+        self.collect_images(changed);
+        self.previews.recheck();
+    }
+
+    /// Whether an asset may have a preview.
+    fn has_picture(&self, asset: AssetId) -> bool {
+        self.images.contains(&asset)
+            && !matches!(self.workspace.presence(asset), Some(Presence::Absent(_)))
     }
 
     /// Asks for previews of what a frame shows, then for what lies around it.
@@ -243,11 +360,10 @@ impl WorkspaceView {
             selected,
             visible,
         };
-        let images = &self.images;
         let shown = plan.drawn.iter().filter_map(|drawn| {
-            let asset = scene.get(drawn.id)?.payload;
+            let asset = scene.get(drawn.id)?.payload.asset;
             let demand = demand(asset, drawn.bounds, drawn.selected, true);
-            (images.contains(&asset) && demand.pixels >= MIN_PREVIEW_PIXELS).then_some(demand)
+            (self.has_picture(asset) && demand.pixels >= MIN_PREVIEW_PIXELS).then_some(demand)
         });
         // Files change what is around while they arrive, and reading them ahead
         // would compete with finding them.
@@ -269,8 +385,8 @@ impl WorkspaceView {
             let on_screen = Rect::new(0.0, 0.0, viewport.width, viewport.height);
             let mut nearby: Vec<_> = scene
                 .visible(area)
-                .filter(|object| images.contains(&object.payload))
-                .map(|object| (object.payload, camera.project(object.bounds)))
+                .filter(|object| self.has_picture(object.payload.asset))
+                .map(|object| (object.payload.asset, camera.project(object.bounds)))
                 .filter(|(_, bounds)| !bounds.intersects(on_screen))
                 .map(|(asset, bounds)| demand(asset, bounds, false, false))
                 .filter(|demand| demand.pixels >= MIN_PREVIEW_PIXELS)
@@ -282,29 +398,63 @@ impl WorkspaceView {
             }
             nearby
         });
-        self.previews
-            .want(shown.chain(around.into_iter().flatten()));
+        let wanted: Vec<_> = shown.chain(around.into_iter().flatten()).collect();
+        self.previews.want(wanted);
         self.load_previews(cx);
     }
 
     /// Starts as many jobs as the limits allow.
     fn load_previews(&mut self, cx: &mut Context<Self>) {
-        while let Some(job) = self.previews.dispatch() {
-            let Some(asset) = self.workspace.catalog().get(job.asset) else {
-                self.previews
-                    .complete(job.id, Outcome::Failed(Failure::Unavailable));
-                continue;
-            };
-            let (locator, id, asset) = (asset.locator.clone(), job.id, job.asset);
+        loop {
+            let mut jobs = Vec::new();
+            for job in self.previews.dispatch_batch() {
+                match self.workspace.catalog().get(job.asset) {
+                    Some(asset) => jobs.push((job, asset.locator.clone())),
+                    None => {
+                        let failed = Outcome::Failed(Failure::Unavailable);
+                        self.previews.complete(job.id, failed);
+                    }
+                }
+            }
+            if jobs.is_empty() {
+                break;
+            }
+            let shared = jobs.len() > 1;
+            let batch = Arc::new(Batch::new(jobs));
+            if shared {
+                self.batches.push(batch.clone());
+            }
+            let (cache, working) = (self.cache.clone(), batch.clone());
             let work = cx
                 .background_executor()
-                .spawn(async move { loader::run(&job, locator.as_path()) });
+                .spawn(async move { working.run(&cache) });
             cx.spawn(async move |view, cx| {
-                let outcome = work.await;
+                let (cheap, time) = work.await;
                 // Without a view there is nobody to show it to.
-                let _ = view.update(cx, |view, cx| view.finish_preview(id, asset, outcome, cx));
+                let _ = view.update(cx, |view, cx| {
+                    view.batches.retain(|other| !Arc::ptr_eq(other, &batch));
+                    if cheap > 0 {
+                        view.previews.pace(cheap, time);
+                    }
+                    view.finish_batch(&batch, cx);
+                    view.load_previews(cx);
+                });
             })
             .detach();
+        }
+        if !self.batches.is_empty() && self.overdue.is_none() {
+            self.overdue = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(loader::BATCH_PATIENCE).await;
+                let _ = view.update(cx, |view, cx| {
+                    view.overdue = None;
+                    let is_late = |batch: &mut Arc<Batch>| batch.is_late();
+                    for batch in view.batches.extract_if(.., is_late).collect::<Vec<_>>() {
+                        view.previews.pace(1, loader::BATCH_PATIENCE);
+                        view.finish_batch(&batch, cx);
+                    }
+                    view.load_previews(cx);
+                });
+            }));
         }
         if self.previews.is_blocked() && self.retry.is_none() {
             self.retry = Some(cx.spawn(async move |view, cx| {
@@ -319,6 +469,12 @@ impl WorkspaceView {
         }
     }
 
+    fn finish_batch(&mut self, batch: &Batch, cx: &mut Context<Self>) {
+        for (id, asset, outcome) in batch.collect() {
+            self.finish_preview(id, asset, outcome, cx);
+        }
+    }
+
     fn finish_preview(
         &mut self,
         id: JobId,
@@ -326,64 +482,63 @@ impl WorkspaceView {
         outcome: Outcome<Image>,
         cx: &mut Context<Self>,
     ) {
-        let probed = matches!(outcome, Outcome::Probed(_));
+        let probed = matches!(outcome, Outcome::Probed(_) | Outcome::Found { .. });
         let changed = self.previews.complete(id, outcome);
         if changed
             && probed
             && let Some(source) = self.previews.source(asset)
-            && let Some(object) = self.workspace.object_of(asset)
         {
-            let aspect = f64::from(source.width) / f64::from(source.height);
-            self.canvas
-                .resolve_aspect(self.workspace.scene_mut(), object, aspect);
+            let (width, height) = (source.width, source.height);
+            self.workspace
+                .learn_size(&mut self.canvas, asset, width, height);
         }
         if changed {
             cx.notify();
         }
-        self.load_previews(cx);
     }
 
-    fn pick_folder(&mut self, _: &OpenFolder, _: &mut Window, cx: &mut Context<Self>) {
-        if self.picker.is_some() {
-            return;
-        }
-        let choice = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Open".into()),
-        });
-        self.picker = Some(cx.spawn(async move |view, cx| {
-            let choice = choice.await;
+    /// The folder that is read, by name.
+    fn folder(&self) -> String {
+        let root = self.workspace.root().map(|root| root.path.clone());
+        let name = root.map(|path| Locator::new(path).display_name().into_owned());
+        name.unwrap_or_default()
+    }
+
+    /// Previews in memory stay. Those of files that are decoded later are stored.
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        let cache = self.cache.clone();
+        let clearing = cx.background_executor().spawn(async move { cache.clear() });
+        cx.spawn(async move |view, cx| {
+            let cleared = match clearing.await {
+                Ok(removed) => describe_cleared(&removed),
+                Err(error) => format!("Could not clear the preview cache: {error}"),
+            };
             let _ = view.update(cx, |view, cx| {
-                view.picker = None;
-                match choice {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(directory) = paths.into_iter().next() {
-                            view.open(directory, cx);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        view.notice = Some(format!("Could not show the folder picker: {error}"));
-                        cx.notify();
-                    }
-                    Ok(Ok(None)) | Err(_) => {} // Cancelled, or the panel went away.
-                }
+                view.cleared = Some(cleared);
+                cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     fn status(&self) -> String {
-        if let Some(notice) = &self.notice {
+        if let Some(notice) = self.notice.as_ref().or(self.cleared.as_ref()) {
             return notice.clone();
         }
-        match self.workspace.ingestion() {
-            Ingestion::None => String::new(),
+        let scanned = self.workspace.root().is_some_and(|root| root.scan);
+        let files = self.workspace.catalog().len();
+        let found = |progress: &Progress| match scanned {
+            true => summary(progress),
+            false => plural(files, "file"),
+        };
+        let mut status = match self.workspace.ingestion() {
+            Ingestion::None => return String::new(),
+            // A folder that is read for the first time fills the canvas meanwhile.
             Ingestion::Running(progress) => {
-                format!("Reading {} · {}", self.folder_name, summary(progress))
+                format!("Reading {} · {}", self.folder(), found(progress))
             }
             Ingestion::Ended(_, ScanEnd::RootUnavailable(reason)) => {
-                format!("{} is unavailable: {reason}", self.folder_name)
+                format!("{} is unavailable: {reason}", self.folder())
             }
             Ingestion::Ended(progress, end) => {
                 let outcome = match end {
@@ -393,9 +548,34 @@ impl WorkspaceView {
                     ScanEnd::Interrupted => " · reading stopped unexpectedly".into(),
                     ScanEnd::Exhausted | ScanEnd::RootUnavailable(_) => String::new(),
                 };
-                format!("{} · {}{outcome}", self.folder_name, summary(progress))
+                format!("{} · {}{outcome}", self.folder(), found(progress))
+            }
+        };
+        let absences = self.workspace.absences();
+        for (absence, reason) in [
+            (Absence::Missing, "missing"),
+            (Absence::Disconnected, "on a disk that is not connected"),
+            (Absence::Denied, "without permission to read"),
+            (Absence::Unknown, "that cannot be read"),
+        ] {
+            if let Some(count) = absences.get(&absence) {
+                status.push_str(&format!(" · {count} {reason}"));
             }
         }
+        match self.workspace.exchanged() {
+            0 => {}
+            count => status.push_str(&format!(
+                " · {} replaced since this was saved",
+                plural(count, "file")
+            )),
+        }
+        if self.is_saving() {
+            status.push_str(" · Saving…");
+        }
+        if let Some(reason) = self.unprotected() {
+            status.push_str(&format!(" · Changes would not survive a crash: {reason}"));
+        }
+        status
     }
 
     /// Fills the workspace without a filesystem. The first `images` files have a
@@ -409,7 +589,8 @@ impl WorkspaceView {
             .start(empty, DISCOVERY_LIMITS)
             .expect("a reader");
         self.discovery.stop();
-        self.workspace.begin(generation);
+        self.workspace
+            .begin(generation, crate::workload::SYNTHETIC.into());
         let observation = |index| {
             let kind = if index < images { "jpg" } else { "txt" };
             Observation {
@@ -417,40 +598,65 @@ impl WorkspaceView {
                     format!("{}/{index:06}.{kind}", crate::workload::SYNTHETIC).into(),
                 ),
                 file_key: None,
+                revision: None,
             }
         };
-        let added = self.workspace.apply(Batch {
+        let applied = self.workspace.apply(Batch {
             generation,
             observations: (0..objects).map(observation).collect(),
+            findings: Vec::new(),
+            volumes: Vec::new(),
             progress: Progress::default(),
             flushed_at: std::time::Instant::now(),
             end: Some(ScanEnd::Exhausted),
         });
-        self.collect_images(added.expect("the current generation"));
+        self.collect_images(applied.expect("the current generation").added);
+        self.arrived(None);
     }
 
     pub fn asset(&self, object: ObjectId) -> Option<AssetId> {
-        Some(self.workspace.scene().get(object)?.payload)
+        Some(self.workspace.scene().get(object)?.payload.asset)
+    }
+
+    /// Size of the media that an object shows, once known.
+    pub fn pixels(&self, object: ObjectId) -> Option<(u32, u32)> {
+        self.workspace.pixels(self.asset(object)?)
     }
 
     /// Why an object has no preview, unless it may still get one.
-    pub fn failure(&self, object: ObjectId) -> Option<Failure> {
+    pub fn remark(&self, object: ObjectId) -> Option<&'static str> {
         let asset = self.asset(object)?;
-        match self.images.contains(&asset) {
-            true => self.previews.failure(asset),
-            false => Some(Failure::Unsupported),
+        if let Some(Presence::Absent(absence)) = self.workspace.presence(asset) {
+            return Some(match absence {
+                Absence::Missing => "missing",
+                Absence::Disconnected => "disk not connected",
+                Absence::Denied => "no permission",
+                Absence::Unknown => "unreadable",
+            });
         }
+        let failure = match self.images.contains(&asset) {
+            true => self.previews.failure(asset)?,
+            false => Failure::Unsupported,
+        };
+        Some(loader::describe(failure))
     }
 
     pub fn locator(&self, object: ObjectId) -> Option<&Locator> {
-        let asset = self.workspace.scene().get(object)?.payload;
-        Some(&self.workspace.catalog().get(asset)?.locator)
+        self.workspace.locator(object)
     }
 
     /// Ends the gesture in progress and keeps its result.
     pub fn release(&mut self) {
-        self.canvas.release();
+        self.canvas.release(self.workspace.scene());
         self.pressed = None;
+        self.commit();
+    }
+
+    /// Records what finished gestures have changed.
+    pub fn commit(&mut self) {
+        for edit in self.canvas.take_edits() {
+            self.workspace.commit(edit);
+        }
     }
 
     /// Updates the cursor hint and returns whether it changed.
@@ -473,6 +679,32 @@ impl WorkspaceView {
     fn command(&mut self, cx: &mut Context<Self>, run: impl FnOnce(&mut Canvas, &mut Workspace)) {
         run(&mut self.canvas, &mut self.workspace);
         cx.notify();
+    }
+
+    /// Runs a command that changes the workspace, once the gesture in progress
+    /// has ended.
+    fn edit(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Workspace, &mut Canvas) -> bool,
+    ) {
+        self.release();
+        run(&mut self.workspace, &mut self.canvas);
+        cx.notify();
+    }
+
+    /// Selects the next object on one side.
+    fn step(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.release();
+        self.command(cx, |canvas, w| canvas.step(w.scene_mut(), side));
+    }
+
+    fn reveal(&mut self, _: &Reveal, _: &mut Window, cx: &mut Context<Self>) {
+        if let &[object] = self.canvas.selection().ids()
+            && let Some(locator) = self.locator(object)
+        {
+            cx.reveal_path(locator.as_path());
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -533,17 +765,28 @@ impl WorkspaceView {
             .bg(theme.panel)
             .border_b_1()
             .border_color(theme.border)
-            .child(button("open", "Open…".into()).on_click(
-                cx.listener(|view, _, window, cx| view.pick_folder(&OpenFolder, window, cx)),
-            ))
+            .child(
+                button("open", "Open…".into())
+                    .on_click(cx.listener(|view, _, window, cx| view.choose(false, window, cx))),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .px_2()
                     .truncate()
-                    .child(self.folder_name.clone()),
+                    .child(match self.is_edited() {
+                        true => format!("{} — Edited", self.name),
+                        false => self.name.clone(),
+                    }),
             )
+            .when(self.is_edited(), |bar| {
+                bar.child(
+                    button("save", "Save".into())
+                        .on_click(cx.listener(|view, _, window, cx| view.save(None, window, cx))),
+                )
+            })
+            .children(self.find_bar(theme, cx))
             .when(selected > 0, |bar| {
                 bar.child(
                     div()
@@ -601,6 +844,7 @@ impl WorkspaceView {
             .text_xs()
             .text_color(theme.muted)
             .child(div().flex_1().min_w_0().truncate().child(self.status()))
+            .children(self.describe_selection())
             .when(self.show_diagnostics, |bar| {
                 let stats = self.previews.stats();
                 let bar = bar.child(format!(
@@ -624,6 +868,21 @@ impl WorkspaceView {
             })
     }
 
+    /// The file of the only selected object, and what is known about it.
+    fn describe_selection(&self) -> Option<String> {
+        let &[object] = self.canvas.selection().ids() else {
+            return None;
+        };
+        let mut text = self.locator(object)?.display_name().into_owned();
+        if let Some((width, height)) = self.pixels(object) {
+            text.push_str(&format!(" · {width} × {height}"));
+        }
+        if let Some(remark) = self.remark(object) {
+            text.push_str(&format!(" · {remark}"));
+        }
+        Some(text)
+    }
+
     /// Which resolutions the only selected object has and wants.
     fn explain_selection(&self) -> String {
         let &[object] = self.canvas.selection().ids() else {
@@ -632,8 +891,8 @@ impl WorkspaceView {
         let Some(asset) = self.asset(object) else {
             return String::new();
         };
-        if let Some(failure) = self.failure(object) {
-            return format!(" · selected: {}", loader::describe(failure));
+        if let Some(remark) = self.remark(object) {
+            return format!(" · selected: {remark}");
         }
         let (held, wanted) = self.previews.tiers(asset);
         let wanted = wanted.map_or("nothing".into(), |side| format!("{side} px"));
@@ -648,15 +907,12 @@ impl WorkspaceView {
         let (title, detail) = match self.workspace.ingestion() {
             _ if self.notice.is_some() => ("Something went wrong", self.status()),
             Ingestion::None => (
-                "Open a folder to see its files",
-                "Press ⌘O. Files are only read, never changed.".into(),
+                "Open a folder to see its files, or a workspace",
+                format!("Press {OPEN_SHORTCUT}. Files are only read, never changed."),
             ),
             Ingestion::Running(_) if self.unanswered => (
                 "Waiting for the disk",
-                format!(
-                    "{} has not answered yet. macOS may be asking for permission to read it.",
-                    self.folder_name
-                ),
+                format!("{} has not answered yet. {UNANSWERED}", self.folder()),
             ),
             Ingestion::Running(_) => ("Reading…", String::new()),
             Ingestion::Ended(_, ScanEnd::RootUnavailable(_)) => {
@@ -686,18 +942,73 @@ impl Drop for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.attend(window, cx);
         let theme = Theme::new(window.appearance());
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
-            .on_action(cx.listener(Self::pick_folder))
+            .on_action(cx.listener(|view, _: &Quit, window, cx| {
+                let quit = |_: &mut Self, _: &mut Window, cx: &mut Context<Self>| cx.quit();
+                view.leave(Box::new(quit), window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &CloseWindow, window, cx| view.close(window, cx)))
+            .on_action(cx.listener(|view, _: &New, window, cx| view.new_workspace(window, cx)))
+            .on_action(cx.listener(|view, _: &Open, window, cx| view.choose(false, window, cx)))
+            .on_action(cx.listener(|view, _: &OpenFile, window, cx| view.choose(true, window, cx)))
+            // The menu shows commands without a listener as unavailable.
+            .when(self.can_save(), |div| {
+                div.on_action(cx.listener(|view, _: &Save, window, cx| {
+                    view.save(None, window, cx);
+                }))
+                .on_action(cx.listener(|view, _: &SaveAs, window, cx| {
+                    view.save_as(None, window, cx);
+                }))
+                .on_action(cx.listener(|view, _: &CheckFiles, _, cx| {
+                    view.release();
+                    // The preview of a file may have failed while it was away.
+                    view.previews.recheck();
+                    view.survey(view.workspace.known(), cx);
+                    cx.notify();
+                }))
+            })
+            .when(self.can_recover(), |div| {
+                div.on_action(cx.listener(|view, _: &RecoverWork, window, cx| {
+                    view.offer_recovery(window, cx);
+                }))
+            })
+            .when(self.workspace.can_undo(), |div| {
+                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.edit(cx, Workspace::undo)))
+            })
+            .when(self.workspace.can_redo(), |div| {
+                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.edit(cx, Workspace::redo)))
+            })
+            .when(!self.canvas.selection().ids().is_empty(), |div| {
+                div.on_action(cx.listener(|view, _: &Duplicate, _, cx| {
+                    view.edit(cx, Workspace::duplicate);
+                }))
+                .on_action(cx.listener(|view, _: &Remove, _, cx| {
+                    view.edit(cx, Workspace::remove);
+                }))
+            })
+            .when(self.canvas.selection().ids().len() == 1, |div| {
+                div.on_action(cx.listener(Self::reveal))
+            })
+            .when(self.lost().is_some(), |div| {
+                div.on_action(cx.listener(|view, _: &LocateFile, window, cx| {
+                    view.locate(window, cx);
+                }))
+            })
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|view, _: &SelectAll, _, cx| {
                 view.command(cx, |canvas, w| canvas.select_all(w.scene()));
             }))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(|view, _: &SelectLeft, _, cx| view.step(Side::Left, cx)))
+            .on_action(cx.listener(|view, _: &SelectRight, _, cx| view.step(Side::Right, cx)))
+            .on_action(cx.listener(|view, _: &SelectUp, _, cx| view.step(Side::Up, cx)))
+            .on_action(cx.listener(|view, _: &SelectDown, _, cx| view.step(Side::Down, cx)))
             .on_action(cx.listener(|view, _: &ZoomIn, _, cx| {
                 view.command(cx, |canvas, w| canvas.zoom_by(w.scene_mut(), ZOOM_STEP));
             }))
@@ -715,6 +1026,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|view, _: &FitSelection, _, cx| {
                 view.command(cx, |canvas, w| canvas.fit_selection(w.scene_mut()));
             }))
+            .on_action(cx.listener(|view, _: &ClearCache, _, cx| view.clear_cache(cx)))
             .on_action(cx.listener(|view, _: &ToggleDiagnostics, _, cx| {
                 view.show_diagnostics = !view.show_diagnostics;
                 cx.notify();
@@ -740,11 +1052,14 @@ impl Render for WorkspaceView {
     }
 }
 
-fn summary(progress: &Progress) -> String {
-    let plural = |count: usize, noun: &str| match count {
+fn plural(count: usize, noun: &str) -> String {
+    match count {
         1 => format!("1 {noun}"),
         _ => format!("{count} {noun}s"),
-    };
+    }
+}
+
+fn summary(progress: &Progress) -> String {
     let mut text = format!(
         "{} in {}",
         plural(progress.files, "file"),
@@ -768,7 +1083,7 @@ fn summary(progress: &Progress) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use gpui::{
         Entity, Modifiers, PinchEvent, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
@@ -786,7 +1101,7 @@ mod tests {
     };
     use visual_manager_core::{
         layout,
-        previews::{Limits, TIERS},
+        previews::{Job, Limits, TIERS},
     };
 
     /// Enough files to need several ingestion ticks.
@@ -794,10 +1109,10 @@ mod tests {
     /// Height of the toolbar, which is above the canvas.
     const TOP: f64 = 40.0;
 
-    struct Fixture(PathBuf);
+    pub struct Fixture(pub PathBuf);
 
     impl Fixture {
-        fn new(files: usize) -> Self {
+        pub fn new(files: usize) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "vm-desktop-{}-{}",
@@ -811,7 +1126,7 @@ mod tests {
             Self(path)
         }
 
-        fn image(&self, name: &str) {
+        pub fn image(&self, name: &str) {
             let source =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/fixtures/mock-image.png");
             fs::copy(source, self.0.join(name)).unwrap();
@@ -824,7 +1139,7 @@ mod tests {
         }
     }
 
-    fn open_view(
+    pub fn open_view(
         directory: Option<PathBuf>,
         cx: &mut TestAppContext,
     ) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
@@ -832,13 +1147,13 @@ mod tests {
     }
 
     /// Lets the reader threads run, then fires one ingestion timer.
-    fn tick(cx: &mut VisualTestContext) {
+    pub fn tick(cx: &mut VisualTestContext) {
         thread::sleep(Duration::from_millis(5));
         cx.executor().advance_clock(INGEST_INTERVAL);
         cx.run_until_parked();
     }
 
-    fn finish(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+    pub fn finish(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while view.read_with(cx, |view, _| {
             matches!(view.workspace.ingestion(), Ingestion::Running(_))
@@ -848,7 +1163,7 @@ mod tests {
         }
     }
 
-    fn tiles(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> usize {
+    pub fn tiles(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) -> usize {
         view.read_with(cx, |view, _| view.workspace.scene().objects().len())
     }
 
@@ -858,7 +1173,7 @@ mod tests {
     }
 
     /// The window position of the center of the object at `index`.
-    fn center(
+    pub fn center(
         view: &Entity<WorkspaceView>,
         index: usize,
         cx: &mut VisualTestContext,
@@ -873,7 +1188,7 @@ mod tests {
         )
     }
 
-    fn drag(
+    pub fn drag(
         cx: &mut VisualTestContext,
         button: MouseButton,
         from: gpui::Point<gpui::Pixels>,
@@ -1160,18 +1475,20 @@ mod tests {
         let stale = view.read_with(cx, |view, _| view.canvas.selection().ids()[0]);
 
         // Dismissing the picker changes nothing, and a second request is ignored.
-        cx.dispatch_action(OpenFolder);
-        cx.dispatch_action(OpenFolder);
+        cx.dispatch_action(Open);
+        cx.dispatch_action(Open);
         cx.simulate_path_prompt_response(|options| {
-            assert!(options.directories && !options.files && !options.multiple);
+            assert!(options.directories && options.files && !options.multiple);
             None
         });
         cx.run_until_parked();
         assert!(!cx.did_prompt_for_paths());
         assert!(tiles(&view, cx) > 2);
 
-        cx.dispatch_action(OpenFolder);
+        cx.dispatch_action(Open);
         cx.simulate_path_prompt_response(|_| Some(vec![new.0.clone()]));
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Don’t Save");
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             assert_eq!(view.workspace.scene().objects().len(), 0);
@@ -1180,6 +1497,23 @@ mod tests {
         });
         finish(&view, cx);
         assert_eq!(tiles(&view, cx), 2);
+    }
+
+    #[gpui::test]
+    fn clearing_the_cache_says_so_and_changes_nothing_else(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(1);
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| view.clear_cache(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.status(),
+                "Could not clear the preview cache: it is turned off"
+            );
+            assert!(!view.is_edited());
+        });
+        assert_eq!(tiles(&view, cx), 1);
     }
 
     #[gpui::test]
@@ -1193,7 +1527,7 @@ mod tests {
     }
 
     /// Draws and loads until nothing on screen is missing.
-    fn settle(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
+    pub fn settle(view: &Entity<WorkspaceView>, cx: &mut VisualTestContext) {
         finish(view, cx);
         for _ in 0..20 {
             view.update(cx, |_, cx| cx.notify());
@@ -1206,7 +1540,7 @@ mod tests {
     fn held(view: &Entity<WorkspaceView>, index: usize, cx: &mut VisualTestContext) -> Vec<u32> {
         view.read_with(cx, |view, _| {
             let object = &view.workspace.scene().objects()[index];
-            view.previews.tiers(object.payload).0
+            view.previews.tiers(object.payload.asset).0
         })
     }
 
@@ -1247,7 +1581,7 @@ mod tests {
         assert!(after.last() > before.last(), "{after:?}");
 
         let image = view.update(cx, |view, _| {
-            let asset = view.workspace.scene().objects()[399].payload;
+            let asset = view.workspace.scene().objects()[399].payload.asset;
             Arc::downgrade(view.previews.paint(asset, 100.).unwrap())
         });
         view.update(cx, |view, cx| view.open(plain.0.clone(), cx));
@@ -1299,7 +1633,7 @@ mod tests {
                 }
                 let x = bounds.origin.x + (bounds.width - screen.width) / 2.;
                 let y = bounds.origin.y + (bounds.height - screen.height) / 2.;
-                match view.previews.tiers(object.payload).0.is_empty() {
+                match view.previews.tiers(object.payload.asset).0.is_empty() {
                     true => missing.push(x.hypot(y)),
                     false => loaded.push(x.hypot(y)),
                 }
@@ -1325,13 +1659,18 @@ mod tests {
             let of = |index: usize| {
                 let object = &view.workspace.scene().objects()[index];
                 let aspect = object.bounds.width / object.bounds.height;
-                (view.failure(object.id), (aspect * 100.).round())
+                (view.remark(object.id), (aspect * 100.).round())
             };
             // Only files that could be probed take on their proportions.
-            assert_eq!(of(0), (Some(Failure::Unsupported), 100.));
-            assert_eq!(of(1), (Some(Failure::Unsupported), 100.));
+            assert_eq!(of(0), (Some("no preview"), 100.));
+            // Not every platform can read videos.
+            let video = match crate::pictures::is_video("b.mov".as_ref()) {
+                true => "damaged",
+                false => "no preview",
+            };
+            assert_eq!(of(1), (Some(video), 100.));
             assert_eq!(of(2), (None, 178.));
-            assert_eq!(of(3), (Some(Failure::Corrupt), 178.));
+            assert_eq!(of(3), (Some("damaged"), 178.));
         });
     }
 
@@ -1344,7 +1683,7 @@ mod tests {
         settle(&view, cx);
         let image = |view: &Entity<WorkspaceView>, cx: &mut VisualTestContext| {
             view.update(cx, |view, _| {
-                let asset = view.workspace.scene().objects()[0].payload;
+                let asset = view.workspace.scene().objects()[0].payload.asset;
                 view.previews.paint(asset, 100.).map(|image| image.id)
             })
         };
@@ -1373,9 +1712,54 @@ mod tests {
         settle(&view, cx);
         assert_eq!(image(&view, cx), last);
         let failure = view.read_with(cx, |view, _| {
-            view.failure(view.workspace.scene().objects()[0].id)
+            view.remark(view.workspace.scene().objects()[0].id)
         });
-        assert_eq!(failure, Some(Failure::Unavailable));
+        assert_eq!(failure, Some("unavailable"));
+    }
+
+    #[gpui::test]
+    fn a_batch_that_hangs_gives_back_its_other_files(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        for name in ["a.png", "b.png", "c.png"] {
+            fixture.image(name);
+        }
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.previews = Previews::new(loader::LIMITS);
+            // Quick files so far, so the next ones share a thread.
+            for _ in 0..3 {
+                view.previews.pace(100, Duration::from_micros(1));
+            }
+            let objects = view.workspace.scene().objects();
+            let ids: Vec<_> = objects.iter().map(|object| object.payload.asset).collect();
+            view.previews.want(ids.iter().map(|&asset| Demand {
+                asset,
+                pixels: 100.0,
+                distance: 0.0,
+                selected: false,
+                visible: true,
+            }));
+            let locator = |job: &Job| {
+                let asset = view.workspace.catalog().get(job.asset);
+                asset.unwrap().locator.clone()
+            };
+            let jobs = view.previews.dispatch_batch().into_iter();
+            let jobs: Vec<_> = jobs.map(|job| (locator(&job), job)).collect();
+            assert_eq!(jobs.len(), 3);
+            // Its thread never gets anywhere.
+            let jobs = jobs.into_iter().map(|(locator, job)| (job, locator));
+            view.batches.push(Arc::new(Batch::new(jobs.collect())));
+            view.load_previews(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(held(&view, 0, cx), [0; 0]);
+        thread::sleep(loader::BATCH_PATIENCE);
+        cx.executor().advance_clock(loader::BATCH_PATIENCE);
+        cx.run_until_parked();
+        for index in 0..3 {
+            assert_ne!(held(&view, index, cx), [0; 0], "{index}");
+        }
     }
 
     #[gpui::test]
@@ -1383,21 +1767,12 @@ mod tests {
         let fixture = Fixture::new(0);
         fixture.image("a.png");
         fixture.image("b.png");
-        // One pixel, which needs less memory than the others.
-        let mut bmp = [0; 58];
-        bmp[..2].copy_from_slice(b"BM");
-        for (at, value) in [
-            (2, 58),
-            (10, 54),
-            (14, 40),
-            (18, 1),
-            (22, 1),
-            (26, 1),
-            (28, 24),
-        ] {
-            bmp[at] = value;
-        }
-        fs::write(fixture.0.join("c.bmp"), bmp).unwrap();
+        // One gray pixel, which needs less memory than the others.
+        let png = b"\x89PNG\r\n\x1a\n\
+            \0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\
+            \0\0\0\nIDATx\xdac`\0\0\0\x02\0\x01\xe5\'\xde\xfc\
+            \0\0\0\0IEND\xaeB`\x82";
+        fs::write(fixture.0.join("c.png"), png).unwrap();
         let (view, cx) = open_view(Some(fixture.0.clone()), cx);
         settle(&view, cx);
         let second = center(&view, 1, cx);
@@ -1410,7 +1785,7 @@ mod tests {
         let hung = view.update(cx, |view, cx| {
             let ids: Vec<_> = {
                 let objects = view.workspace.scene().objects();
-                objects.iter().map(|object| object.payload).collect()
+                objects.iter().map(|object| object.payload.asset).collect()
             };
             let need = |id| {
                 let source = view.previews.source(id).unwrap();
@@ -1433,7 +1808,7 @@ mod tests {
             for _ in &ids {
                 let job = view.previews.dispatch().unwrap();
                 let path = view.workspace.catalog().get(job.asset).unwrap();
-                let outcome = loader::run(&job, path.locator.as_path());
+                let outcome = loader::run(&job, path.locator.as_path(), &view.cache);
                 view.previews.complete(job.id, outcome);
             }
             let hung = view.previews.dispatch().unwrap();
@@ -1474,24 +1849,24 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         let shown =
             |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.show_diagnostics);
-        cx.simulate_keystrokes("cmd-shift-d");
+        cx.simulate_keystrokes("secondary-shift-d");
         assert!(shown(cx));
-        cx.simulate_keystrokes("cmd-shift-d");
+        cx.simulate_keystrokes("secondary-shift-d");
         assert!(!shown(cx));
 
         let zoom =
             |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.canvas.camera().zoom());
-        cx.simulate_keystrokes("cmd-=");
+        cx.simulate_keystrokes("secondary-=");
         assert!(zoom(cx) > 1.0);
-        cx.simulate_keystrokes("cmd-0");
+        cx.simulate_keystrokes("secondary-0");
         assert_eq!(zoom(cx), 1.0);
-        cx.simulate_keystrokes("cmd--");
+        cx.simulate_keystrokes("secondary--");
         assert!(zoom(cx) < 1.0);
-        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_keystrokes("secondary-a");
         assert_eq!(selected(&view, cx), 3);
-        cx.simulate_keystrokes("cmd-2");
+        cx.simulate_keystrokes("secondary-2");
         let fitted = zoom(cx);
-        cx.simulate_keystrokes("cmd-0 cmd-1");
+        cx.simulate_keystrokes("secondary-0 secondary-1");
         assert_eq!(zoom(cx), fitted, "everything is selected");
         cx.simulate_keystrokes("escape");
         assert_eq!(selected(&view, cx), 0);

@@ -5,9 +5,9 @@
 | 1 · VM-01 · implemented | Stream read-only discovery and formalize identity. Start at `native/core/src/discovery.rs::scan`, `scene.rs::ObjectId` and `native/core/src/workspace.rs::Workspace`. | Extend the bounded scanner with a depth and entry budget, incremental batches and generation-tagged cancellation. Store logical asset IDs, native locators and optional platform file metadata independently. Treat same-file observations and moves as explicit reconciliation inputs. | Test permission failures, missing roots, cancellation, symlink cycles, hard links, case differences and non-UTF-8 names. Report 1K/10K/100K traversal, batch latency, peak memory and cancellation latency. Close when partial results remain usable and stale batches cannot update the workspace. Risks include unreliable file IDs and blocked network filesystem calls. | P0 · M |
 | 2 · VM-02 · implemented | Qualify the spatial engine. Start at `native/core/src/{geometry,scene,canvas,density}.rs` and legacy `spatial.ts`, `viewportMath.ts`. | Use VM-01 batches plus deterministic synthetic scenes. Define resize and rectangle selection behavior. Port viewport and hit-test fixtures and compare a grid to the linear reference under lazy insert, move, and dense overlap. Adopt an index only after measuring benefits at target sizes. | Require parity with the linear oracle for boundaries and moves. Report query/update p50/p95/p99 and input-to-frame timing with concurrent scanning. Close when 100K synthetic objects can be navigated with a reproducible frame-time budget. Risk is dense overlap dominating element construction even when querying is fast. | P0 · M |
 | 3 · VM-03 · implemented | Extract image ingestion and resource policy. Start at `src-tauri/src/lib.rs::{probe_image_blocking,generate_image_preview_blocking}`, `decode_arbiter.rs`, and `native/{core/src/previews.rs,media}`. | Keep compatibility wrappers in Tauri. Give extracted code explicit path/cache inputs, bounded concurrency and a source fingerprint. Replace the demo preview batch with viewport-prioritized reads and a byte-budgeted cache. Evaluate RAW behavior against an explicit camera/format corpus. | Use shared corrupt, missing, rotated, large and common-format fixtures. Measure discovery-to-first-preview, burst cancel behavior and stable RSS/texture usage while navigating. Require predictable error handling and eviction. Risks include decompression peaks, source changed in flight and ambiguous orientation support. | P1 · L |
-| 4 · VM-04 | Save durable native workspaces and import legacy files. Start at `src/utils/fs.ts::{getCanvasConfigData,loadCanvasFromPath}` and `src-tauri/src/canvas_persistence.rs::replace_canvas_file`. | Extend VM-01 identity and VM-02 layout with a versioned format. Implement explicit relative locators, replace-by-temp, recovery and a read-only import preview. Preserve untranslated fields or report them before saving a new native file. | Verify reopen, old relative and absolute paths, renamed workspaces, inaccessible media, injected write/replace failures and schema evolution. Require byte-identical original files and actionable unresolved-asset reports. Risk is coupling I/O and presentation before the file contract stabilizes. | P1 · L |
-| 5 · VM-05 | Establish video feasibility on macOS. Start at `native_video/{worker,controller,frame_packet,profile}.rs` and `nativeVideoCompositor.worker.ts`. | Use the resource rules from VM-03 and presentation hooks from VM-02. Separate decoder process ownership, clock, seeks, and pool from Tauri IPC. Compare a bounded BGRA/YUV upload with native video-surface interoperability on identical fixtures. | Measure first frame, seek, p50/p95/p99 frame delivery, drops, copy cost and RSS for 1 and multiple streams. Exercise missing codecs, cancellation and worker teardown. Require documented quality and measured latency and memory gates before selecting a decoder/surface. Risk is GPU interoperability and long-tail decoder lifetime. | P1 · L |
-| 6 · VM-06 | Add everyday file operations and navigation. Start at the VM-01 domain, native workspace entity, and `src/utils/fs.ts::revealItem` as a behavior reference. | Build search, metadata and keyboard navigation over indexed assets. Model explicit copy, move and rename commands with conflict and recovery semantics after VM-04 stabilizes. | Exercise inaccessible paths, collision and cross-volume interruption. Close after operations produce reliable, reversible or recoverable outcomes. Validate focus and screen reader behavior. | P2 · L |
+| 4 · VM-04 · implemented | Save durable native workspaces and import legacy files. Start at `src/utils/fs.ts::{getCanvasConfigData,loadCanvasFromPath}` and `src-tauri/src/canvas_persistence.rs::replace_canvas_file`. | Extend VM-01 identity and VM-02 layout with a versioned format. Implement explicit relative locators, replace-by-temp, recovery and a read-only import preview. Preserve untranslated fields or report them before saving a new native file. | Verify reopen, old relative and absolute paths, renamed workspaces, inaccessible media, injected write/replace failures and schema evolution. Require byte-identical original files and actionable unresolved-asset reports. Risk is coupling I/O and presentation before the file contract stabilizes. | P1 · L |
+| 5 · VM-05 · still frames in the app, playback as an experiment | Establish video feasibility on macOS. Start at `native_video/{worker,controller,frame_packet,profile}.rs` and `nativeVideoCompositor.worker.ts`. | Use the resource rules from VM-03 and presentation hooks from VM-02. Separate decoder process ownership, clock, seeks, and pool from Tauri IPC. Compare a bounded BGRA/YUV upload with native video-surface interoperability on identical fixtures. | Measure first frame, seek, p50/p95/p99 frame delivery, drops, copy cost and RSS for 1 and multiple streams. Exercise missing codecs, cancellation and worker teardown. Require documented quality and measured latency and memory gates before selecting a decoder/surface. Risk is GPU interoperability and long-tail decoder lifetime. | P1 · L |
+| 6 · VM-06 · search by name and arrow keys done | Add everyday file operations and navigation. Start at the VM-01 domain, native workspace entity, and `src/utils/fs.ts::revealItem` as a behavior reference. | Build search, metadata and keyboard navigation over indexed assets. Model explicit copy, move and rename commands with conflict and recovery semantics after VM-04 stabilizes. | Exercise inaccessible paths, collision and cross-volume interruption. Close after operations produce reliable, reversible or recoverable outcomes. Validate focus and screen reader behavior. | P2 · L |
 | 7 · VM-07 | Qualify replacement and distribution. Start at `.github/workflows/release.yml`, `src-tauri/tauri.conf.json` and [Migration](MIGRATION.md). | Agree on the required workflow matrix after VM-01 through VM-06. Package and sign platform builds, run install-over/rollback, verify real workspace migration and compare equivalent workloads. | Require native parity for the agreed workflows, preserved legacy data, stable upgrade identity, and measured performance. Keep a rollback build until qualification. Risk is platform-specific installer behavior and unsupported codecs. | P2 · L |
 
 Run the packaged Tauri suite with loopback access before changing desktop behavior. Native CI covers compile and test qualification.
@@ -62,87 +62,71 @@ Implementation is complete for still images. [Architecture](ARCHITECTURE.md#imag
 | No growth over repeated folder changes | Met over the cycles in Benchmarks. No run of several hours. |
 | Compatibility wrappers in Tauri | Not done. The Tauri app keeps its own code, so nothing there can regress. |
 | Real photos | Met with [4,258 files](BENCHMARKS.md#real-media-vm-q1). Color was not judged by eye. |
-| RAW, network volumes | RAW is feasible but not implemented. Network volumes are not qualified. |
+| Network volumes | Not qualified |
 
-Left for later: previews on disk, tiles above 4,096 pixels, decoding in a separate process, and RAW with a test corpus.
+Previews on disk, embedded thumbnails and RAW previews followed in [VM-03.1 and VM-03.2](#vm-031-and-vm-032-status). Left for later: tiles above 4,096 pixels and decoding in a separate process.
 
-### Before VM-04
+### VM-03.1 and VM-03.2 status
 
-VM-01 to VM-03 are merged into `feat/vm-01-native-discovery`, the primary native branch. PR #80 keeps it open against `main` and is not merged without a new decision. The baseline for comparisons is `be58bf5`.
+[Architecture](ARCHITECTURE.md#preview-cache) describes the cache and [the formats](ARCHITECTURE.md#formats), and [Benchmarks](BENCHMARKS.md#preview-cache-raw-and-video) holds the evidence.
 
-VM-Q1 tested it with [real media](BENCHMARKS.md#real-media-vm-q1). Still images qualify: 4,258 files without a failure, and memory within its limits. The [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library) by eye, trackpad and keyboard is still open.
+| Criterion | State |
+| --- | --- |
+| An overview shows pictures | Met for 5,387 real files. At VM-Q1 it showed none. |
+| A known folder opens without decoding | Met. The same overview takes 0.29 s after a restart. |
+| Damaged, outdated and foreign cache files | Met. Covered by tests with damage at any place and with several processes. |
+| Limits on size, waiting writes and memory | Met. Memory is 40 to 130 MiB higher than before in one workload, without growth. The cause is not known. |
+| Embedded HEIC thumbnails | Met for 37 files of one phone |
+| ARW and DNG previews | Met for 192 and 58 files, one camera model each. Other cameras are unknown. |
+| Live Photo and RAW with JPEG pairs | The rules exist and are tested with generated files. No real pair was available, and the app does not use them. |
 
-### Amendments after VM-Q1
+### VM-04 status
 
-Ordered by what they change for someone with a real library.
+Implementation is complete. [Architecture](ARCHITECTURE.md#workspace-documents-vm-04) describes the format and the rules, and [Benchmarks](BENCHMARKS.md#workspaces-vm-04) holds the evidence.
 
-| Order | Change | Evidence | Where |
-| --- | --- | --- | --- |
-| 1 | **Store small previews on disk.** Load the overview from them, in sheets that draw many images at once. | With 5,557 files the overview shows no image at all. Lowering the limit of 16 pixels alone would decode every file each time a folder is opened. | New step before VM-05 |
-| 2 | **Use embedded thumbnails for the smallest tiers** when their proportions match, then replace them. | HEIC: 2 ms instead of 45 ms. They made up 14% of the images and are the slowest format. | With order 1 |
-| 3 | **RAW: show the embedded preview.** Developing RAW stays out of scope. | 1,024 to 1,920 pixels in 4 to 15 ms. The formats need a type hint from the extension. | Small step after order 2 |
-| 4 | **Show a still frame for videos.** | 1,238 of 5,955 files are videos and look like unknown files today. | First step of VM-05 |
-| 5 | **Pair Live Photos and RAW with JPEG** as one object. | 70 HEIC and MOV pairs, 2 RAW and JPEG pairs. The pairing has to be in the document format before version 1 is final. | VM-04 format, VM-06 behavior |
-| 6 | **Sign the app and describe why it reads disks.** | macOS asks for each removable disk, and an ad-hoc signature may cause it to ask again. | VM-07, sooner for daily use |
+| Criterion | State |
+| --- | --- |
+| Reopening gives identical bounds, paint order and view, in whatever order files arrive | Met. Covered by randomized tests. |
+| Files added, renamed, moved, deleted, disconnected or denied | Met on macOS. Disconnecting was simulated, no real disk was unplugged. |
+| A failed or interrupted save keeps the previous file | Met. Every step was made to fail, and the process was killed at random moments. A power failure was not tested. |
+| Recovery after a crash | Met. Also seen in the running app after a kill. |
+| Undo and redo | Met for everything that changes a document |
+| Tauri canvases stay untouched | Met. Compared byte by byte. |
+| 100,000 objects | Met |
+| The running app | Seen with generated files: moving, cancelling the save panel, the question before closing, recovery, saving in place, reopening, and a file that went missing and came back. |
+| Choosing a new file name in the panel, logging out, a real disk | Needs an operator. See [Workspaces](NATIVE-SMOKE.md#workspaces). |
 
-VM-04 keeps its plan. Two additions: reserve a field that groups several files into one object, and treat a volume that does not answer as **unknown**, never as missing files.
+An independent review found 19 defects before delivery. Those that lose or change work are fixed, each with a test. The others are listed under [known limits](ARCHITECTURE.md#known-limits).
+
+**Open for the operator:** the final extension (`.vmanager` now), and the default folder for new documents.
+
+### VM-05 status
+
+Every video in the app shows a frame. [Playback](ARCHITECTURE.md#video-vm-05) is an experiment outside the app.
+
+| Criterion | State |
+| --- | --- |
+| Still frames | Met for 48 of 48 files |
+| First frame, seeking, delivery, copies, memory, several streams | [Measured](BENCHMARKS.md#video) on one Apple M5 |
+| Decoder and surface | Selected: AVFoundation or the own MKV reader, VideoToolbox, `paint_surface` after one conversion per frame |
+| Sound, HDR, playback in the app | Open |
+| Defects found by the independent review | All 15 fixed, each with a generated clip. They were wrong frames after a seek or at a cut, still frames of hidden or cropped parts, and damaged recordings. [Known limits](ARCHITECTURE.md#video-vm-05) remain. |
 
 ### Linux
 
-- **Core:** passes on Linux in CI with Rust 1.96.1, 65 unit and 15 ingestion tests. The additional one covers names that are not valid UTF-8.
-- **Media:** `native/media` is macOS only. Its interface, `probe`, `decode` and `working_bytes`, has no Apple types, so a second implementation can stand beside it. Candidates are libheif, libjpeg-turbo and libraw, or libvips for all formats. Compare speed, memory limits, cancellation and licenses first.
-- **App:** `main.rs` builds only a stub outside macOS. GPUI's Linux platform is untested here.
-- **Test machine:** Ryzen 9 7900X, 62 GB, GeForce RTX 4070 Ti with Vulkan, Wayland, and the libraries above. It has Rust 1.96.1, and the app needs 1.100.1. No graphical session was running. Nothing was built or changed on it.
+[Qualified](VM-Q2-LINUX.md) for images on one NVIDIA GPU with X11: rendering, editing, saving and browsing real photos. CI builds and tests the app on Linux without a GPU. Videos have no frame, RAW files no preview, and Wayland was not tried.
 
-### VM-04 plan
+### Next steps
 
-Amended on 2026-12-24. The first version stored only objects that had been moved or resized. That does not restore a workspace:
+Ordered by what they change for someone with a real library.
 
-- **Positions depend on arrival.** A slot is the number of files that arrived before. The order follows the filesystem's listing and is sorted only within a batch, which ends after 256 files or 50 ms. A pause in reading changes it, and so does every added, removed or renamed file.
-- **Sizes depend on viewing.** An object takes on its image's proportions only when the image was on screen or read ahead. Two identical images can have different bounds.
-- **Paint order** is that of arrival, followed by the objects that were raised by moving them.
+| Order | Step | Reason |
+| --- | --- | --- |
+| 1 | The [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library) and a review of the stacked pull requests | Trackpad, colors, panels and real disks were never judged by a person |
+| 2 | Sign the app and describe why it reads disks | macOS asks for each removable disk, and an ad-hoc signature may cause it to ask again |
+| 3 | Play the selected video in the app, first without sound | The parts are measured. GPUI's color, memory and frame rate limits need a decision first. |
+| 4 | Pair Live Photos and RAW with JPEG as one object | Unknown fields survive in the document, so version 1 can be extended. Needs real pairs. |
+| 5 | Watch open folders for changes | Changes appear only when the window becomes active or the folder is read again |
+| 6 | [Embedded previews of RAW files and still frames of videos on Linux](VM-Q2-LINUX.md#linux-media) | Decide only after someone needs it |
 
-**Decision.** Save every object of a workspace in one versioned JSON document, replaced atomically. The extension is `.vmanager`, provisionally. Import Tauri canvases read-only. Media files are only ever read. A database is not justified by 100,000 objects. Reconsider it for search and metadata in VM-06.
-
-**Format, version 1**
-
-| Field | Content |
-| --- | --- |
-| `version` | Integer. A newer one is refused with a reason and never overwritten. |
-| `root` | Folder that was opened, relative to the document where possible, and its file key as evidence |
-| `assets` | Persistent ID, path relative to the document where possible and absolute otherwise, last known fingerprint, and the image size once known. Paths that are not valid UTF-8 are stored as escaped bytes. |
-| `objects` | **Every** object, in paint order from back to front: persistent ID, asset ID, and bounds. Also whether the bounds already follow the image's proportions. |
-| `camera` | World position of the center, and zoom |
-| Unknown fields | Kept and written back unchanged |
-
-**Rules**
-
-- **IDs** in the document are its own and never reused. Today's `ObjectId` and `AssetId` are counters of one session.
-- **Proportions.** The first known size of an image may fit an object only if its bounds do not follow the proportions yet and the user has not resized it. Today the first probe also refits a resized object.
-- **New files** found on opening go to free slots after the restored objects. `layout::slot(objects.len())` can land on a restored one.
-- **Missing files** keep their object and are reported.
-- **Several objects per asset** are allowed. `Workspace::object_of` relies on one object per asset in order of ID and needs a map instead.
-- **Replaced files** (`Reconciled::Replaced`) must have their previews checked again. `Workspace::apply` ignores that result today.
-- **Recovery files** are separate from the document, in `~/Library/Application Support`. Autosave writes only there, and saving the document removes them. The app writes nothing into the media folder unless the user saves a document there.
-
-**Steps.** Each one is a reviewable change.
-
-1. `core/src/document.rs`: types, reading with limits on size and count, and writing. Tests save and reopen random scenes, with files arriving in a different order, and require identical bounds, paint order and camera. Adds `serde_json`.
-2. Atomic save: temporary file next to the target, sync, rename, sync the folder. Follow `replace_canvas_file`. Inject failures at each step and require the old file to be intact.
-3. Restore and reconcile, with the rules above: match by path, then by file key and size. Use `Catalog::relocate` only when both match and the old path is gone.
-4. Import of Tauri canvases: open read-only, show what cannot be translated (crop, video settings), and save only to a new file. Require the original to be byte-identical.
-5. App: open, save, save as, an edited marker, asking before unsaved changes are lost, and recovery files.
-6. Undo, which shares the edit records with step 5.
-
-Measure file size and save time with 100,000 objects in step 1. The estimate is 15 to 25 MB.
-
-**What the Tauri format holds** (`src/utils/fs.ts`): `items` with `id`, `type`, `filePath`, `x`, `y`, `width`, `height`, and optionally source size, crop, duration, frame rate and preview paths; `viewport` with `x`, `y`, `zoom`; `settings`; `devMode`. It has no version field. Paths are relative to the project folder where possible. Array order is paint order. A point is on screen at `(item + viewport) × zoom`, while the native camera's offset is in screen points.
-
-**Open for the operator:** the final extension, and the default folder for new documents.
-
-### VM-05 constraints from the image work
-
-- GPUI's image path copies pixels on the main thread and keeps them in memory. At 60 frames per second a 4K stream would copy about 2 GB per second. Video needs a surface, not images.
-- GPUI 0.3 offers `paint_surface` on macOS for `CVPixelBuffer` in bi-planar 4:2:0. That is the first candidate. Colors, HDR and pixel ownership are unverified.
-- Frames reach the display about 32 ms after submission, because three are queued. Audio sync must account for it.
-- Decoders must share a memory budget with previews, and their cancelled calls also count against a thread limit.
+Moving, renaming and deleting media stays out of scope until the operator asks for it.

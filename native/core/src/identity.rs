@@ -93,6 +93,16 @@ pub struct FileKey {
 pub struct Observation {
     pub locator: Locator,
     pub file_key: Option<FileKey>,
+    pub revision: Option<Revision>,
+}
+
+/// What is saved about a file to recognize it later, after a rename for one.
+/// It has no volume, because its number changes whenever a disk is connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Revision {
+    pub file: Option<u64>,
+    pub size: u64,
+    pub modified_ns: i64,
 }
 
 /// Identifies one revision of a file without reading its contents.
@@ -150,7 +160,9 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn observe(&mut self, observation: Observation) -> Reconciled {
-        let Observation { locator, file_key } = observation;
+        let Observation {
+            locator, file_key, ..
+        } = observation;
         if let Some(&id) = self.by_locator.get(&locator) {
             // Losing or gaining metadata is not evidence of a different file.
             let Some(key) = file_key else {
@@ -209,6 +221,12 @@ impl Catalog {
         self.assets.get(self.index(id)?)
     }
 
+    /// Every asset, in order of first observation.
+    pub fn iter(&self) -> impl Iterator<Item = (AssetId, &Asset)> {
+        let ids = (self.first_id..).map(AssetId);
+        ids.zip(&self.assets)
+    }
+
     pub fn len(&self) -> usize {
         self.assets.len()
     }
@@ -225,7 +243,17 @@ impl Catalog {
         };
     }
 
-    fn index(&self, id: AssetId) -> Option<usize> {
+    /// An empty catalog for later, which shares no ID with this one unless this
+    /// one grows by billions of assets until then.
+    pub fn successor(&self) -> Self {
+        Self {
+            first_id: self.first_id + self.assets.len() as u64 + (1 << 32),
+            ..Self::default()
+        }
+    }
+
+    /// Position of an asset in the order of first observation.
+    pub(crate) fn index(&self, id: AssetId) -> Option<usize> {
         let index = usize::try_from(id.0.checked_sub(self.first_id)?).ok()?;
         (index < self.assets.len()).then_some(index)
     }
@@ -239,6 +267,7 @@ mod tests {
         Observation {
             locator: Locator::new(path.into()),
             file_key: file.map(|file| FileKey { volume: 1, file }),
+            revision: None,
         }
     }
 
@@ -390,6 +419,7 @@ mod tests {
             new_id(catalog.observe(Observation {
                 locator,
                 file_key: None,
+                revision: None,
             }));
         }
         assert_eq!(catalog.len(), 2);

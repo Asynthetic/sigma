@@ -36,7 +36,7 @@ native/target/release/visual-manager-native "$library"
 ```
 
 1. Images should appear within half a second, nearest to the center first. Scroll steadily: new images should already be there. Scroll fast: placeholders fill in shortly after you stop.
-2. Press **Cmd+1**. All images should fill in within about seven seconds while panning and zooming stay smooth.
+2. Press **Cmd+1**. All images should fill in within a few seconds while panning and zooming stay smooth. Quit and repeat: they should appear at once.
 3. Zoom into one image. It should become sharp in steps, without going blank.
 4. Press **Shift+Cmd+D**, select an image and compare what it has with what it wants.
 5. Files that cannot be shown name the reason, such as `JPG · damaged`.
@@ -45,21 +45,49 @@ native/target/release/visual-manager-native "$library"
 
 Remove the folder with `rm -rf "$(dirname "$library")"`.
 
+## Workspaces
+
+Use a copy of some images, because a few steps rename files. Save workspaces to another folder.
+
+1. Open the folder, move and resize some images, and press **Cmd+Z** and **Shift+Cmd+Z**. The title shows the edited marker, and undoing everything clears it.
+2. Press **Cmd+S** and choose a name. Quit, start the app with the path of the workspace, and compare: positions, overlap, zoom and place should be the same. Repeat with a window of another size.
+3. Quit, then rename one image in the Finder, delete another and add a third. Open the workspace. The renamed one is in its place, the deleted one says **missing**, and the new one covers nothing.
+4. Select the missing one and use **File → Locate Missing File…**.
+5. Edit, then try **Cmd+W**, **Cmd+Q**, **Cmd+N** and the red window control. Each should ask. Try all three answers, and cancel the save panel once.
+6. Edit, wait ten seconds, and end the process with `kill -9`. Start the app without a path. It should offer the work, marked as edited.
+7. Edit and log out of macOS. After logging in, the app should offer the work.
+8. Save a workspace of an external disk, disconnect it, and open the workspace. The images should say **disk not connected**. Connect the disk and press **Cmd+R**.
+9. Open a canvas of the Tauri app and compare. Its file should be unchanged.
+
 ## Evaluation with a real library
 
-Everything so far used generated images. This is the operator's check before VM-04. The app opens files read-only and writes nothing. Results stay on your machine: do not add names or screenshots of private photos to the repository.
+Everything so far used generated images. This is the operator's check. The app opens media read-only. Results stay on your machine: do not add names or screenshots of private photos to the repository.
 
 1. Open a folder you know with a few hundred photos, then your largest one. Note the number of files and how long the first screen takes.
 2. Scroll and zoom with the trackpad for a few minutes, as you would when choosing photos. Look for stutter, blank images that stay, and pictures that are too soft for their size.
 3. Check portrait photos from a phone, wide-gamut photos, panoramas and screenshots. Compare rotation, proportions and color with Preview. Colors are converted to sRGB, so very saturated ones may look duller.
-4. Look for files labelled **no preview** or **damaged** that other apps open. RAW and video files have no preview yet.
-5. Press **Cmd+1** to see everything. Large folders fill in slowly, about 180 files per second with the generated ones. Decide whether that needs a cache on disk.
+4. Look for files labelled **no preview** or **damaged** that other apps open.
+   - **RAW:** compare rotation and color of ARW and DNG files with Preview. They show the camera's own JPEG, so they may differ from a developed photo and are limited to its size.
+   - **Videos:** each should show a frame and a ▶ badge. HDR videos look duller than in QuickTime Player.
+5. Press **Cmd+1** to see everything. The first time, about 300 files per second fill in. Quit, start again and repeat: it should take less than a second.
 6. Watch **Memory** in Activity Monitor. Up to about 700 MB was measured with generated files. Note anything above 1.5 GB, or growth when you open folders repeatedly.
 7. The first time, macOS asks whether the app may read an external disk. Until you answer, the window says that it is waiting. If you use an external or network volume, open a folder there and disconnect it while images load. The app should stay responsive.
 8. Edit a photo elsewhere and return to the window. It should update.
-9. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
+9. Press **Cmd+F** and type part of a file name. Go through the matches with Enter, close the search with Escape, and walk with the arrow keys.
+10. Press **Shift+Cmd+D** and try the other shortcuts, dragging, resizing and **Escape**.
 
 Report what is wrong, slow or missing, with the file type and size.
+
+## Video playback experiment
+
+It is separate from the app and plays without sound. Space pauses, the arrow keys seek, and **Q** quits.
+
+```sh
+cd native/video/playback
+cargo +1.100.1 run --release --locked -- /path/to/a/video.mp4
+```
+
+Compare motion and color with QuickTime Player, on battery too. Try a long MKV, a portrait video from a phone and an HDR video.
 
 ## Folder ingestion
 
@@ -162,3 +190,59 @@ stat -f '%z bytes' native/target/release/visual-manager-native
 ```
 
 Each workload reports the first launch and five consecutive warm launches. For a cold-start proxy, run the workload first after reboot against a previously built executable. Report first-launch and warm results separately and document whether the machine was rebooted. The 10 ms window poll adds sampling uncertainty. A missing window or an exited process is an incomplete sample. The observer uses the macOS CoreGraphics API directly through Swift and terminates its child externally. Use the menu and keyboard smoke checks to qualify normal shutdown.
+
+## Linux
+
+```sh
+sudo apt-get install cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml
+native/target/release/visual-manager-native <folder or workspace>
+```
+
+With `TURBOJPEG_SOURCE=pkg-config` an installed libjpeg-turbo 3 is linked, and `nasm` is not needed. Name the toolchain, because the repository pins an older one for the old app.
+
+**Which renderer.** Start it with `VK_LOADER_DEBUG=driver` to see the device that Vulkan opens. `nvidia-smi` has to list the process. This must print nothing:
+
+```sh
+grep -E 'llvmpipe|lvp|swrast' /proc/"$(pgrep -n visual-manager)"/maps
+```
+
+**File panels** come from the desktop portal, which runs in the user session and has to know the display. If the status bar says that no panel appeared, this tells it, until the next logout:
+
+```sh
+systemctl --user import-environment DISPLAY XAUTHORITY
+systemctl --user reset-failed xdg-desktop-portal-gtk
+```
+
+### Over Moonlight
+
+For a person, on a machine whose display is streamed by Sunshine. **Nothing here has been done yet.** Start the app from a terminal in that session, or from elsewhere with its display:
+
+```sh
+DISPLAY=:1 XAUTHORITY=<authority file of that display> native/target/release/visual-manager-native <folder>
+```
+
+What you see passes six stages. Judge each by its own numbers, and never take the sum for the app:
+
+| Stage | Look at |
+| --- | --- |
+| Drawing on the host | **Ctrl+Shift+D** in the app. `plan` and `paint` are its own work. |
+| Capture and encoding | The Sunshine log, and *host processing latency* in Moonlight |
+| Network | *Network latency* and dropped frames in Moonlight |
+| Decoding | *Decoding time* in Moonlight |
+| Client display | Its refresh rate, V-Sync and frame pacing |
+
+A delay in the stream is not the delay of the app at a display of its own. To tell them apart, repeat a step that feels slow while the host overlay is visible.
+
+- [ ] Text is sharp at the resolution of the stream, and gradients have no bands that the host does not have
+- [ ] Panning with the middle button or the space bar follows the pointer without tearing
+- [ ] The wheel zooms at the pointer, and a trackpad scrolls and pinches
+- [ ] Select, drag a rectangle, move, resize at a corner, **Escape** in the middle of each
+- [ ] **Ctrl+Z**, **Ctrl+Shift+Z**, **Ctrl+D**, **Delete**
+- [ ] **Ctrl+F**, type part of a name, **Enter**, **Shift+Enter**, **Escape**
+- [ ] **Ctrl+S** shows a panel. Save, quit, and open the file again: same places, same view.
+- [ ] Edit something and press **Ctrl+Q**: the question appears, **Escape** keeps the window, **Enter** saves
+- [ ] Shortcuts reach the app and are not taken by the client
+- [ ] Colors of a known photo against another viewer in the same stream
+- [ ] A folder of real photos: first overview, then the same after a restart
+- [ ] Resize the window, and change the resolution of the stream while the app is open

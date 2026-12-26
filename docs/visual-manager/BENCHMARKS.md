@@ -528,3 +528,131 @@ Apple's ImageIO, one file at a time, p50:
 ### Not covered
 
 TIFF and BMP, which the folders did not contain. A network volume, a disk unplugged while reading, a physical trackpad and keyboard, and color or sharpness as judged by eye.
+
+## Workspaces (VM-04)
+
+Measured on 2026-12-24 on the machine described in [VM-03](#vm-03-image-system), on power, with nothing else measured at the same time. All files were generated.
+
+### Saving and opening
+
+Median of 15 rounds in ms. Each object has its own file with a 26-character path. Only the first row runs on the main thread.
+
+| | 1,000 | 10,000 | 100,000 |
+| --- | ---: | ---: | ---: |
+| Copy the contents for saving | 0.01 | 0.06 | 0.85 |
+| Turn them into JSON | 0.27 | 1.5 | 15.5 |
+| Save, with both syncs | 8.1 | 11.0 | 41.7 |
+| Save, slowest | 8.5 | 12.0 | 52.5 |
+| Read the file | 0.07 | 0.21 | 2.4 |
+| Parse and check it | 1.2 | 6.9 | 74.6 |
+| Build the workspace | 0.17 | 1.1 | 12.5 |
+| Size | 0.23 MiB | 2.4 MiB | 24 MiB |
+| Peak memory of one save and one opening | 3 MiB | 16 MiB | 139 MiB |
+
+A sync asks the disk to empty its cache, which takes most of the time of a small save. Records are written one at a time. Building the whole file in memory first had raised the peak of 15 saves in a row from 131 to 716 MiB, because the allocator keeps large blocks.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/core/Cargo.toml --example documents
+```
+
+### Reopening in the app
+
+Seven rounds each with folders of empty files, after the system had read them once. The window was active.
+
+| Files | First frame with everything in place | All files looked for | Longest gap between frames |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 8 ms | 42 ms | 8 ms, 48 ms in the first round |
+| 10,000 | 17–25 ms | 358–367 ms | 9 ms |
+| 99,800 | 100–125 ms | 3.5–4.6 s | 9–30 ms |
+
+The display refreshes every 8.3 ms, so the first column is that coarse. Files on a disk that sleeps or was not read before take longer to look for, but the arrangement does not wait for them.
+
+```sh
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml --features workloads
+VISUAL_MANAGER_REOPEN=1 native/target/release/visual-manager-native FOLDER
+```
+
+### Interrupted saves
+
+`core/tests/interruption.rs` kills a process with `SIGKILL` at 40 different moments while it saves and writes recovery copies. The file and the copy were whole every time. The test found that eight kills before the first write blocked saving to that name, which is fixed. A power failure was not tested.
+
+## Preview cache, RAW and video
+
+Measured on 2026-12-24 and 25 on the machine described in [VM-03](#vm-03-image-system), on power. "Restart" is a new process with a filled preview cache. The system still had the files in memory unless stated, and the external disk was not cold.
+
+### The whole app with real folders
+
+The combined build with every change of this phase and an empty preview cache, one run each, with the window active. The external folder was measured again after the review fixes. Two earlier runs with an empty cache took 15.4 s, right after the disk had been reconnected and with an inactive window, and 18.5 s. Compare with [VM-Q1](#browsing-1), where the same external folder showed no pictures.
+
+| | Internal, 26 pictures | External, 5,394 pictures |
+| --- | ---: | ---: |
+| First opening until the screen is filled | 294 ms | 428 ms |
+| After a restart | 159 ms | 190 ms |
+| Everything on screen at once, first time | — | **17.2 s** |
+| The same after a restart | — | **0.29 s** |
+| Missed frames in the overview, first time and restart | 0 and 1 | 9 of 2,059 and 0 of 35 |
+| Longest drawing time in the overview | 1.4 ms | 5.8 ms |
+| Footprint at the end, first time and restart | 225 and 163 MiB | 385 and 196 MiB |
+| Cache on disk | 13 MiB | 245 MiB |
+
+Since VM-Q1 the external folder also counts 1,110 videos and 309 RAW files, which showed nothing before. Thirty files have no picture and say why.
+
+```sh
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml --features workloads
+VISUAL_MANAGER_CACHE="$(mktemp -d)" VISUAL_MANAGER_PHASES=Open,Overview native/target/release/visual-manager-native FOLDER
+```
+
+### Overviews of generated images
+
+| 5,500 JPEG files of 12 MP | Complete | Longest drawing time | Missed frames |
+| --- | ---: | ---: | ---: |
+| Before | No pictures | 2.1 ms | 0 |
+| Empty cache | 9.4–9.7 s | 4.3–5.7 ms | 4 |
+| Restart, three runs | 320–382 ms | 4.2–5.8 ms | 1–2 |
+| Restart, contents of the cache dropped from memory | 479–539 ms | 4.3–4.7 ms | 1–8 |
+
+The run with 9.4 s had an inactive window, whose missed frames mean nothing. Two of the three last runs were inactive as well. With 1,000 files the overview took 1.5–1.6 s before, 0.57 s with an empty cache and 0.10 s after a restart.
+
+After changing 100 of 1,000 sources, exactly those were read again. After damaging 200 entries, exactly those were replaced. With a limit of 64 MiB for 5,500 files the folder stayed at 58 MiB, but the next start found only 9% of the entries.
+
+**Cost.** In the sequence with 1,000 files the footprint is 40 to 130 MiB higher than before. It did not grow over four rounds. The cause was not found.
+
+### Embedded pictures
+
+Every file of three folders on the external disk: 192 ARW, 58 DNG and 37 HEIC, without a failure. Each comes from one camera model. p50 in ms, and median per file:
+
+| | Before | Now | Before, six at once | Now, six at once | Read | Peak memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| HEIC, 256 px | 65 | 2.3 | 176 | 3.1 | 3.4 → 0.26 MB | 17 → 6 MB |
+| ARW, 512 px | 100 | 5.7 | 162 | 6.4 | 11 → 1.0 MB | 368 → 5.8 MB |
+| DNG, 512 px | 87 | 1.4 | 241 | 1.9 | 24 → 0.13 MB | 655 → 3.6 MB |
+
+"Before" is a developed RAW file, which the app never offered, and a full HEIC decode. All 824 comparisons with the developed or full image had the same proportions and rotation.
+
+```sh
+cargo +1.100.1 run --release --locked --manifest-path native/media/Cargo.toml --example embedded
+```
+
+### Video
+
+**Still frames.** 48 of 48 real files in three folders and all generated clips, checked again after the review fixes. 11.5 ms median once the process has decoded its first video, which takes about 75 ms. At most 2.4 MB were read, also from a file of 5.4 GB.
+
+**Playback**, one run of 6.3 s each in the experiment, at 60 frames per second in a 120 Hz window:
+
+| | First frame | Seek p50 / max | Dropped | CPU, of one core | Footprint |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H.264, 1080p | 73 ms | 14 / 24 ms | 0 | 15% and 5% in the decoder | 126 MB |
+| HEVC, 4K | 107 ms | 15 / 130 ms | 0 | 14% and 5% | 202 MB |
+| HEVC, 4K, 10 bit HLG | 128 ms | 13 / 71 ms | 0 | 15% and 5% | 202 MB |
+| 1080p drawn as images | 87 ms | 19 / 29 ms | 0 | 36%, 23% on the main thread | 193 MB |
+| 4K drawn as images | 102 ms | 29 / 79 ms | 1 | 50%, 38% on the main thread | 469 MB |
+
+An empty window has 80 MB. Frames stayed on the display for 16.67 ms at p50 and p95. Four 4K videos at once dropped nothing, with 33% of a core and 507 MB. Of 14 real files played, one dropped one frame. Their first frame took 16 to 93 ms, and 1.57 s for the very first file. Seeking in a film of 5.4 GB took 61 ms, at most 120 ms.
+
+After the review fixes, only the three generated clips were played again: nothing was dropped, and seeking took 12.5 to 13.8 ms at p50. Finding a place in a Matroska file without an index fell from 1.08 s to 2.5 ms.
+
+Not covered: sound, playing for longer than 17 seconds, battery, Intel Macs and a cold disk.
+
+### Linux
+
+See [the Linux qualification](VM-Q2-LINUX.md#performance), which includes a comparison with the M5.

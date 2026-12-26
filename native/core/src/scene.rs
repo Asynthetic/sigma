@@ -8,6 +8,11 @@ use crate::geometry::{Point, Rect};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(usize);
 
+impl ObjectId {
+    /// Not higher than any other, for searching ordered collections.
+    pub(crate) const FIRST: Self = Self(0);
+}
+
 #[derive(Debug)]
 pub struct Object<T> {
     pub id: ObjectId,
@@ -22,8 +27,10 @@ pub struct Object<T> {
 /// with a grid index; `docs/visual-manager/BENCHMARKS.md` records why it stays.
 #[derive(Debug)]
 pub struct Scene<T> {
-    /// ID of `objects[0]`. Advances on `clear` so that IDs are never reused.
+    /// The lowest ID in use. Advances on `clear` so that IDs are never reused.
     first_id: usize,
+    next_id: usize,
+    /// Sorted by ID. Without removals, an object's index is its ID minus the first.
     objects: Vec<Object<T>>,
     /// Objects painted after all others, from back to front.
     raised: Vec<ObjectId>,
@@ -35,6 +42,7 @@ impl<T> Default for Scene<T> {
     fn default() -> Self {
         Self {
             first_id: 0,
+            next_id: 0,
             objects: Vec::new(),
             raised: Vec::new(),
             is_raised: Vec::new(),
@@ -45,7 +53,8 @@ impl<T> Default for Scene<T> {
 impl<T> Scene<T> {
     pub fn insert(&mut self, bounds: Rect, payload: T) -> ObjectId {
         debug_assert!(bounds.is_valid());
-        let id = ObjectId(self.first_id + self.objects.len());
+        let id = ObjectId(self.next_id);
+        self.next_id += 1;
         self.objects.push(Object {
             id,
             bounds,
@@ -61,7 +70,48 @@ impl<T> Scene<T> {
     /// Position of an object in [`Scene::objects`].
     pub fn index(&self, id: ObjectId) -> Option<usize> {
         let index = id.0.checked_sub(self.first_id)?;
-        (index < self.objects.len()).then_some(index)
+        if self
+            .objects
+            .get(index)
+            .is_some_and(|object| object.id == id)
+        {
+            return Some(index);
+        }
+        // Each removed object moved the ones after it down by one place.
+        let removed = self.next_id - self.first_id - self.objects.len();
+        let end = index.min(self.objects.len());
+        let start = index.saturating_sub(removed).min(end);
+        let nearby = &self.objects[start..end];
+        let found = nearby.binary_search_by_key(&id, |object| object.id).ok()?;
+        Some(start + found)
+    }
+
+    pub fn payload_mut(&mut self, id: ObjectId) -> Option<&mut T> {
+        let index = self.index(id)?;
+        Some(&mut self.objects[index].payload)
+    }
+
+    /// Takes objects out. Those that were raised lose their place in the paint
+    /// order, which [`Scene::raised`] tells beforehand.
+    pub fn remove(&mut self, selection: &Selection) -> Vec<Object<T>> {
+        let (removed, kept) = std::mem::take(&mut self.objects)
+            .into_iter()
+            .partition(|object| selection.contains(object.id));
+        self.objects = kept;
+        self.set_raised(self.raised.clone());
+        removed
+    }
+
+    /// Puts removed objects back under their earlier IDs.
+    pub fn put_back(&mut self, objects: Vec<Object<T>>) {
+        debug_assert!(
+            objects
+                .iter()
+                .all(|object| object.id.0 < self.next_id && self.index(object.id).is_none())
+        );
+        self.objects.extend(objects);
+        self.objects.sort_by_key(|object| object.id);
+        self.set_raised(self.raised.clone());
     }
 
     /// Replaces an object's bounds unless the ID is stale or the bounds invalid.
@@ -80,9 +130,20 @@ impl<T> Scene<T> {
 
     /// Removes every object. IDs issued earlier stay invalid.
     pub fn clear(&mut self) {
-        self.first_id += self.objects.len();
+        self.first_id = self.next_id;
         self.objects = Vec::new();
         self.set_raised(Vec::new());
+    }
+
+    /// An empty scene for later, which shares no ID with this one unless this one
+    /// grows by billions of objects until then.
+    pub fn successor(&self) -> Self {
+        let first = self.next_id + (1 << 32);
+        Self {
+            first_id: first,
+            next_id: first,
+            ..Self::default()
+        }
     }
 
     /// Paints the selected objects in front of all others, in their current order.
@@ -119,7 +180,8 @@ impl<T> Scene<T> {
             .is_some_and(|&raised| raised)
     }
 
-    fn paint_order(&self) -> impl DoubleEndedIterator<Item = &Object<T>> {
+    /// All objects from back to front.
+    pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = &Object<T>> {
         let rest = self.objects.iter();
         rest.filter(|object| self.raised.is_empty() || !self.is_raised(object.id))
             .chain(self.raised.iter().filter_map(|&id| self.get(id)))
@@ -274,6 +336,48 @@ mod tests {
         assert_eq!(order(&scene), [b, c, d, e, a]);
         scene.clear();
         assert!(scene.raised().is_empty());
+    }
+
+    #[test]
+    fn removed_objects_can_be_put_back_where_they_were() {
+        let area = Rect::new(0., 0., 10., 10.);
+        // Every subset of six objects, so that each index shift occurs.
+        for subset in 0..64_usize {
+            let mut scene = Scene::default();
+            scene.insert(area, 99);
+            scene.clear();
+            let ids: Vec<_> = (0..6).map(|index| scene.insert(area, index)).collect();
+            let select = |ids: &[ObjectId]| ids.iter().copied().collect::<Selection>();
+            scene.raise(&select(&[ids[1], ids[4]]));
+            let raised = scene.raised().to_vec();
+            let order = |scene: &Scene<_>| scene.paint_order().map(|o| o.id).collect::<Vec<_>>();
+            let before = order(&scene);
+
+            let chosen: Vec<_> = (0..6).filter(|bit| subset >> bit & 1 == 1).collect();
+            let gone = select(&chosen.iter().map(|&index| ids[index]).collect::<Vec<_>>());
+            let removed = scene.remove(&gone);
+            assert_eq!(removed.len(), chosen.len());
+            for (index, &id) in ids.iter().enumerate() {
+                let found = scene.get(id).map(|object| object.payload);
+                assert_eq!(found, (!gone.contains(id)).then_some(index), "{subset:b}");
+            }
+            let left: Vec<_> = before
+                .iter()
+                .filter(|id| !gone.contains(**id))
+                .copied()
+                .collect();
+            assert_eq!(order(&scene), left);
+
+            let later = scene.insert(area, 6);
+            scene.put_back(removed);
+            scene.set_raised(raised);
+            for (index, &id) in ids.iter().chain([&later]).enumerate() {
+                assert_eq!(scene.get(id).map(|object| object.payload), Some(index));
+            }
+            let mut expected = before;
+            expected.insert(4, later);
+            assert_eq!(order(&scene), expected);
+        }
     }
 
     #[test]

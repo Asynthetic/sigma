@@ -1,22 +1,55 @@
 //! The application: its menus, key bindings and window.
 
-use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    rc::Rc,
+};
 
 use gpui::{
-    Application, Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
+    Bounds, CursorHideMode, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
     WindowOptions, actions, prelude::*, px, size,
 };
-use gpui_platform_macos::MacPlatform;
 
-use crate::view::WorkspaceView;
+use visual_manager_core::cache::Usage;
+
+use crate::{
+    find::CONTEXT,
+    loader,
+    platform::{self, shortcut},
+    view::WorkspaceView,
+};
 
 actions!(
     visual_manager,
     [
         Quit,
         CloseWindow,
-        OpenFolder,
+        New,
+        Open,
+        OpenFile,
+        Save,
+        SaveAs,
+        RecoverWork,
+        Undo,
+        Redo,
+        Duplicate,
+        Remove,
         SelectAll,
+        Reveal,
+        LocateFile,
+        CheckFiles,
+        ClearCache,
+        FindFile,
+        FindNext,
+        FindPrevious,
+        StopFinding,
+        EraseLetter,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
         Cancel,
         ZoomIn,
         ZoomOut,
@@ -27,27 +60,87 @@ actions!(
     ]
 );
 
+/// Argument for what the menu does on macOS. There is no menu on Linux.
+const CLEAR_CACHE: &str = "--clear-preview-cache";
+
+pub fn describe_cleared(removed: &Usage) -> String {
+    match removed.entries {
+        0 => "There were no stored previews.".into(),
+        count => format!(
+            "Removed {count} stored preview file{}, {} MiB.",
+            if count == 1 { "" } else { "s" },
+            removed.bytes.div_ceil(1 << 20)
+        ),
+    }
+}
+
 pub fn run() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let directory = args.next().map(PathBuf::from);
+    let path = args.next().map(PathBuf::from);
     if args.next().is_some() {
-        eprintln!("Usage: visual-manager-native [directory]");
+        eprintln!("Usage: visual-manager-native [folder or workspace | {CLEAR_CACHE}]");
         return ExitCode::FAILURE;
     }
+    // Before a display is needed.
+    if path
+        .as_ref()
+        .is_some_and(|path| path == Path::new(CLEAR_CACHE))
+    {
+        return match loader::clear_cache() {
+            Ok(removed) => {
+                println!("{}", describe_cleared(&removed));
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Could not clear the preview cache: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let application = match platform::application() {
+        Ok(application) => application,
+        Err(reason) => {
+            eprintln!("{reason}");
+            return ExitCode::FAILURE;
+        }
+    };
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
-    Application::with_platform(Rc::new(MacPlatform::new(false))).run(move |cx| {
+    application.run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         // The space bar and shortcuts are used together with the pointer.
         cx.set_cursor_hide_mode(CursorHideMode::Never);
         cx.bind_keys(key_bindings());
+        #[cfg(target_os = "linux")]
+        cx.set_prompt_builder(crate::prompt::build);
         cx.set_menus([
             Menu::new("Visual Manager").items([MenuItem::action("Quit Visual Manager", Quit)]),
             Menu::new("File").items([
-                MenuItem::action("Open Folder…", OpenFolder),
+                MenuItem::action("New Workspace", New),
+                MenuItem::action("Open Folder or Workspace…", Open),
+                MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
+                MenuItem::action("Save", Save),
+                MenuItem::action("Save As…", SaveAs),
+                MenuItem::separator(),
+                MenuItem::action("Recover Unsaved Work…", RecoverWork),
+                MenuItem::separator(),
+                MenuItem::action("Reveal in Finder", Reveal),
+                MenuItem::action("Locate Missing File…", LocateFile),
+                MenuItem::action("Look for Files Again", CheckFiles),
+                MenuItem::separator(),
+                MenuItem::action("Clear Preview Cache", ClearCache),
             ]),
-            Menu::new("Edit").items([MenuItem::action("Select All", SelectAll)]),
+            Menu::new("Edit").items([
+                MenuItem::action("Undo", Undo),
+                MenuItem::action("Redo", Redo),
+                MenuItem::separator(),
+                MenuItem::action("Duplicate", Duplicate),
+                MenuItem::action("Remove from Workspace", Remove),
+                MenuItem::action("Select All", SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Find by Name…", FindFile),
+            ]),
             Menu::new("View").items([
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
@@ -72,8 +165,14 @@ pub fn run() -> ExitCode {
             },
             move |window, cx| {
                 #[cfg(feature = "workloads")]
-                let (directory, objects) = crate::workload::arguments(directory);
-                let view = cx.new(|cx| WorkspaceView::new(directory, window, cx));
+                let (path, objects) = crate::workload::arguments(path);
+                let quietly = path.is_some();
+                let view = cx.new(|cx| WorkspaceView::new(path, window, cx));
+                if let Some(folder) = recovery_folder() {
+                    view.update(cx, |view, cx| {
+                        view.recover_from(folder, quietly, window, cx)
+                    });
+                }
                 #[cfg(feature = "workloads")]
                 crate::workload::start(&view, objects, window, cx);
                 view
@@ -102,21 +201,52 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// Only this app uses it, unlike the folders that the user chooses.
+fn recovery_folder() -> Option<PathBuf> {
+    if cfg!(feature = "workloads") {
+        return None; // A measurement leaves nothing behind.
+    }
+    let app = "com.asynthetic.visual-manager.native";
+    Some(platform::data_folder()?.join(app).join("Recovery"))
+}
+
 /// macOS takes some combinations before any app sees them. **⌥⌘D**, for one,
 /// hides the Dock.
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-w", CloseWindow, None),
-        KeyBinding::new("cmd-o", OpenFolder, None),
-        KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new(shortcut!("q"), Quit, None),
+        KeyBinding::new(shortcut!("w"), CloseWindow, None),
+        KeyBinding::new(shortcut!("n"), New, None),
+        KeyBinding::new(shortcut!("o"), Open, None),
+        // For systems whose panel shows either files or folders.
+        KeyBinding::new(shortcut!("shift-o"), OpenFile, None),
+        KeyBinding::new(shortcut!("s"), Save, None),
+        KeyBinding::new(shortcut!("shift-s"), SaveAs, None),
+        KeyBinding::new(shortcut!("z"), Undo, None),
+        KeyBinding::new(shortcut!("shift-z"), Redo, None),
+        KeyBinding::new(shortcut!("d"), Duplicate, None),
+        KeyBinding::new("backspace", Remove, None),
+        KeyBinding::new("delete", Remove, None),
+        KeyBinding::new(shortcut!("shift-r"), Reveal, None),
+        KeyBinding::new(shortcut!("r"), CheckFiles, None),
+        KeyBinding::new(shortcut!("f"), FindFile, None),
+        KeyBinding::new("left", SelectLeft, None),
+        KeyBinding::new("right", SelectRight, None),
+        KeyBinding::new("up", SelectUp, None),
+        KeyBinding::new("down", SelectDown, None),
+        KeyBinding::new(shortcut!("a"), SelectAll, None),
         KeyBinding::new("escape", Cancel, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd-+", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ActualSize, None),
-        KeyBinding::new("cmd-1", FitAll, None),
-        KeyBinding::new("cmd-2", FitSelection, None),
-        KeyBinding::new("cmd-shift-d", ToggleDiagnostics, None),
+        KeyBinding::new(shortcut!("="), ZoomIn, None),
+        KeyBinding::new(shortcut!("+"), ZoomIn, None),
+        KeyBinding::new(shortcut!("-"), ZoomOut, None),
+        KeyBinding::new(shortcut!("0"), ActualSize, None),
+        KeyBinding::new(shortcut!("1"), FitAll, None),
+        KeyBinding::new(shortcut!("2"), FitSelection, None),
+        KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
+        // The last one wins where several fit, so these stay at the end.
+        KeyBinding::new("enter", FindNext, Some(CONTEXT)),
+        KeyBinding::new("shift-enter", FindPrevious, Some(CONTEXT)),
+        KeyBinding::new("escape", StopFinding, Some(CONTEXT)),
+        KeyBinding::new("backspace", EraseLetter, Some(CONTEXT)),
     ]
 }

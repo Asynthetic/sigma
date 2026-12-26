@@ -21,6 +21,7 @@ use gpui::{
     px,
 };
 use visual_manager_core::{
+    cache::Picture,
     identity::Fingerprint,
     previews::{Job, Outcome, Source, TIERS, Work},
 };
@@ -77,6 +78,9 @@ pub fn arguments(directory: Option<PathBuf>) -> (Option<PathBuf>, Options) {
 }
 
 pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window, cx: &mut App) {
+    if crate::reopen::is_requested() {
+        return crate::reopen::start(view, window);
+    }
     if options.objects == 0 {
         return crate::browse::start(view, window);
     }
@@ -84,7 +88,7 @@ pub fn start(view: &Entity<WorkspaceView>, options: Options, window: &mut Window
         view.synthesize(options.objects, options.images)
     });
     println!(
-        "phase,objects,images,active,scale,frames,visible,drawn,areas,refresh_ms,\
+        "phase,objects,images,active,scale,frames,visible,drawn,pictures,areas,refresh_ms,\
          draw_p50,draw_p95,draw_p99,draw_max,submit_p50,submit_p99,\
          input_to_submit_p50,input_to_submit_p99,interval_p50,interval_p95,interval_p99,\
          interval_max,missed"
@@ -247,7 +251,7 @@ impl Session {
         let mut frames = Frames::collect(&mut self.collector, window);
         let cost = self.view.read(cx).cost;
         println!(
-            "{phase:?},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
+            "{phase:?},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},\
              {:.2},{:.2},{:.2},{:.2},{:.2},{missed}",
             self.view.read(cx).workspace.scene().objects().len(),
             self.images,
@@ -256,6 +260,7 @@ impl Session {
             frames.draws.len(),
             cost.visible,
             cost.drawn,
+            cost.pictures,
             cost.covered,
             frames.refresh.as_secs_f64() * 1e3,
             at(&mut frames.draws, 50),
@@ -323,9 +328,17 @@ impl Frames {
         frames
     }
 
-    /// Intervals that lasted at least one more refresh than they should.
+    /// Intervals that lasted at least one more refresh than they should. GPUI does
+    /// not know the refresh rate on Linux, where the median interval stands in for
+    /// it. That hides a window which is slow all the time, so compare the interval
+    /// with the display as well.
     pub fn missed(&self) -> usize {
-        let late = |interval: &&Duration| **interval > self.refresh.mul_f64(1.5);
+        let mut sorted = self.intervals.clone();
+        let refresh = match self.refresh {
+            Duration::ZERO => Duration::from_secs_f64(at(&mut sorted, 50) / 1e3),
+            refresh => refresh,
+        };
+        let late = |interval: &&Duration| **interval > refresh.mul_f64(1.5);
         self.intervals.iter().filter(late).count()
     }
 }
@@ -349,7 +362,7 @@ pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
         modified_ns: 0,
         changed_ns: 0,
     };
-    let Work::Decode(side) = job.work else {
+    let (Work::Load(side) | Work::Decode(side)) = job.work else {
         return Outcome::Probed(Source {
             width: 6000,
             height: 4000,
@@ -366,5 +379,10 @@ pub fn synthetic(job: &Job, path: &Path) -> Outcome<Image> {
             pixels.extend([(y * 255 / height) as u8, across, shade, 255]);
         }
     }
-    crate::loader::decoded(width, height, pixels, fingerprint)
+    let picture = Picture {
+        width,
+        height,
+        bgra: pixels,
+    };
+    crate::loader::decoded(picture, fingerprint)
 }

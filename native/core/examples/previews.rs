@@ -8,7 +8,7 @@ use std::{hint::black_box, time::Instant};
 
 use visual_manager_core::{
     identity::{AssetId, Catalog, Fingerprint, Locator, Observation, Reconciled},
-    previews::{Demand, Limits, Outcome, Previews, Source, Work},
+    previews::{Demand, Limits, Outcome, Previews, Source, TIERS, Work},
 };
 
 const SAMPLES: usize = 101;
@@ -54,7 +54,7 @@ fn main() {
             jobs += 1;
             let outcome = match job.work {
                 Work::Probe => Outcome::Probed(source()),
-                Work::Decode(side) => Outcome::Decoded {
+                Work::Load(side) | Work::Decode(side) => Outcome::Decoded {
                     fingerprint: source().fingerprint,
                     bytes: u64::from(side).pow(2) * 8 / 3,
                     preview: (),
@@ -118,8 +118,12 @@ fn assets(count: usize) -> Vec<AssetId> {
     let mut catalog = Catalog::default();
     let mut add = |index| {
         let locator = Locator::new(format!("/{index}").into());
-        let file_key = None;
-        match catalog.observe(Observation { locator, file_key }) {
+        let observation = Observation {
+            locator,
+            file_key: None,
+            revision: None,
+        };
+        match catalog.observe(observation) {
             Reconciled::New { id, .. } => id,
             _ => unreachable!("every path is different"),
         }
@@ -138,6 +142,6 @@ fn source() -> Source {
             modified_ns: 0,
             changed_ns: 0,
         },
-        decode_mib: [8; 7],
+        decode_mib: [8; TIERS.len()],
     }
 }
