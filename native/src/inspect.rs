@@ -5,7 +5,7 @@
 //! what belongs to the present selection is ever shown.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -42,6 +42,14 @@ enum State {
 /// A read that was begun, with what its thread has to know.
 pub struct Read {
     ticket: u64,
+    path: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+/// A read that has not returned. If it hangs, being cancelled does not end it.
+struct Running {
+    ticket: u64,
+    path: PathBuf,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -50,14 +58,15 @@ pub struct Read {
 #[derive(Default)]
 pub struct Inspector {
     pub is_open: bool,
-    asset: Option<AssetId>,
+    /// The selected file.
+    file: Option<(AssetId, PathBuf)>,
     state: State,
     /// The revision that the previews last had. Only another one is a reason to
     /// read again, because what was read here may be newer.
     seen: Option<Fingerprint>,
     /// Something has to be read as soon as there is a thread for it.
     needed: bool,
-    running: Vec<(u64, Arc<AtomicBool>)>,
+    running: Vec<Running>,
     /// Of the latest read. The results of all others are ignored.
     ticket: u64,
 }
@@ -65,14 +74,19 @@ pub struct Inspector {
 impl Inspector {
     /// States what is selected, and the revision of its file if that is known.
     /// Returns a read that has to begin now, if any.
-    pub fn follow(&mut self, asset: Option<AssetId>, seen: Option<Fingerprint>) -> Option<Read> {
-        if self.asset != asset {
+    pub fn follow(
+        &mut self,
+        file: Option<(AssetId, &Path)>,
+        seen: Option<Fingerprint>,
+    ) -> Option<Read> {
+        let before = self.file.as_ref().map(|(asset, path)| (*asset, &**path));
+        if before != file {
             self.cancel();
-            self.asset = asset;
+            self.file = file.map(|(asset, path)| (asset, path.to_owned()));
             self.state = State::Reading;
             self.seen = seen;
-            self.needed = asset.is_some();
-        } else if asset.is_some()
+            self.needed = file.is_some();
+        } else if file.is_some()
             && self.state != State::Reading
             && seen.is_some()
             && seen != self.seen
@@ -82,15 +96,23 @@ impl Inspector {
             self.needed |=
                 !matches!(&self.state, State::Known(details) if Some(details.fingerprint) == seen);
         }
-        if !self.needed || self.running.len() >= MOST_READS {
+        let (_, path) = file.filter(|_| self.needed)?;
+        // A file that does not answer must not take the place of all others.
+        let is_read = self.running.iter().any(|read| read.path == path);
+        if is_read || self.running.len() >= MOST_READS {
             return None;
         }
         self.needed = false;
         self.ticket += 1;
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.running.push((self.ticket, cancelled.clone()));
+        self.running.push(Running {
+            ticket: self.ticket,
+            path: path.to_owned(),
+            cancelled: cancelled.clone(),
+        });
         Some(Read {
             ticket: self.ticket,
+            path: path.to_owned(),
             cancelled,
         })
     }
@@ -98,10 +120,10 @@ impl Inspector {
     /// Takes the result of a read. Returns whether that may change the panel or let
     /// another read begin.
     pub fn finish(&mut self, ticket: u64, result: Result<Details, MediaError>) -> bool {
-        let Some(index) = self.running.iter().position(|(id, _)| *id == ticket) else {
+        let Some(index) = self.running.iter().position(|read| read.ticket == ticket) else {
             return false;
         };
-        let (_, cancelled) = self.running.swap_remove(index);
+        let Running { cancelled, .. } = self.running.swap_remove(index);
         if ticket == self.ticket && !cancelled.load(Ordering::Relaxed) {
             self.state = match result {
                 Ok(details) => State::Known(Box::new(details)),
@@ -114,19 +136,19 @@ impl Inspector {
     /// Forgets the selection, because the workspace is another one now.
     pub fn reset(&mut self) {
         self.cancel();
-        self.asset = None;
+        self.file = None;
         self.state = State::Reading;
         self.needed = false;
     }
 
     /// Reads the file again, which may have changed or come back.
     pub fn recheck(&mut self) {
-        self.needed = self.asset.is_some();
+        self.needed = self.file.is_some();
     }
 
     fn cancel(&mut self) {
-        for (_, cancelled) in &self.running {
-            cancelled.store(true, Ordering::Relaxed);
+        for read in &self.running {
+            read.cancelled.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -177,16 +199,16 @@ impl WorkspaceView {
         let is_there = |asset| !matches!(self.workspace.presence(asset), Some(Presence::Absent(_)));
         let shown = shown.filter(|shown| is_there(shown.asset));
         let seen = shown.and_then(|shown| Some(self.previews.source(shown)?.fingerprint));
-        let asset = shown.map(|shown| shown.asset);
-        let Some(read) = self.inspector.follow(asset, seen) else {
+        let file = shown.and_then(|shown| {
+            let locator = &self.workspace.catalog().get(shown.asset)?.locator;
+            Some((shown.asset, locator.as_path()))
+        });
+        let Some(read) = self.inspector.follow(file, seen) else {
             return;
         };
-        let locator = asset.and_then(|asset| self.workspace.catalog().get(asset));
-        let path = locator.map(|asset| asset.locator.as_path().to_owned());
-        let path = path.expect("an asset of this catalog");
         let work = cx
             .background_executor()
-            .spawn(async move { (read.ticket, pictures::details(&path, &read.cancelled)) });
+            .spawn(async move { (read.ticket, pictures::details(&read.path, &read.cancelled)) });
         cx.spawn(async move |view, cx| {
             let (ticket, result) = work.await;
             // Without a view there is nobody to show it to.
@@ -206,7 +228,7 @@ impl WorkspaceView {
         let (shown, locator) = (self.shown(object)?, self.locator(object)?);
         let name = locator.display_name().into_owned();
         let line = |label, value| Line { label, value };
-        let is_current = inspector.asset == Some(shown.asset);
+        let is_current = inspector.file.as_ref().map(|it| it.0) == Some(shown.asset);
         let (mut lines, mut remark) = (Vec::new(), None);
         let known = match &inspector.state {
             _ if let Some(Presence::Absent(absence)) = self.workspace.presence(shown.asset) => {
@@ -348,6 +370,12 @@ mod tests {
         (0..count).map(&mut add).collect()
     }
 
+    /// Each asset at a path of its own.
+    fn file(asset: AssetId) -> Option<(AssetId, &'static Path)> {
+        let path: &str = Box::leak(format!("/{asset:?}").into_boxed_str());
+        Some((asset, Path::new(path)))
+    }
+
     fn revision(size: u64) -> Fingerprint {
         Fingerprint {
             volume: 1,
@@ -376,17 +404,17 @@ mod tests {
         let ids = assets(4);
         let mut inspector = Inspector::default();
         assert!(inspector.follow(None, None).is_none());
-        let first = inspector.follow(Some(ids[0]), None).unwrap();
-        assert!(inspector.follow(Some(ids[0]), None).is_none(), "once");
-        let second = inspector.follow(Some(ids[1]), None).unwrap();
+        let first = inspector.follow(file(ids[0]), None).unwrap();
+        assert!(inspector.follow(file(ids[0]), None).is_none(), "once");
+        let second = inspector.follow(file(ids[1]), None).unwrap();
         assert!(first.cancelled.load(Ordering::Relaxed));
         // Two are on their way, so the last one of many has to wait.
-        assert!(inspector.follow(Some(ids[2]), None).is_none());
-        assert!(inspector.follow(Some(ids[3]), None).is_none());
+        assert!(inspector.follow(file(ids[2]), None).is_none());
+        assert!(inspector.follow(file(ids[3]), None).is_none());
         assert!(second.cancelled.load(Ordering::Relaxed));
         assert!(inspector.finish(second.ticket, Ok(details(2))));
         assert_eq!(inspector.state, State::Reading);
-        let last = inspector.follow(Some(ids[3]), None).unwrap();
+        let last = inspector.follow(file(ids[3]), None).unwrap();
         assert!(inspector.finish(last.ticket, Ok(details(3))));
         assert!(inspector.finish(first.ticket, Ok(details(1))));
         assert_eq!(inspector.state, State::Known(Box::new(details(3))));
@@ -397,7 +425,7 @@ mod tests {
         assert_eq!(inspector.state, State::Reading);
 
         // Back to one that was cancelled.
-        let again = inspector.follow(Some(ids[0]), None).unwrap();
+        let again = inspector.follow(file(ids[0]), None).unwrap();
         assert_eq!(inspector.state, State::Reading);
         drop(inspector);
         assert!(again.cancelled.load(Ordering::Relaxed));
@@ -407,26 +435,65 @@ mod tests {
     fn another_revision_is_read_once_and_the_old_one_stays_until_then() {
         let [asset] = assets(1)[..] else { panic!() };
         let mut inspector = Inspector::default();
-        let read = inspector.follow(Some(asset), Some(revision(1))).unwrap();
+        let read = inspector.follow(file(asset), Some(revision(1))).unwrap();
         // The preview noticed the change first.
-        assert!(inspector.follow(Some(asset), Some(revision(2))).is_none());
+        assert!(inspector.follow(file(asset), Some(revision(2))).is_none());
         inspector.finish(read.ticket, Ok(details(1)));
-        let read = inspector.follow(Some(asset), Some(revision(2))).unwrap();
+        let read = inspector.follow(file(asset), Some(revision(2))).unwrap();
         assert_eq!(inspector.state, State::Known(Box::new(details(1))));
-        assert!(inspector.follow(Some(asset), Some(revision(2))).is_none());
+        assert!(inspector.follow(file(asset), Some(revision(2))).is_none());
         inspector.finish(read.ticket, Ok(details(2)));
-        assert!(inspector.follow(Some(asset), Some(revision(2))).is_none());
+        assert!(inspector.follow(file(asset), Some(revision(2))).is_none());
         // A failure is not repeated until the file changes.
-        let read = inspector.follow(Some(asset), Some(revision(3))).unwrap();
+        let read = inspector.follow(file(asset), Some(revision(3))).unwrap();
         inspector.finish(read.ticket, Err(MediaError::Corrupt));
-        assert!(inspector.follow(Some(asset), Some(revision(3))).is_none());
-        assert!(inspector.follow(Some(asset), None).is_none());
+        assert!(inspector.follow(file(asset), Some(revision(3))).is_none());
+        assert!(inspector.follow(file(asset), None).is_none());
         // The panel may be ahead of the previews.
-        let read = inspector.follow(Some(asset), Some(revision(4))).unwrap();
+        let read = inspector.follow(file(asset), Some(revision(4))).unwrap();
         inspector.finish(read.ticket, Ok(details(5)));
-        assert!(inspector.follow(Some(asset), Some(revision(4))).is_none());
-        assert!(inspector.follow(Some(asset), Some(revision(5))).is_none());
+        assert!(inspector.follow(file(asset), Some(revision(4))).is_none());
+        assert!(inspector.follow(file(asset), Some(revision(5))).is_none());
         inspector.recheck();
-        assert!(inspector.follow(Some(asset), None).is_some());
+        assert!(inspector.follow(file(asset), None).is_some());
+    }
+
+    #[test]
+    fn a_file_that_does_not_answer_is_asked_once() {
+        let ids = assets(2);
+        let mut inspector = Inspector::default();
+        let hung = inspector.follow(file(ids[0]), None).unwrap();
+        // The user looks at another window, and opens the panel again.
+        inspector.recheck();
+        assert!(inspector.follow(file(ids[0]), None).is_none());
+        inspector.reset();
+        assert!(inspector.follow(file(ids[0]), None).is_none());
+        let other = inspector
+            .follow(file(ids[1]), None)
+            .expect("room for others");
+        inspector.finish(other.ticket, Ok(details(2)));
+        assert!(inspector.follow(file(ids[0]), None).is_none());
+        // It is somewhere else now, so nobody waits for the old place.
+        let moved = Some((ids[0], Path::new("/elsewhere")));
+        let read = inspector.follow(moved, None).unwrap();
+        inspector.finish(hung.ticket, Ok(details(1)));
+        assert_eq!(inspector.state, State::Reading);
+        inspector.finish(read.ticket, Ok(details(3)));
+        assert_eq!(inspector.state, State::Known(Box::new(details(3))));
+    }
+
+    #[test]
+    fn looking_again_does_not_lose_what_is_on_its_way() {
+        let [asset] = assets(1)[..] else { panic!() };
+        let mut inspector = Inspector::default();
+        let read = inspector.follow(file(asset), None).unwrap();
+        inspector.recheck();
+        assert!(inspector.follow(file(asset), None).is_none());
+        inspector.finish(read.ticket, Ok(details(1)));
+        assert_eq!(inspector.state, State::Known(Box::new(details(1))));
+        assert!(
+            inspector.follow(file(asset), None).is_some(),
+            "and then again"
+        );
     }
 }

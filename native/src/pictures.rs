@@ -1,7 +1,11 @@
 //! One picture of a file, whatever it is: the image itself, the preview that a
 //! camera stored in a RAW file, or a frame of a video.
 
-use std::{path::Path, sync::atomic::AtomicBool};
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
 
 use visual_manager_core::{
     details::Details,
@@ -42,13 +46,17 @@ pub fn is_raw(_: &Path) -> bool {
     false
 }
 
-/// Reads what there is to tell about a file, without decoding it.
+/// Reads what there is to tell about a file, without decoding it. A panic of a
+/// library counts as damage, because one on a system thread ends the app.
 pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
-    #[cfg(target_os = "macos")]
-    if is_video(path) {
-        return video::details(path, cancelled);
-    }
-    media::details(path, cancelled)
+    let read = AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if is_video(path) {
+            return video::details(path, cancelled);
+        }
+        media::details(path, cancelled)
+    });
+    catch_unwind(read).unwrap_or(Err(MediaError::Corrupt))
 }
 
 /// Reads the size without decoding. `side` is the smallest that will be asked of
