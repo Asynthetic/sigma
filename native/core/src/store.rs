@@ -14,20 +14,24 @@
 //! [`Saved::doubt`] reports.
 //!
 //! Only files that begin like a workspace are ever replaced, whatever the user
-//! has confirmed, so a mistaken choice cannot destroy a photo. Checking the
-//! target and renaming are separate steps: a program that writes the same file
-//! within that instant loses its version.
+//! has confirmed, so a mistaken choice cannot destroy a photo. That holds against
+//! any program for a name that was free: the new file never replaces one that
+//! appears in the last instant. An existing workspace is checked and replaced under
+//! its lock, which other running apps respect. Any other program that writes it
+//! between these two steps loses its version.
 //!
 //! The new file gets the permission bits of the old one. Its extended
 //! attributes, access lists and other hard links are not carried over.
 
 use std::{
+    collections::HashSet,
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -36,6 +40,14 @@ use crate::{
     identity::Revision,
 };
 
+/// How long another app may take between checking the target and replacing it.
+/// It holds the lock of the target for that time, which is usually a moment.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// How often the target may turn out to be another file just before the rename.
+/// Each time, someone else has finished a save.
+const ROUNDS: usize = 100;
+/// Files copied through FAT or an archive have times in steps of two seconds.
+const SAME_TIME_NS: u64 = 2_000_000_000;
 /// Paths that are tried to find out where the media is now.
 const SAMPLE: usize = 32;
 /// Where the format and version of a file have to appear.
@@ -118,31 +130,72 @@ pub fn open(contents: &Contents) -> Result<Document, LoadError> {
         return Ok(stored.resolve(None));
     }
     let sample: Vec<_> = stored.sample(SAMPLE).collect();
-    // Another folder may well hold other files under the same names, such as
-    // IMG_0001.JPG. Names alone decide only between folders that both have no
-    // file, or equally many, of the right size.
-    let found = |root: &PathBuf| {
-        let sizes = sample.iter().filter_map(|(path, size)| {
-            let found = fs::symlink_metadata(root.join(path)).ok()?;
-            Some(size.is_none_or(|size| size == found.len()))
-        });
-        sizes.fold((0, 0), |(fits, exists), fit| {
-            (fits + usize::from(fit), exists + 1)
-        })
-    };
-    let mut best = ((0, 0), None);
-    for root in &roots {
-        let found = found(root);
-        if found > best.0 {
-            best = (found, Some(root.clone()));
-        }
-    }
+    // The saved folder needs no proof. Another one does: without it, the files
+    // count as missing, and the user can point to them.
+    let last = roots.last().map(|root| Evidence::gather(root, &sample));
+    let last = last.filter(Evidence::is_proof).unwrap_or_default();
+    let others = &roots[..roots.len() - 1];
+    let moved = others.iter().find(|root| {
+        let found = Evidence::gather(root, &sample);
+        found.is_proof() && found.rank() >= last.rank()
+    });
+    let moved = moved.cloned();
     drop(sample);
     // The path that was saved may lead to the same folder through a link. It is
     // the one that the user knows.
     let saved = roots.last().and_then(|root| root.canonicalize().ok());
-    let root = best.1.filter(|root| root.canonicalize().ok() != saved);
+    let root = moved.filter(|root| root.canonicalize().ok() != saved);
     Ok(stored.resolve(root))
+}
+
+/// How well the files in a folder fit those that a workspace knows. Names prove
+/// nothing, because cameras use them again: another folder may well hold other
+/// photos called `DSCF0001.JPG`. Nor does the size of uncompressed files, which is
+/// the same for all of them.
+#[derive(Default)]
+struct Evidence {
+    /// Files whose size is known, which all of the others are compared to.
+    known: usize,
+    /// Have the same size and time.
+    exact: usize,
+    /// Have the same size.
+    fits: usize,
+    /// Different sizes among those.
+    sizes: HashSet<u64>,
+}
+
+impl Evidence {
+    fn gather(root: &Path, sample: &[(&Path, Option<Revision>)]) -> Self {
+        let mut evidence = Self::default();
+        for (path, revision) in sample {
+            let Some(revision) = revision else { continue };
+            evidence.known += 1;
+            let Ok(metadata) = fs::symlink_metadata(root.join(path)) else {
+                continue;
+            };
+            let found = discovery::observation(PathBuf::new(), Some(&metadata)).revision;
+            let Some(found) = found.filter(|_| metadata.is_file()) else {
+                continue;
+            };
+            if found.size == revision.size {
+                let apart = found.modified_ns.abs_diff(revision.modified_ns);
+                evidence.exact += usize::from(apart < SAME_TIME_NS);
+                evidence.fits += 1;
+                evidence.sizes.insert(found.size);
+            }
+        }
+        evidence
+    }
+
+    /// Whether these can only be the same files, or copies of them.
+    fn is_proof(&self) -> bool {
+        let most = |count: usize| 2 * count > self.known;
+        most(self.exact) || self.sizes.len() > 1 && most(self.sizes.len())
+    }
+
+    fn rank(&self) -> (usize, usize) {
+        (self.exact, self.fits)
+    }
 }
 
 fn revision(file: &File) -> io::Result<Option<Revision>> {
@@ -210,6 +263,8 @@ enum Step {
     Sync,
     Check,
     Rename,
+    /// Failing here means that the volume has no hard links.
+    Link,
     SyncFolder,
 }
 
@@ -259,12 +314,7 @@ fn save_observed(
     };
     let (bytes, doubt) =
         write(&mut temporary).map_err(|error| SaveError::Io("write the file", error))?;
-    reached(Step::Check).map_err(|error| SaveError::Io("check the existing file", error))?;
-    check_target(path, replace)?;
-    reached(Step::Rename)
-        .and_then(|()| fs::rename(&temporary.path, path))
-        .map_err(|error| SaveError::Io("replace the file", error))?;
-    temporary.renamed = true;
+    publish(&mut temporary, path, replace, &mut reached)?;
 
     let synced = reached(Step::SyncFolder).and_then(|()| sync_folder(folder));
     Ok(Saved {
@@ -273,6 +323,95 @@ fn save_observed(
         bytes,
         doubt: doubt.or(synced.err()),
     })
+}
+
+/// Gives the finished file its name, if whatever has that name may be replaced.
+///
+/// Nothing ever replaces a file that appears where there was none, whoever makes
+/// it. An existing one is replaced under its lock, so that running apps take turns
+/// and each sees what the one before it has saved. Other programs do not know
+/// about that lock.
+fn publish(
+    temporary: &mut Temporary,
+    path: &Path,
+    replace: Replace,
+    reached: &mut impl FnMut(Step) -> io::Result<()>,
+) -> Result<(), SaveError> {
+    let failed = |error| SaveError::Io("replace the file", error);
+    for _ in 0..ROUNDS {
+        reached(Step::Check).map_err(|error| SaveError::Io("check the existing file", error))?;
+        let turn = take_turn(path).map_err(failed)?;
+        let exists = check_target(path, replace)?.is_some();
+        reached(Step::Rename).map_err(failed)?;
+        if exists {
+            // Someone may have replaced it while this waited for its turn.
+            if turn.as_ref().is_some_and(|turn| !is_same(turn, path)) {
+                continue;
+            }
+            fs::rename(&temporary.path, path).map_err(failed)?;
+        } else {
+            // Unlike a rename, both of these fail if the name is taken.
+            let linked = reached(Step::Link).and_then(|()| fs::hard_link(&temporary.path, path));
+            match linked {
+                Ok(()) => drop(fs::remove_file(&temporary.path)),
+                Err(error) if is_taken(&error) => continue,
+                // FAT and some network volumes have no links.
+                Err(_) => match File::create_new(path) {
+                    Ok(_) => {
+                        if let Err(error) = fs::rename(&temporary.path, path) {
+                            let _ = fs::remove_file(path);
+                            return Err(failed(error));
+                        }
+                    }
+                    Err(error) if is_taken(&error) => continue,
+                    Err(error) => return Err(failed(error)),
+                },
+            }
+        }
+        temporary.renamed = true;
+        // It is the target now, and others may take their turn.
+        let _ = temporary.file.unlock();
+        return Ok(());
+    }
+    Err(failed(io::Error::other("other programs keep replacing it")))
+}
+
+fn is_taken(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists
+}
+
+/// Locks an existing target until the result is dropped. Without support for locks
+/// there is none, and two apps that save at the same instant can overwrite each
+/// other.
+fn take_turn(path: &Path) -> io::Result<Option<File>> {
+    // Opening a pipe would wait for its writer.
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(None);
+    }
+    let Ok(file) = File::open(path) else {
+        return Ok(None);
+    };
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::Error(_)) => return Ok(None),
+            Err(TryLockError::WouldBlock) if start.elapsed() > PATIENCE => {
+                let reason = "another program is using it";
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, reason));
+            }
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+/// Whether a path still leads to a file that was opened there.
+fn is_same(file: &File, path: &Path) -> bool {
+    let key = |metadata: io::Result<fs::Metadata>| {
+        discovery::observation(PathBuf::new(), metadata.ok().as_ref()).file_key
+    };
+    let opened = key(file.metadata());
+    opened.is_some() && opened == key(fs::symlink_metadata(path))
 }
 
 fn is_unsupported(error: &io::Error) -> bool {
@@ -414,12 +553,6 @@ fn remove_leftover(path: &Path) {
         return;
     }
     let Ok(file) = File::open(path) else { return };
-    let same = || {
-        let current =
-            discovery::observation(PathBuf::new(), fs::symlink_metadata(path).ok().as_ref());
-        let opened = discovery::observation(PathBuf::new(), file.metadata().ok().as_ref());
-        current.file_key.is_some() && current.file_key == opened.file_key
-    };
     // An empty one may have been created just now, and not be locked yet.
     let is_new = || {
         let Ok(metadata) = file.metadata() else {
@@ -428,7 +561,7 @@ fn remove_leftover(path: &Path) {
         let age = metadata.modified().ok().and_then(|at| at.elapsed().ok());
         metadata.len() == 0 && age.is_none_or(|age| age < NEW)
     };
-    if file.try_lock().is_ok() && !is_new() && same() {
+    if file.try_lock().is_ok() && !is_new() && is_same(&file, path) {
         let _ = fs::remove_file(path);
     }
 }
@@ -543,6 +676,23 @@ mod tests {
                 assert_eq!(folder.names(), names, "{failing:?}");
             }
         }
+    }
+
+    /// See the test of the same name in [`crate::cache`] for how to run it.
+    #[test]
+    #[ignore = "needs TMPDIR on a disk of 4 MiB"]
+    fn a_full_disk_leaves_the_old_file() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let old = document(5_000, &folder.0);
+        save(&old, &path, Replace::Nothing).unwrap();
+        let error = save(&document(40_000, &folder.0), &path, Replace::Any).unwrap_err();
+        let SaveError::Io(_, error) = error else {
+            panic!("{error}")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(load(&path), old);
+        assert_eq!(folder.names(), ["a.vmanager"]);
     }
 
     #[test]
@@ -707,6 +857,135 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_appears_just_before_the_rename_is_kept() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let (new, other) = (document(1, &folder.0), document(4, &folder.0));
+        let known = save(&new, &path, Replace::Nothing).unwrap().revision;
+        // The user asked for a new file, or for one that has been deleted since.
+        for (replace, others) in [
+            (Replace::Nothing, &b"a photo"[..]),
+            (Replace::Known(known.unwrap()), b"a photo"),
+            (Replace::Any, b"a photo"),
+        ] {
+            fs::remove_file(&path).unwrap();
+            let result = save_observed(&new, &path, replace, |at| match at {
+                Step::Rename => fs::write(&path, others),
+                _ => Ok(()),
+            });
+            let refused = match replace {
+                Replace::Nothing => matches!(result, Err(SaveError::Exists)),
+                Replace::Known(_) => matches!(result, Err(SaveError::Changed)),
+                Replace::Any => matches!(result, Err(SaveError::NotAWorkspace)),
+            };
+            assert_eq!(fs::read(&path).unwrap(), others, "{replace:?}");
+            assert!(refused, "{replace:?}: {result:?}");
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
+
+        // The same without hard links, where the name is taken first.
+        for others in [None, Some(&b"a photo"[..])] {
+            fs::remove_file(&path).unwrap();
+            let result = save_observed(&new, &path, Replace::Nothing, |at| match (at, others) {
+                (Step::Link, None) => Err(io::ErrorKind::Unsupported.into()),
+                (Step::Link, Some(others)) => {
+                    fs::write(&path, others)?;
+                    Err(io::ErrorKind::Unsupported.into())
+                }
+                _ => Ok(()),
+            });
+            match others {
+                None => assert_eq!(load(&path), new),
+                Some(others) => {
+                    assert!(matches!(result, Err(SaveError::Exists)));
+                    assert_eq!(fs::read(&path).unwrap(), others);
+                }
+            }
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
+
+        // Another workspace may be replaced if the user has agreed to that.
+        fs::remove_file(&path).unwrap();
+        let mut once = Some(&other);
+        save_observed(&new, &path, Replace::Any, |at| {
+            if at == Step::Rename
+                && let Some(other) = once.take()
+            {
+                save(other, &path, Replace::Nothing).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(load(&path), new);
+        assert_eq!(folder.names(), ["a.vmanager"]);
+    }
+
+    #[test]
+    fn of_simultaneous_saves_that_know_one_version_only_one_succeeds() {
+        let folder = Folder::new();
+        let path = folder.0.join("a.vmanager");
+        let documents: Vec<_> = (1..=8).map(|count| document(count, &folder.0)).collect();
+        for round in 0..100 {
+            let _ = fs::remove_file(&path);
+            let known = save(&documents[0], &path, Replace::Nothing).unwrap();
+            // Both when it is there and when all of them create it again.
+            if round % 2 == 1 {
+                fs::remove_file(&path).unwrap();
+            }
+            let known = Replace::Known(known.revision.unwrap());
+            let start = std::sync::Barrier::new(documents.len());
+            let save = |document| {
+                start.wait();
+                save(document, &path, known)
+            };
+            let results: Vec<_> = std::thread::scope(|scope| {
+                let save = &save;
+                let running: Vec<_> = documents
+                    .iter()
+                    .map(|document| scope.spawn(move || save(document)))
+                    .collect();
+                running.into_iter().map(|run| run.join().unwrap()).collect()
+            });
+            let saved: Vec<_> = (0..results.len()).filter(|&i| results[i].is_ok()).collect();
+            assert_eq!(saved.len(), 1, "round {round}: {results:?}");
+            assert_eq!(load(&path), documents[saved[0]], "round {round}");
+            assert_eq!(folder.names(), ["a.vmanager"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_replaced_during_a_save_gets_nothing() {
+        let folder = Folder::new();
+        let (project, elsewhere) = (folder.0.join("project"), folder.0.join("elsewhere"));
+        for replacement_is_link in [false, true] {
+            fs::create_dir(&project).unwrap();
+            fs::create_dir(&elsewhere).unwrap();
+            let path = project.join("a.vmanager");
+            let new = document(1, &project);
+            let moved = folder.0.join("moved");
+            let result = save_observed(&new, &path, Replace::Nothing, |at| {
+                if at == Step::Rename {
+                    fs::rename(&project, &moved)?;
+                    match replacement_is_link {
+                        true => std::os::unix::fs::symlink(&elsewhere, &project)?,
+                        false => fs::create_dir(&project)?,
+                    }
+                }
+                Ok(())
+            });
+            assert!(matches!(result, Err(SaveError::Io(..))), "{result:?}");
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(&project).unwrap().count(), 0);
+            assert!(!moved.join("a.vmanager").exists());
+            let _ = fs::remove_file(&project);
+            let _ = fs::remove_dir(&project);
+            fs::remove_dir_all(&moved).unwrap();
+            fs::remove_dir(&elsewhere).unwrap();
+        }
+    }
+
+    #[test]
     fn unusable_paths_are_refused() {
         let new = document(0, Path::new("/x"));
         for path in ["a.vmanager", "/", "", "/no/such/folder/a.vmanager"] {
@@ -721,11 +1000,25 @@ mod tests {
     fn the_media_is_found_where_most_of_it_is() {
         let folder = Folder::new();
         let at = |name: &str| folder.0.join(name);
-        fs::create_dir_all(at("project/media")).unwrap();
-        for index in 0..3 {
-            fs::write(at(&format!("project/media/{index}.jpg")), "").unwrap();
-        }
-        let saved = document(3, &at("project/media"));
+        let photos = |name: &str| {
+            fs::create_dir_all(at(name)).unwrap();
+            for index in 0..3 {
+                let file = File::create(at(name).join(format!("{index}.jpg"))).unwrap();
+                file.set_len(index + 1).unwrap();
+                file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+        };
+        let known = |media: &str| {
+            let mut document = document(3, &at(media));
+            for asset in &mut document.assets {
+                let found = crate::survey::look(asset.locator.as_path()).unwrap();
+                asset.revision = found.revision;
+            }
+            document
+        };
+        photos("project/media");
+        let saved = known("project/media");
         save(&saved, &at("project/a.vmanager"), Replace::Nothing).unwrap();
         let root = |path: PathBuf| load(&path).root.unwrap().path;
 
@@ -734,9 +1027,7 @@ mod tests {
         fs::copy(at("project/a.vmanager"), at("desk/a.vmanager")).unwrap();
         assert_eq!(root(at("desk/a.vmanager")), at("project/media"));
         // Both were copied.
-        for index in 0..3 {
-            fs::write(at(&format!("desk/media/{index}.jpg")), "").unwrap();
-        }
+        photos("desk/media");
         assert_eq!(root(at("desk/a.vmanager")), at("desk/media"));
         assert_eq!(root(at("project/a.vmanager")), at("project/media"));
         // A link leads to the same place, so the familiar path is kept.
@@ -744,7 +1035,7 @@ mod tests {
         {
             std::os::unix::fs::symlink(at("project"), at("link")).unwrap();
             assert_eq!(root(at("link/a.vmanager")), at("project/media"));
-            let linked = document(3, &at("link/media"));
+            let linked = known("link/media");
             save(&linked, &at("project/b.vmanager"), Replace::Nothing).unwrap();
             assert_eq!(root(at("project/b.vmanager")), at("link/media"));
         }

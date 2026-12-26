@@ -21,7 +21,7 @@ use gpui::{
     px,
 };
 use visual_manager_core::{
-    cache::{self, Picture},
+    cache::Picture,
     identity::Fingerprint,
     previews::{Job, Outcome, Source, TIERS, Work},
 };
@@ -328,9 +328,17 @@ impl Frames {
         frames
     }
 
-    /// Intervals that lasted at least one more refresh than they should.
+    /// Intervals that lasted at least one more refresh than they should. GPUI does
+    /// not know the refresh rate on Linux, where the median interval stands in for
+    /// it. That hides a window which is slow all the time, so compare the interval
+    /// with the display as well.
     pub fn missed(&self) -> usize {
-        let late = |interval: &&Duration| **interval > self.refresh.mul_f64(1.5);
+        let mut sorted = self.intervals.clone();
+        let refresh = match self.refresh {
+            Duration::ZERO => Duration::from_secs_f64(at(&mut sorted, 50) / 1e3),
+            refresh => refresh,
+        };
+        let late = |interval: &&Duration| **interval > refresh.mul_f64(1.5);
         self.intervals.iter().filter(late).count()
     }
 }
@@ -341,20 +349,6 @@ pub fn at(samples: &mut [Duration], percent: usize) -> f64 {
     let index = (samples.len() * percent).div_ceil(100).max(1) - 1;
     let sample = samples.get(index).copied().unwrap_or_default();
     sample.as_secs_f64() * 1e3
-}
-
-/// `VISUAL_MANAGER_CACHE_MIB` replaces the size of the preview cache, to measure
-/// eviction.
-pub fn limits(limits: cache::Limits) -> cache::Limits {
-    let size = std::env::var("VISUAL_MANAGER_CACHE_MIB").ok();
-    match size.and_then(|size| size.parse::<u64>().ok()) {
-        Some(size) => cache::Limits {
-            bytes: size << 20,
-            large_bytes: size << 19,
-            ..limits
-        },
-        None => limits,
-    }
 }
 
 /// Stands in for reading a file: a gradient unlike that of any other file.

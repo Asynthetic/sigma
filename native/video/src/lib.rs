@@ -12,7 +12,6 @@
 
 mod convert;
 mod decoder;
-mod matroska;
 mod movie;
 pub mod player;
 mod poster;

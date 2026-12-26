@@ -23,6 +23,8 @@ const LIMITS: Limits = Limits {
     bytes: 4 << 30,
     large_bytes: 4 << 30,
     queued_bytes: 16 << 20,
+    reserved_bytes: 0,
+    available: |_| None,
 };
 
 fn main() {

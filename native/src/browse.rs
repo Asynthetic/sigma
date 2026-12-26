@@ -11,7 +11,6 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -358,9 +357,10 @@ impl Session {
 }
 
 /// Physical footprint of this process in MiB, which includes GPU memory.
+#[cfg(target_os = "macos")]
 fn footprint() -> String {
     let pid = std::process::id().to_string();
-    let output = Command::new("/usr/bin/footprint")
+    let output = std::process::Command::new("/usr/bin/footprint")
         .args(["-f", "bytes", &pid])
         .output();
     let text = output.map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
@@ -369,4 +369,16 @@ fn footprint() -> String {
         value.split(' ').next()?.parse::<u64>().ok()
     });
     bytes.map_or("?".into(), |bytes| (bytes >> 20).to_string())
+}
+
+/// Memory of this process in MiB without files that are mapped into it. A
+/// discrete GPU has its own, which only the driver's tools report.
+#[cfg(target_os = "linux")]
+fn footprint() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib = status.lines().find_map(|line| {
+        let value = line.strip_prefix("RssAnon:")?.trim();
+        value.split(' ').next()?.parse::<u64>().ok()
+    });
+    kib.map_or("?".into(), |kib| (kib >> 10).to_string())
 }

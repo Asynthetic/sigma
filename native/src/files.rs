@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{Sender, channel},
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::{Context, PathPromptOptions, PromptLevel, Task, Window};
@@ -27,7 +27,7 @@ use visual_manager_core::{
     workspace::{Presence, Workspace},
 };
 
-use crate::{pictures, view::WorkspaceView};
+use crate::{pictures, platform::TOO_SOON, view::WorkspaceView};
 
 /// Unsaved work is copied this long after the first change that has no copy.
 pub const BACKUP_DELAY: Duration = Duration::from_secs(5);
@@ -584,7 +584,7 @@ impl WorkspaceView {
         if self.files.asking.is_some() {
             return;
         }
-        let choice = cx.prompt_for_paths(options);
+        let (choice, asked) = (cx.prompt_for_paths(options), Instant::now());
         self.files.asking = Some(cx.spawn_in(window, async move |view, cx| {
             let choice = choice.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -598,11 +598,23 @@ impl WorkspaceView {
                     Ok(Err(error)) => {
                         view.notice = Some(format!("Could not show the file panel: {error}"));
                     }
-                    Ok(Ok(None)) | Err(_) => {} // Cancelled, or the panel went away.
+                    // Cancelled, or the panel went away.
+                    Ok(Ok(None)) | Err(_) => view.explain_no_panel(asked),
                 }
                 view.answered(window, cx);
             });
         }));
+    }
+
+    /// Without this, a command would seem to do nothing at all.
+    fn explain_no_panel(&mut self, asked: Instant) {
+        if asked.elapsed() < TOO_SOON {
+            self.notice = Some(
+                "No file panel appeared. The desktop portal may not know the display. \
+                 Folders and workspaces can also be opened from the command line."
+                    .into(),
+            );
+        }
     }
 
     /// Opens a folder, a workspace or a canvas of the old app. The present
@@ -703,6 +715,7 @@ impl WorkspaceView {
         let suggested = format!("{}.{EXTENSION}", self.name.replace(['/', ':'], "-"));
         let folder = folder.unwrap_or_else(|| "/".into());
         let choice = cx.prompt_for_new_path(&folder, Some(&suggested));
+        let asked = Instant::now();
         self.files.asking = Some(cx.spawn_in(window, async move |view, cx| {
             let choice = choice.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -712,7 +725,7 @@ impl WorkspaceView {
                     Ok(Err(error)) => {
                         view.notice = Some(format!("Could not show the file panel: {error}"));
                     }
-                    Ok(Ok(None)) | Err(_) => {}
+                    Ok(Ok(None)) | Err(_) => view.explain_no_panel(asked),
                 }
                 view.answered(window, cx);
             });

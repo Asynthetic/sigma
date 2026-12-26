@@ -18,6 +18,7 @@ visual-manager-core = { path = "core" }
 gpui = "=0.3.0"
 gpui_platform_macos = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
 image = { version = "=0.25.10", default-features = false }
+libc = "0.2"
 visual-manager-media = { path = "media" }
 visual-manager-video = { path = "video" }
 
@@ -25,6 +26,7 @@ visual-manager-video = { path = "video" }
 gpui = "=0.3.0"
 gpui_platform_linux = { version = "=0.3.0", features = ["wayland", "x11"] }
 image = { version = "=0.25.10", default-features = false }
+libc = "0.2"
 visual-manager-media-linux = { path = "media-linux" }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]

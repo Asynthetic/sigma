@@ -190,3 +190,59 @@ stat -f '%z bytes' native/target/release/visual-manager-native
 ```
 
 Each workload reports the first launch and five consecutive warm launches. For a cold-start proxy, run the workload first after reboot against a previously built executable. Report first-launch and warm results separately and document whether the machine was rebooted. The 10 ms window poll adds sampling uncertainty. A missing window or an exited process is an incomplete sample. The observer uses the macOS CoreGraphics API directly through Swift and terminates its child externally. Use the menu and keyboard smoke checks to qualify normal shutdown.
+
+## Linux
+
+```sh
+sudo apt-get install cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
+cargo +1.100.1 build --release --locked --manifest-path native/Cargo.toml
+native/target/release/visual-manager-native <folder or workspace>
+```
+
+With `TURBOJPEG_SOURCE=pkg-config` an installed libjpeg-turbo 3 is linked, and `nasm` is not needed. Name the toolchain, because the repository pins an older one for the old app.
+
+**Which renderer.** Start it with `VK_LOADER_DEBUG=driver` to see the device that Vulkan opens. `nvidia-smi` has to list the process. This must print nothing:
+
+```sh
+grep -E 'llvmpipe|lvp|swrast' /proc/"$(pgrep -n visual-manager)"/maps
+```
+
+**File panels** come from the desktop portal, which runs in the user session and has to know the display. If the status bar says that no panel appeared, this tells it, until the next logout:
+
+```sh
+systemctl --user import-environment DISPLAY XAUTHORITY
+systemctl --user reset-failed xdg-desktop-portal-gtk
+```
+
+### Over Moonlight
+
+For a person, on a machine whose display is streamed by Sunshine. **Nothing here has been done yet.** Start the app from a terminal in that session, or from elsewhere with its display:
+
+```sh
+DISPLAY=:1 XAUTHORITY=<authority file of that display> native/target/release/visual-manager-native <folder>
+```
+
+What you see passes six stages. Judge each by its own numbers, and never take the sum for the app:
+
+| Stage | Look at |
+| --- | --- |
+| Drawing on the host | **Ctrl+Shift+D** in the app. `plan` and `paint` are its own work. |
+| Capture and encoding | The Sunshine log, and *host processing latency* in Moonlight |
+| Network | *Network latency* and dropped frames in Moonlight |
+| Decoding | *Decoding time* in Moonlight |
+| Client display | Its refresh rate, V-Sync and frame pacing |
+
+A delay in the stream is not the delay of the app at a display of its own. To tell them apart, repeat a step that feels slow while the host overlay is visible.
+
+- [ ] Text is sharp at the resolution of the stream, and gradients have no bands that the host does not have
+- [ ] Panning with the middle button or the space bar follows the pointer without tearing
+- [ ] The wheel zooms at the pointer, and a trackpad scrolls and pinches
+- [ ] Select, drag a rectangle, move, resize at a corner, **Escape** in the middle of each
+- [ ] **Ctrl+Z**, **Ctrl+Shift+Z**, **Ctrl+D**, **Delete**
+- [ ] **Ctrl+F**, type part of a name, **Enter**, **Shift+Enter**, **Escape**
+- [ ] **Ctrl+S** shows a panel. Save, quit, and open the file again: same places, same view.
+- [ ] Edit something and press **Ctrl+Q**: the question appears, **Escape** keeps the window, **Enter** saves
+- [ ] Shortcuts reach the app and are not taken by the client
+- [ ] Colors of a known photo against another viewer in the same stream
+- [ ] A folder of real photos: first overview, then the same after a restart
+- [ ] Resize the window, and change the resolution of the stream while the app is open

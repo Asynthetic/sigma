@@ -4,18 +4,33 @@
 //! nothing else. Every size and offset in the file is untrusted. Elements are
 //! read from positions inside the file, buffers have fixed limits, and each loop
 //! either moves forward or gives up. Damage ends in an error, never in a panic.
+//!
+//! No part of it depends on a platform or a decoder, so that it can be tested on
+//! every system.
 
-use std::ops::Range;
+use std::{io, ops::Range};
 
-use visual_manager_media::MediaError;
+type Result<T> = std::result::Result<T, Error>;
 
-type Result<T> = std::result::Result<T, MediaError>;
+/// Why a file cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The input failed. It may work later.
+    Unavailable(io::ErrorKind),
+    /// Not Matroska, or without a video track that this can read.
+    Unsupported,
+    Corrupt,
+    /// Beyond one of the limits below.
+    TooLarge,
+    Cancelled,
+}
 
 /// Something that can be read at any position, so tests can use memory.
+#[allow(clippy::len_without_is_empty)]
 pub trait Input {
     fn len(&self) -> u64;
     /// Reads up to `buffer.len()` bytes, fewer only at the end of the input.
-    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize>;
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
 }
 
 /// Read from the file at once while looking for elements. Audio between two
@@ -168,24 +183,24 @@ impl<I: Input> Matroska<I> {
             position: 0,
             cluster: None,
         };
-        let header = this.element(0)?.ok_or(MediaError::Corrupt)?;
+        let header = this.element(0)?.ok_or(Error::Corrupt)?;
         if header.id != id::EBML {
-            return Err(MediaError::Unsupported);
+            return Err(Error::Unsupported);
         }
         let mut at = this.after(header)?;
         let mut segment = None;
         for _ in 0..MAX_HEADERS {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
-            let element = this.element(at)?.ok_or(MediaError::Corrupt)?;
+            let element = this.element(at)?.ok_or(Error::Corrupt)?;
             if element.id == id::SEGMENT {
                 segment = Some(element);
                 break;
             }
             at = this.after(element)?;
         }
-        let segment = segment.ok_or(MediaError::Corrupt)?;
+        let segment = segment.ok_or(Error::Corrupt)?;
         this.segment = segment.body;
         if let Some(size) = segment.size {
             this.end = this.end.min(segment.body.saturating_add(size));
@@ -204,7 +219,7 @@ impl<I: Input> Matroska<I> {
         let mut at = self.segment;
         for _ in 0..MAX_HEADERS {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
             let Some(element) = self.element(at)? else {
                 break;
@@ -245,16 +260,16 @@ impl<I: Input> Matroska<I> {
         }
         if let (None, Some(at)) = (&track, tracks_at) {
             let element = self.element(at)?.filter(|found| found.id == id::TRACKS);
-            let body = self.body(element.ok_or(MediaError::Corrupt)?, MAX_HEADER)?;
+            let body = self.body(element.ok_or(Error::Corrupt)?, MAX_HEADER)?;
             track = Some(video_track(&body)?);
         }
-        self.track = track.ok_or(MediaError::Corrupt)?;
+        self.track = track.ok_or(Error::Corrupt)?;
         self.duration_ns = duration
             .map(|ticks| ticks * self.scale as f64)
             .filter(|ns| ns.is_finite() && *ns > 0.0 && *ns < i64::MAX as f64)
             .map(|ns| ns as u64);
         if self.first_cluster == 0 {
-            return Err(MediaError::Corrupt);
+            return Err(Error::Corrupt);
         }
         self.rewind();
         Ok(())
@@ -298,7 +313,7 @@ impl<I: Input> Matroska<I> {
         (self.position, self.cluster) = (at, None);
         for _ in 0..MAX_ELEMENTS {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
             let before = (self.position, self.cluster);
             match self.step(true)? {
@@ -322,7 +337,7 @@ impl<I: Input> Matroska<I> {
         let mut at = from;
         while at < limit {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
             let got = self.fetch(at, &mut chunk)?;
             let bytes = chunk[..got].windows(wanted.len());
@@ -334,7 +349,7 @@ impl<I: Input> Matroska<I> {
                 };
                 match time {
                     Ok(Some(_)) => return Ok(Some(place)),
-                    Err(error @ MediaError::Unavailable(_)) => return Err(error),
+                    Err(error @ Error::Unavailable(_)) => return Err(error),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -356,7 +371,7 @@ impl<I: Input> Matroska<I> {
         for cue in &candidates {
             match self.keyframe_in(cue.cluster, cue.pts_ns, pts_ns, stop) {
                 Ok(true) => return Ok(()),
-                Err(error @ (MediaError::Cancelled | MediaError::Unavailable(_))) => {
+                Err(error @ (Error::Cancelled | Error::Unavailable(_))) => {
                     return Err(error);
                 }
                 Ok(false) | Err(_) => {}
@@ -428,7 +443,7 @@ impl<I: Input> Matroska<I> {
         let mut at = part.start;
         for _ in 0..MAX_ELEMENTS {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
             if at >= part.end {
                 break;
@@ -495,13 +510,13 @@ impl<I: Input> Matroska<I> {
         let mut found = None;
         for _ in 0..MAX_ELEMENTS {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
             let before = (self.position, self.cluster);
             let block = match self.block(true) {
                 Ok(Some(block)) => block,
                 // Keyframes in front of the damage are still good.
-                Ok(None) | Err(MediaError::Corrupt) => break,
+                Ok(None) | Err(Error::Corrupt) => break,
                 Err(error) => return Err(error),
             };
             if let Some(packet) = block
@@ -527,20 +542,20 @@ impl<I: Input> Matroska<I> {
     pub fn next_packet(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<Packet>> {
         for _ in 0..MAX_ELEMENTS {
             if stop() {
-                return Err(MediaError::Cancelled);
+                return Err(Error::Cancelled);
             }
             match self.step(false) {
                 Ok(None) => return Ok(None),
                 Ok(Some(None)) => {}
                 Ok(Some(packet)) => return Ok(packet),
-                Err(MediaError::Corrupt) if self.is_behind_all(stop)? => {
+                Err(Error::Corrupt) if self.is_behind_all(stop)? => {
                     (self.position, self.cluster) = (self.end, None);
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
             }
         }
-        Err(MediaError::Corrupt)
+        Err(Error::Corrupt)
     }
 
     /// Whether damage at the current position is only what follows the last cluster,
@@ -622,7 +637,7 @@ impl<I: Input> Matroska<I> {
         if next > self.end {
             // Damage, unless the file was cut off here.
             if self.holds(cluster) {
-                return Err(MediaError::Corrupt);
+                return Err(Error::Corrupt);
             }
             self.cluster = None;
             self.position = self.end;
@@ -672,23 +687,23 @@ impl<I: Input> Matroska<I> {
         key: Option<bool>,
         skim: bool,
     ) -> Result<Option<Packet>> {
-        let size = block.size.ok_or(MediaError::Corrupt)?;
+        let size = block.size.ok_or(Error::Corrupt)?;
         let mut head = [0; 12];
         let got = self.peek(block.body, &mut head)?.min(size as usize);
-        let (number, length) = number(&head[..got], false).ok_or(MediaError::Corrupt)?;
+        let (number, length) = number(&head[..got], false).ok_or(Error::Corrupt)?;
         let [high, low, flags] = *head[..got]
             .get(length..length + 3)
             .and_then(|rest| rest.first_chunk::<3>())
-            .ok_or(MediaError::Corrupt)?;
+            .ok_or(Error::Corrupt)?;
         if number != self.track.number {
             return Ok(None);
         }
         // Lacing packs several frames into a block. Writers use it for audio.
         if flags & 0x06 != 0 {
-            return Err(MediaError::Unsupported);
+            return Err(Error::Unsupported);
         }
         if size > MAX_PACKET {
-            return Err(MediaError::TooLarge);
+            return Err(Error::TooLarge);
         }
         let start = length as u64 + 3;
         let ticks = time.saturating_add(i16::from_be_bytes([high, low]).into());
@@ -699,7 +714,7 @@ impl<I: Input> Matroska<I> {
             data[..stripped].copy_from_slice(&self.track.stripped);
             let rest = &mut data[stripped..];
             if self.read(block.body + start, rest)? < rest.len() {
-                return Err(MediaError::Corrupt);
+                return Err(Error::Corrupt);
             }
         }
         Ok(Some(Packet {
@@ -726,7 +741,7 @@ impl<I: Input> Matroska<I> {
             return Ok(Vec::new());
         };
         let element = self.element(at)?.filter(|element| element.id == id::CUES);
-        let body = self.body(element.ok_or(MediaError::Corrupt)?, MAX_CUES)?;
+        let body = self.body(element.ok_or(Error::Corrupt)?, MAX_CUES)?;
         let mut cues = Vec::new();
         for (_, point) in children(&body).filter(|child| child.0 == 0xBB) {
             let Some(time) = find(point, 0xB3).map(unsigned) else {
@@ -759,14 +774,14 @@ impl<I: Input> Matroska<I> {
         let got = self.peek(at, &mut head)?;
         let head = &head[..got];
         let Some((id, id_length)) = number(head, true) else {
-            return Err(MediaError::Corrupt);
+            return Err(Error::Corrupt);
         };
-        let id = u32::try_from(id).map_err(|_| MediaError::Corrupt)?;
+        let id = u32::try_from(id).map_err(|_| Error::Corrupt)?;
         let Some((size, size_length)) = number(&head[id_length..], false) else {
             // The file ends within the header.
             return match got < 12 {
                 true => Ok(None),
-                false => Err(MediaError::Corrupt),
+                false => Err(Error::Corrupt),
             };
         };
         let unknown = size == (1 << (7 * size_length)) - 1;
@@ -778,22 +793,22 @@ impl<I: Input> Matroska<I> {
     }
 
     fn after(&self, element: Element) -> Result<u64> {
-        let size = element.size.ok_or(MediaError::Corrupt)?;
-        element.body.checked_add(size).ok_or(MediaError::Corrupt)
+        let size = element.size.ok_or(Error::Corrupt)?;
+        element.body.checked_add(size).ok_or(Error::Corrupt)
     }
 
     fn body(&mut self, element: Element, limit: u64) -> Result<Vec<u8>> {
-        let size = element.size.ok_or(MediaError::Corrupt)?;
+        let size = element.size.ok_or(Error::Corrupt)?;
         if size > limit {
-            return Err(MediaError::TooLarge);
+            return Err(Error::TooLarge);
         }
         if element.body.saturating_add(size) > self.input.len() {
-            return Err(MediaError::Corrupt);
+            return Err(Error::Corrupt);
         }
         let mut body = vec![0; size as usize];
         match self.read(element.body, &mut body)? == body.len() {
             true => Ok(body),
-            false => Err(MediaError::Corrupt),
+            false => Err(Error::Corrupt),
         }
     }
 
@@ -846,8 +861,8 @@ impl<I: Input> Matroska<I> {
             match result {
                 Ok(0) => break,
                 Ok(more) => count += more,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(MediaError::Unavailable(error.kind())),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(Error::Unavailable(error.kind())),
             }
         }
         self.read_bytes += count as u64;
@@ -858,7 +873,7 @@ impl<I: Input> Matroska<I> {
 /// Nothing instead of damage, for a search that can do without.
 fn or_damaged<T>(result: Result<Option<T>>) -> Result<Option<T>> {
     match result {
-        Err(MediaError::Corrupt) => Ok(None),
+        Err(Error::Corrupt) => Ok(None),
         result => result,
     }
 }
@@ -926,19 +941,19 @@ fn video_track(tracks: &[u8]) -> Result<Track> {
         .or_else(|| videos().next())
         // A file with only sound is fine. Without any track it is damaged.
         .ok_or_else(|| match entries().next() {
-            Some(_) => MediaError::Unsupported,
-            None => MediaError::Corrupt,
+            Some(_) => Error::Unsupported,
+            None => Error::Corrupt,
         })?;
     let codec = match find(entry, 0x86).unwrap_or_default() {
         b"V_MPEG4/ISO/AVC" => Codec::H264,
         b"V_MPEGH/ISO/HEVC" => Codec::Hevc,
         b"V_AV1" => Codec::Av1,
-        _ => return Err(MediaError::Unsupported),
+        _ => return Err(Error::Unsupported),
     };
-    let video = find(entry, 0xE0).ok_or(MediaError::Corrupt)?;
+    let video = find(entry, 0xE0).ok_or(Error::Corrupt)?;
     let side = |id, default: u32| {
         let value = find(video, id).map_or(default.into(), unsigned);
-        u32::try_from(value).map_err(|_| MediaError::TooLarge)
+        u32::try_from(value).map_err(|_| Error::TooLarge)
     };
     let (width, height) = (side(0xB0, 0)?, side(0xBA, 0)?);
     let crop = [
@@ -967,7 +982,7 @@ fn video_track(tracks: &[u8]) -> Result<Track> {
         .filter(|roll| roll.is_finite())
         .unwrap_or(0.0);
     Ok(Track {
-        number: find(entry, 0xD7).map(unsigned).ok_or(MediaError::Corrupt)?,
+        number: find(entry, 0xD7).map(unsigned).ok_or(Error::Corrupt)?,
         codec,
         private: find(entry, 0x63A2).unwrap_or_default().to_vec(),
         width,
@@ -993,11 +1008,11 @@ fn stripped(entry: &[u8]) -> Result<Vec<u8>> {
         let compression = find(encoding, 0x5034);
         let settings = match compression {
             Some(settings) if find(encoding, 0x5033).map_or(0, unsigned) == 0 => settings,
-            _ => return Err(MediaError::Unsupported),
+            _ => return Err(Error::Unsupported),
         };
         let affects_packets = find(encoding, 0x5032).map_or(1, unsigned) & 1 != 0;
         if find(settings, 0x4254).map_or(0, unsigned) != 3 {
-            return Err(MediaError::Unsupported);
+            return Err(Error::Unsupported);
         }
         if affects_packets {
             prefix.splice(0..0, find(settings, 0x4255).unwrap_or_default().to_vec());
@@ -1005,7 +1020,7 @@ fn stripped(entry: &[u8]) -> Result<Vec<u8>> {
     }
     match prefix.len() {
         0..=1024 => Ok(prefix),
-        _ => Err(MediaError::Corrupt),
+        _ => Err(Error::Corrupt),
     }
 }
 
@@ -1055,7 +1070,7 @@ mod tests {
             self.len() as u64
         }
 
-        fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
             let rest = usize::try_from(offset)
                 .ok()
                 .and_then(|offset| self.get(offset..))
@@ -1219,15 +1234,15 @@ mod tests {
         let packet = reader.next_packet(GO_ON).unwrap().unwrap();
         assert_eq!(packet.data, [7, 8, 0, 0]);
         let zlib = Matroska::open(film(&encoding(0), true, false), GO_ON);
-        assert_eq!(zlib.err(), Some(MediaError::Unsupported));
+        assert_eq!(zlib.err(), Some(Error::Unsupported));
     }
 
     #[test]
     fn only_sound_is_unsupported_and_no_track_is_damage() {
         let sound = element(0xAE, &[element(0xD7, &[1]), element(0x83, &[2])].concat());
-        assert_eq!(video_track(&sound).err(), Some(MediaError::Unsupported));
+        assert_eq!(video_track(&sound).err(), Some(Error::Unsupported));
         for damaged in [&[][..], &[0xAE, 0xFF], &element(0xAE, &[])] {
-            assert_eq!(video_track(damaged).err(), Some(MediaError::Corrupt));
+            assert_eq!(video_track(damaged).err(), Some(Error::Corrupt));
         }
     }
 
@@ -1255,12 +1270,12 @@ mod tests {
                 .collect();
             assert_eq!(clusters.len(), 3);
             for (cluster, frames, expected) in [
-                (Some(1), 10, Err(MediaError::Corrupt)),
+                (Some(1), 10, Err(Error::Corrupt)),
                 (
                     Some(2),
                     20,
                     if indexed {
-                        Err(MediaError::Corrupt)
+                        Err(Error::Corrupt)
                     } else {
                         Ok(None)
                     },
@@ -1293,13 +1308,10 @@ mod tests {
     #[test]
     fn reading_stops_when_asked() {
         let opened = Matroska::open(film(&[], false, false), &|| true);
-        assert_eq!(opened.err(), Some(MediaError::Cancelled));
+        assert_eq!(opened.err(), Some(Error::Cancelled));
         let mut reader = Matroska::open(film(&[], false, false), GO_ON).unwrap();
-        assert_eq!(reader.next_packet(&|| true), Err(MediaError::Cancelled));
-        assert_eq!(
-            reader.seek(2_000 * MS, &|| true),
-            Err(MediaError::Cancelled)
-        );
+        assert_eq!(reader.next_packet(&|| true), Err(Error::Cancelled));
+        assert_eq!(reader.seek(2_000 * MS, &|| true), Err(Error::Cancelled));
     }
 
     #[test]
@@ -1342,7 +1354,7 @@ mod tests {
                 let read = reader.read_bytes() - before;
                 assert!(read < 16 << 20, "{read} for {target}");
             }
-            assert_eq!(reader.seek(MS, &|| true), Err(MediaError::Cancelled));
+            assert_eq!(reader.seek(MS, &|| true), Err(Error::Cancelled));
         }
     }
 
@@ -1357,7 +1369,7 @@ mod tests {
                 assert!(packet.key);
                 assert_eq!(packet.pts_ns / MS, expected, "{part} {open}");
             }
-            assert_eq!(reader.seek_part(0.5, &|| true), Err(MediaError::Cancelled));
+            assert_eq!(reader.seek_part(0.5, &|| true), Err(Error::Cancelled));
         }
     }
 
@@ -1382,10 +1394,17 @@ mod tests {
 
     /// Damages real and synthetic files in many ways and reads all there is. The
     /// amount of work has to stay bounded as well, which the counter shows.
+    /// `VM_FUZZ_ROUNDS` and `VM_FUZZ_SEED` make it longer and different:
+    /// `VM_FUZZ_ROUNDS=2000000 VM_FUZZ_SEED=7 cargo test --release damage`.
     #[test]
     fn damage_never_panics_or_runs_away() {
+        let option = |name| {
+            let value = std::env::var(name).ok();
+            value.map(|value| value.parse::<u64>().expect("a number"))
+        };
+        let rounds = option("VM_FUZZ_ROUNDS").unwrap_or(10_000) as usize;
         let fixture = |name: &str| {
-            let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/");
+            let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../video/tests/fixtures/");
             std::fs::read(format!("{folder}{name}")).unwrap()
         };
         let sources = [
@@ -1396,7 +1415,7 @@ mod tests {
             fixture("hevc10.mkv"),
         ];
         // xorshift, so that a failure can be repeated.
-        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut state = 0x2545_F491_4F6C_DD1D_u64 ^ option("VM_FUZZ_SEED").unwrap_or(0);
         let mut random = move |below: usize| {
             state ^= state << 13;
             state ^= state >> 7;
@@ -1404,7 +1423,7 @@ mod tests {
             (state % below as u64) as usize
         };
         let (mut opened, mut read) = (0, 0);
-        for round in 0..10_000 {
+        for round in 0..rounds {
             let mut bytes = sources[round % sources.len()].clone();
             // Damage in the first part is more likely to matter.
             let area = if round % 2 == 0 {
@@ -1414,11 +1433,21 @@ mod tests {
             };
             for _ in 0..=random(4) {
                 let at = random(area);
-                match random(5) {
+                let end = (at + 1 + random(64)).min(bytes.len());
+                match random(8) {
                     0 => bytes[at] = 0xFF,
                     1 => bytes[at] = 0,
                     2 => bytes[at] ^= 1 << random(8),
                     3 => bytes.truncate(at.max(1)),
+                    // An unknown or an enormous size, where one is expected.
+                    4 => bytes[at..end.min(at + 8)].fill([0xFF, 0x01][random(2)]),
+                    // Elements that are missing, or there again.
+                    5 => drop(bytes.drain(at..end)),
+                    6 => {
+                        let part = bytes[at..end].to_vec();
+                        let to = random(bytes.len());
+                        bytes.splice(to..to, part);
+                    }
                     _ => bytes[at] = random(256) as u8,
                 }
                 if bytes.len() < area {
@@ -1442,7 +1471,43 @@ mod tests {
             }
             assert!(reader.read_bytes() < 4_000 * size, "round {round}");
         }
-        assert!(opened > 1_000 && read > 50_000, "{opened} {read}");
+        assert!(opened > rounds / 10 && read > 5 * rounds, "{opened} {read}");
+    }
+
+    #[test]
+    fn numbers_of_every_length_are_read_and_impossible_ones_refused() {
+        for length in 1..=8 {
+            let mut bytes = [0xFF_u8; 8];
+            bytes[0] = (0xFF_u16 >> (length - 1)) as u8;
+            let largest = (1_u64 << (7 * length)) - 1;
+            assert_eq!(number(&bytes, false), Some((largest, length)));
+            assert_eq!(number(&bytes[..length], false), Some((largest, length)));
+            assert_eq!(number(&bytes[..length - 1], false), None);
+            assert_eq!(number(&bytes, true).is_some(), length <= 4);
+        }
+        assert_eq!(number(&[0; 9], false), None);
+        assert_eq!(number(&[], false), None);
+    }
+
+    /// Anything that stands for eight megabytes of a file must not make this read
+    /// gigabytes, however it is arranged.
+    #[test]
+    fn data_full_of_cluster_ids_is_not_read_over_and_over() {
+        let mut bytes = film(&[], false, false);
+        // Each looks like a cluster with one element that ends far away.
+        let bait = [0x1F, 0x43, 0xB6, 0x75, 0x8F, 0xEC, 0x10, 0x20, 0, 0];
+        while bytes.len() < 9 << 20 {
+            bytes.extend(bait);
+        }
+        let size = bytes.len() as u64;
+        let mut reader = Matroska::open(bytes, GO_ON).unwrap();
+        for part in [0.0, 0.3, 0.9] {
+            let _ = reader.seek_part(part, GO_ON);
+        }
+        let _ = reader.seek(i64::MAX, GO_ON);
+        while let Ok(Some(_)) = reader.next_packet(GO_ON) {}
+        let times = reader.read_bytes() / size;
+        assert!(times < 40, "read {times} times");
     }
 
     #[test]

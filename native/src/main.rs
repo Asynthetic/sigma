@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 extern crate visual_manager_media_linux as visual_manager_media;
 
-#[cfg(all(target_os = "macos", feature = "workloads"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod browse;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod canvas;
@@ -19,7 +19,9 @@ mod loader;
 mod pictures;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;
-#[cfg(all(target_os = "macos", feature = "workloads"))]
+#[cfg(target_os = "linux")]
+mod prompt;
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod reopen;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod theme;
@@ -27,7 +29,7 @@ mod theme;
 mod trace;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod view;
-#[cfg(all(target_os = "macos", feature = "workloads"))]
+#[cfg(all(any(target_os = "macos", target_os = "linux"), feature = "workloads"))]
 mod workload;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -114,7 +114,7 @@ Every video in the app shows a frame. [Playback](ARCHITECTURE.md#video-vm-05) is
 
 ### Linux
 
-[Feasible](ARCHITECTURE.md#linux-vm-l01) for images. The app was built and tested on a real machine, and seen only with software rendering. It stays outside CI until the platform is wanted: a job needs `cmake`, `nasm`, `pkg-config` and the development packages of XCB, xkbcommon and Wayland.
+[Qualified](VM-Q2-LINUX.md) for images on one NVIDIA GPU with X11: rendering, editing, saving and browsing real photos. CI builds and tests the app on Linux without a GPU. Videos have no frame, RAW files no preview, and Wayland was not tried.
 
 ### Next steps
 
@@ -125,9 +125,8 @@ Ordered by what they change for someone with a real library.
 | 1 | The [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library) and a review of the stacked pull requests | Trackpad, colors, panels and real disks were never judged by a person |
 | 2 | Sign the app and describe why it reads disks | macOS asks for each removable disk, and an ad-hoc signature may cause it to ask again |
 | 3 | Play the selected video in the app, first without sound | The parts are measured. GPUI's color, memory and frame rate limits need a decision first. |
-| 4 | Clear the cache on request, and choose its limit | It holds private pictures, and very large folders do not fit |
-| 5 | Pair Live Photos and RAW with JPEG as one object | Unknown fields survive in the document, so version 1 can be extended. Needs real pairs. |
-| 6 | Watch open folders for changes | Changes appear only when the window becomes active or the folder is read again |
-| 7 | Linux with a GPU and a session on screen | Decide only after someone needs it |
+| 4 | Pair Live Photos and RAW with JPEG as one object | Unknown fields survive in the document, so version 1 can be extended. Needs real pairs. |
+| 5 | Watch open folders for changes | Changes appear only when the window becomes active or the folder is read again |
+| 6 | [Embedded previews of RAW files and still frames of videos on Linux](VM-Q2-LINUX.md#linux-media) | Decide only after someone needs it |
 
 Moving, renaming and deleting media stays out of scope until the operator asks for it.

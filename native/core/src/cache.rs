@@ -16,7 +16,7 @@
 //! in this or another process see all of an entry or nothing.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -74,6 +74,18 @@ pub struct Limits {
     pub large_bytes: u64,
     /// Pixels waiting to be written. Whatever does not fit is not stored.
     pub queued_bytes: u64,
+    /// Free space that others need more. With less, nothing is written, and entries
+    /// make room once a minute until there is enough again or none are left.
+    pub reserved_bytes: u64,
+    /// Free space on the disk of a folder, if the system says.
+    pub available: fn(&Path) -> Option<u64>,
+}
+
+/// What a cache takes on the disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub entries: usize,
+    pub bytes: u64,
 }
 
 /// Tight rows, top first, of 8-bit blue, green, red and straight alpha.
@@ -194,6 +206,7 @@ struct Counters {
 
 enum Message {
     Store(Box<Path>, Source, u64, u32, Picture),
+    Clear(Sender<io::Result<Usage>>),
     #[cfg(test)]
     Flush(Sender<()>),
 }
@@ -243,6 +256,8 @@ impl Cache {
                 bytes: 0,
                 large_bytes: 0,
                 queued_bytes: 0,
+                reserved_bytes: 0,
+                available: |_| None,
             },
             counters: Arc::default(),
         }
@@ -349,6 +364,33 @@ impl Cache {
         }
     }
 
+    /// Looks at the folder, so never call it on the main thread. Includes what other
+    /// processes have stored.
+    pub fn usage(&self) -> io::Result<Usage> {
+        let Some((store, _)) = &self.store else {
+            return Ok(Usage::default());
+        };
+        let mut usage = Usage::default();
+        for file in store.files()? {
+            usage.entries += 1;
+            usage.bytes += file.bytes;
+        }
+        Ok(usage)
+    }
+
+    /// Removes all entries, also those of other processes and what is still queued,
+    /// and says what that was. Blocks. Files with other names stay. Whatever is
+    /// decoded afterwards is stored again.
+    pub fn clear(&self) -> io::Result<Usage> {
+        let Some((_, sender)) = &self.store else {
+            return Err(io::Error::other("it is turned off"));
+        };
+        let (done, wait) = channel();
+        let stopped = || io::Error::other("the cache has stopped");
+        sender.send(Message::Clear(done)).map_err(|_| stopped())?;
+        wait.recv().map_err(|_| stopped())?
+    }
+
     /// Waits until everything queued so far is stored.
     #[cfg(test)]
     fn flush(&self) {
@@ -445,6 +487,37 @@ impl Store {
         }
     }
 
+    /// The files in the folder that belong to the cache. None if there is no folder.
+    fn files(&self) -> io::Result<Vec<Stored>> {
+        let entries = match fs::symlink_metadata(&self.folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+            // A link leads to a folder of someone else.
+            Ok(metadata) if !metadata.is_dir() => return Err(io::ErrorKind::NotADirectory.into()),
+            Ok(_) => fs::read_dir(&self.folder)?,
+        };
+        let mut files = Vec::new();
+        for file in entries {
+            let file = file?;
+            let Some(kind) = Kind::of(&file.file_name()) else {
+                continue;
+            };
+            // Does not follow links. Another process may have removed it.
+            let Ok(metadata) = file.metadata() else {
+                continue;
+            };
+            if metadata.is_file() {
+                files.push(Stored {
+                    used: last_used(&metadata),
+                    bytes: occupied(metadata.len()),
+                    kind,
+                    name: file.file_name(),
+                });
+            }
+        }
+        Ok(files)
+    }
+
     /// Makes an entry visible under its name at once and completely. An error
     /// concerns the folder. False if only this name cannot be used.
     fn publish(&self, name: &Path, bytes: &[u8]) -> io::Result<bool> {
@@ -472,6 +545,13 @@ impl Store {
     }
 }
 
+struct Stored {
+    used: SystemTime,
+    bytes: u64,
+    kind: Kind,
+    name: OsString,
+}
+
 struct Writer {
     store: Store,
     limits: Limits,
@@ -497,6 +577,7 @@ impl Writer {
                     }
                     self.counters.queued.fetch_sub(bytes, Relaxed);
                 }
+                Message::Clear(done) => drop(done.send(self.clear())),
                 #[cfg(test)]
                 Message::Flush(done) => drop(done.send(())),
             }
@@ -514,6 +595,15 @@ impl Writer {
         if self.bytes.is_none() || !self.store.is_usable() {
             self.store.create()?;
             self.clean()?;
+        }
+        if self
+            .free()
+            .is_some_and(|free| free < self.limits.reserved_bytes)
+        {
+            // Some filesystems report the space of removed files much later, so
+            // only the pause after an error keeps this from removing all of them.
+            self.clean()?;
+            return Err(io::ErrorKind::StorageFull.into());
         }
         if side > OVERVIEW_SIDE {
             self.write(path, side, source, content, std::slice::from_ref(&picture))?;
@@ -562,43 +652,34 @@ impl Writer {
     /// Removes what was left behind and, over the limits, what was not used for
     /// longest. Counts what remains. Fails if that is still too much.
     fn clean(&mut self) -> io::Result<()> {
-        let mut entries = Vec::new();
-        for file in fs::read_dir(&self.store.folder)? {
-            let file = file?;
-            let Some(kind) = Kind::of(&file.file_name()) else {
-                continue;
-            };
-            // Does not follow links. Another process may have removed it.
-            let Ok(metadata) = file.metadata() else {
-                continue;
-            };
-            if !metadata.is_file() {
-                continue;
+        let (partial, mut entries): (Vec<_>, Vec<_>) =
+            (self.store.files()?.into_iter()).partition(|file| file.kind == Kind::Partial);
+        for file in partial {
+            if file.used.elapsed().is_ok_and(|age| age > ABANDONED) {
+                let _ = fs::remove_file(self.store.folder.join(file.name));
             }
-            let used = last_used(&metadata);
-            if kind == Kind::Partial {
-                if used.elapsed().is_ok_and(|age| age > ABANDONED) {
-                    let _ = fs::remove_file(file.path());
-                }
-                continue;
-            }
-            entries.push((used, occupied(metadata.len()), kind, file.file_name()));
         }
-        entries.sort_unstable_by_key(|entry| entry.0);
+        entries.sort_unstable_by_key(|entry| entry.used);
         let sum = |large: bool| {
-            let counted = entries.iter().filter(|e| !large || e.2 == Kind::Large);
-            counted.map(|entry| entry.1).sum::<u64>()
+            let counted = (entries.iter()).filter(|entry| !large || entry.kind == Kind::Large);
+            counted.map(|entry| entry.bytes).sum::<u64>()
         };
         let (mut all, mut large) = (sum(false), sum(true));
         // Some room to spare avoids doing this for every entry.
         let enough = |bytes, limit| if bytes > limit { limit / 8 * 7 } else { limit };
         let enough_large = enough(large, self.limits.large_bytes);
-        let enough_all = enough(all, self.limits.bytes);
+        // Nor may they take what is reserved for others.
+        let left = |free: u64| {
+            all.saturating_add(free)
+                .saturating_sub(self.limits.reserved_bytes)
+        };
+        let limit = self.free().map_or(u64::MAX, left).min(self.limits.bytes);
+        let enough_all = enough(all, limit);
         let mut kept = Vec::new();
         for entry in entries {
-            if entry.2 == Kind::Large && large > enough_large && self.evict(&entry.3) {
-                large -= entry.1;
-                all -= entry.1;
+            if entry.kind == Kind::Large && large > enough_large && self.evict(&entry.name) {
+                large -= entry.bytes;
+                all -= entry.bytes;
             } else {
                 kept.push(entry);
             }
@@ -607,8 +688,8 @@ impl Writer {
             if all <= enough_all {
                 break;
             }
-            if self.evict(&entry.3) {
-                all -= entry.1;
+            if self.evict(&entry.name) {
+                all -= entry.bytes;
             }
         }
         (self.bytes, self.unseen) = (Some(all), 0);
@@ -616,6 +697,27 @@ impl Writer {
             true => Ok(()),
             false => Err(io::ErrorKind::StorageFull.into()),
         }
+    }
+
+    fn free(&self) -> Option<u64> {
+        (self.limits.available)(&self.store.folder)
+    }
+
+    fn clear(&mut self) -> io::Result<Usage> {
+        let (mut removed, mut failure) = (Usage::default(), None);
+        for file in self.store.files()? {
+            match fs::remove_file(self.store.folder.join(file.name)) {
+                Ok(()) => {
+                    removed.entries += 1;
+                    removed.bytes += file.bytes;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        // The next entry looks at the folder again, and may be written at once.
+        (self.bytes, self.paused) = (None, None);
+        failure.map_or(Ok(removed), Err)
     }
 
     /// Whether the entry is gone. A single one may be locked by the user.
@@ -852,6 +954,8 @@ mod tests {
         bytes: 64 << 20,
         large_bytes: 32 << 20,
         queued_bytes: 64 << 20,
+        reserved_bytes: 0,
+        available: |_| None,
     };
 
     /// A directory removed on drop, with a cache in it.
@@ -1178,6 +1282,7 @@ mod tests {
             bytes: 4 << 20,
             large_bytes: 2 << 20,
             queued_bytes: 64 << 20,
+            ..LIMITS
         };
         let cache = Cache::open(directory.folder(), 1, limits);
         let old = SystemTime::now() - Duration::from_secs(90_000);
@@ -1225,6 +1330,108 @@ mod tests {
         assert!(!cache.has_overview(&path(50), fingerprint(50), before(UNIX_EPOCH)));
         assert!(cache.has_overview(&path(199), fingerprint(199), before(UNIX_EPOCH)));
         assert!(cache.stats().evicted > 100);
+    }
+
+    #[test]
+    fn clearing_removes_every_entry_and_nothing_else() {
+        let directory = Directory::new();
+        let cache = directory.open();
+        assert_eq!(cache.usage().unwrap(), Usage::default());
+        assert_eq!(cache.clear().unwrap(), Usage::default(), "no folder yet");
+        for file in 0..5 {
+            put(&cache, &format!("/{file}.jpg"), file, 512);
+        }
+        let other = directory.open();
+        put(&other, "/other.jpg", 9, 128);
+        // Something of another process that is being written, and other files.
+        fs::write(directory.folder().join("1-2-3.partial"), [1; 100]).unwrap();
+        let victim = directory.0.join("victim.jpg");
+        fs::write(&victim, "a photo").unwrap();
+        fs::write(directory.folder().join("notes.txt"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            &victim,
+            directory.folder().join(format!("{:032x}-128.preview", 1)),
+        )
+        .unwrap();
+        let usage = cache.usage().unwrap();
+        assert_eq!(usage.entries, 12);
+        // Waits for what is queued.
+        let now = before(SystemTime::now());
+        cache.store(Path::new("/q.jpg"), &source(7), 128, &picture(128, 7), now);
+        let removed = cache.clear().unwrap();
+        assert_eq!(removed.entries, 13);
+        assert!(removed.bytes > usage.bytes);
+        assert_eq!(cache.usage().unwrap(), Usage::default());
+        assert!(directory.names().contains(&"notes.txt".into()));
+        assert_eq!(fs::read(&victim).unwrap(), b"a photo");
+        assert!(
+            cache
+                .overview(Path::new("/0.jpg"), fingerprint(0), 16)
+                .is_none()
+        );
+        // And it goes on.
+        put(&cache, "/0.jpg", 0, 128);
+        assert_eq!(cache.usage().unwrap().entries, 1);
+        assert!(Cache::disabled().clear().is_err());
+    }
+
+    #[test]
+    fn a_disk_that_is_nearly_full_gets_its_space_back() {
+        static FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+        let limits = Limits {
+            reserved_bytes: 10 << 20,
+            available: |_| Some(FREE.load(Relaxed)),
+            ..LIMITS
+        };
+        let directory = Directory::new();
+        let open = || Cache::open(directory.folder(), 1, limits);
+        let cache = open();
+        for file in 0..8 {
+            put(&cache, &format!("/{file}.jpg"), file, 512);
+        }
+        let before = cache.usage().unwrap();
+        assert_eq!(before.entries, 16);
+
+        // One MiB is missing. The entries make room for it, and nothing is added.
+        FREE.store(9 << 20, Relaxed);
+        put(&cache, "/8.jpg", 8, 512);
+        let after = cache.usage().unwrap();
+        assert!(after.bytes <= before.bytes - (1 << 20), "{after:?}");
+        assert!(after.entries > 0);
+        // Not again for each one, because the space may be reported late.
+        put(&cache, "/9.jpg", 9, 512);
+        assert_eq!(cache.usage().unwrap(), after);
+        assert_eq!(cache.stats().written, 16);
+
+        // Even without entries there would not be enough.
+        FREE.store(0, Relaxed);
+        put(&open(), "/9.jpg", 9, 512);
+        assert_eq!(cache.usage().unwrap().entries, 0);
+        FREE.store(11 << 20, Relaxed);
+        put(&open(), "/9.jpg", 9, 512);
+        assert_eq!(cache.usage().unwrap().entries, 2);
+    }
+
+    /// `unshare -rm sh -c 'mount -t tmpfs -o size=4m none /mnt && TMPDIR=/mnt cargo
+    /// test --lib full_disk -- --ignored'`
+    #[test]
+    #[ignore = "needs TMPDIR on a disk of 4 MiB"]
+    fn a_full_disk_costs_only_the_entries() {
+        let directory = Directory::new();
+        let cache = directory.open();
+        for file in 0..12 {
+            put(&cache, &format!("/{file}.jpg"), file, 512);
+        }
+        let stats = cache.stats();
+        assert!(stats.written > 0 && stats.dropped > 0, "{stats:?}");
+        assert!(directory.names().iter().all(|name| name.ends_with(ENTRY)));
+        let found = (0..12).filter(|&file| {
+            let path = format!("/{file}.jpg");
+            let found = cache.picture(Path::new(&path), fingerprint(file), 512);
+            found.is_some_and(|found| found == picture(512, file))
+        });
+        assert!(found.count() >= 2);
     }
 
     #[test]

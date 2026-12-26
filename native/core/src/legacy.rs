@@ -21,6 +21,7 @@ use crate::{
     document::{Asset, Document, DocumentError, Extra, Key, Object, Root},
     geometry::{Point, Rect},
     identity::Locator,
+    weigh::{self, Shape},
 };
 
 const FIELD: &str = "legacy";
@@ -123,6 +124,9 @@ pub struct Import {
 /// Translates a canvas that was read from `folder`. Like the old app, refuses
 /// all of it if any item is invalid.
 pub fn import(bytes: &[u8], folder: &Path) -> Result<Import, DocumentError> {
+    if !weigh::is_bearable(bytes, &Shape::Unknown) {
+        return Err(DocumentError::TooLarge);
+    }
     let value: Value = serde_json::from_slice(bytes).map_err(|_| DocumentError::NotAWorkspace)?;
     if !value.get("items").is_some_and(Value::is_array) || value.get("format").is_some() {
         return Err(DocumentError::NotAWorkspace);

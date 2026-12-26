@@ -32,6 +32,7 @@
 | `core/src/cache.rs` | Previews on disk: format, checks, limits and cleanup |
 | `media/src/` | Reading, checking and decoding image files with ImageIO, and the pictures embedded in HEIC and RAW files |
 | `media-linux/src/` | The same interface for JPEG and PNG on Linux |
+| `matroska/src/` | Reader for MKV files, without any platform |
 | `video/src/` | Reading video files, still frames, and a player that knows nothing about GPUI |
 | `video/playback/` | An experiment that plays videos in a GPUI window. It is not part of the app. |
 | `core/src/density.rs` | What to draw individually and what to merge at a given zoom |
@@ -280,14 +281,16 @@ Small previews are stored in `~/Library/Caches/com.asynthetic.visual-manager.nat
 - **Validity.** An entry counts only if the file key, size, modification and change time equal those read in this session, and its checksum matches. FAT and exFAT record no change time of their own, so there the first and last 64 KiB of the file are compared as well. `REPRESENTATION` in `loader.rs` has to be raised whenever the same file would give other pixels. A file that changed less than three seconds before it was read is not stored, because a second change could leave the same time.
 - **Limits.** 1 GiB, of which larger previews may use half. The longest unused entries go first. About 16 MiB may wait to be written, and more is dropped.
 - **Safety.** Entries are written to a temporary file and renamed. They are not synced, because a torn entry fails its checksum. Only files with the cache's own names are ever deleted. A cache that cannot be used is not an error.
-- **Privacy.** Previews and the full paths of their sources are stored unencrypted, readable only by the user, and outlive a deleted source until they are evicted. There is no command to clear the cache yet.
+- **Free space.** With less than 2 GiB free on its disk, the cache stores nothing and gives entries back, once a minute, until there is enough again. A full disk costs only entries.
+- **Size.** `VISUAL_MANAGER_CACHE_MIB` replaces the 1 GiB, and `0` turns the cache off.
+- **Privacy.** Previews and the full paths of their sources are stored unencrypted, readable only by the user, and outlive a deleted source until they are evicted. **File → Clear Preview Cache**, or `--clear-preview-cache` without a window, removes all of them and nothing else in that folder.
 - A folder of more than about 10,000 to 20,000 files does not fit, and reading all of it pushes out its own entries.
 
 One file per source was faster than one per preview (298 against 1,144 ms to write 5,500). A single pack file saved about 30 ms of reading and would need compaction and locking.
 
 ## Video (VM-05)
 
-`native/video` reads MP4 and MOV with AVFoundation, and MKV with a small bounded reader of its own, and decodes with VideoToolbox. ffmpeg is not used: it is not on every machine, and one process per seek is slow.
+`native/video` reads MP4 and MOV with AVFoundation, and MKV with the small bounded reader in `native/matroska`, and decodes with VideoToolbox. The reader depends on no platform, so it is tested on Linux, too. ffmpeg is not used: it is not on every machine, and one process per seek is slow.
 
 **In the app**, a video is a picture like any other. It goes through the same scheduler, limits and cache. It is the first keyframe from a tenth into the film on that is not black or blank.
 
@@ -308,7 +311,7 @@ Images are no alternative: they took 23 to 38% of the main thread, against 3% fo
 
 ## Linux (VM-L01)
 
-The app builds and runs on Linux with the unmodified GPUI 0.3.0. This is a feasibility result, not a supported platform.
+The app builds and runs on Linux with the unmodified GPUI 0.3.0. It was [qualified on one NVIDIA GPU with X11](VM-Q2-LINUX.md). It is not a supported platform.
 
 | Part | State |
 | --- | --- |
@@ -317,7 +320,10 @@ The app builds and runs on Linux with the unmodified GPUI 0.3.0. This is a feasi
 | Videos | No frame and no playback. GPUI draws surfaces only on Apple systems. |
 | Folders | `XDG_STATE_HOME` and `XDG_CACHE_HOME`, with the usual defaults |
 | Menus and panels | No menu bar. **Ctrl** replaces **Cmd**. Files and folders are opened with separate commands, because the panel cannot offer both. |
-| Not verified | A real GPU, Wayland, high-density displays, trackpads, input methods and frame times. Only software rendering on a virtual display was seen. |
+| Questions | `src/prompt.rs` draws them. The view that GPUI has for this cut long text off, ignored the keyboard, and let a second **Ctrl+Q** end the app without an answer. |
+| File panels | The desktop portal shows them. If it cannot, the app says so, because GPUI reports that like a cancelled panel. |
+| Renderer | Vulkan. GPUI also accepts a software renderer without saying so; [how to tell](NATIVE-SMOKE.md#linux). |
+| Not verified | Wayland, high-density displays, trackpads, input methods, and any GPU but one |
 
 ## Workspace documents (VM-04)
 
@@ -337,8 +343,8 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 | `view` | World position in the middle of the window, and zoom |
 | `links` | Files that belong together, such as HEIC with MOV or RAW with JPEG, each member with a role. Reserved: nothing creates them yet, and a name alone never will. |
 
-- **Unknown fields** of the document, assets, objects and links are kept and written back. Those inside `root` and `view` are not.
-- **Limits:** 256 MiB and a million records. Every number, key and reference is checked before anything is shown.
+- **Unknown fields** of the document, assets, objects and links are kept and written back, also those inside `root` and `view`. Their order and the spelling of numbers can change.
+- **Limits:** 256 MiB, a million records, and 512 MiB of memory for unknown fields, which is estimated before anything is kept. Every number, key and reference is checked before anything is shown.
 - **`st_dev` is not stored.** It changes when a disk is connected again.
 - **Compatibility:** a reader must refuse a higher `version`. New optional fields do not need one, because older versions keep what they do not know.
 
@@ -355,7 +361,9 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 
 ### Finding the files again
 
-If the document has moved, its media may have too. The folder relative to the document and the absolute one are both tried with up to 32 of the files. The one with more files of the right size wins, because another folder may well have other photos under the same names.
+If the document has moved, its media may have too. The folder relative to the document is compared with the saved one by up to 32 of the files. It is used only on proof: more than half of the files whose size is known have the same size and time there, or the same size, if these are that many different sizes. Cameras use names again, and uncompressed files all have one size, so neither proves anything. Without proof the saved folder stays, its files are missing, and the user can point to them.
+
+Files in the saved folder that share nothing with the saved ones but the name are used, and the status bar counts them as **replaced**. An editor may have written them again, or another disk may be connected in the same place.
 
 The folder is then read as usual. Files that did not turn up are looked at one by one. What was found arrives through the discovery queue, so the window stays usable.
 
@@ -373,7 +381,9 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 
 1. Check that the target is a workspace, and the version that was opened or saved last.
 2. Write a temporary file beside it, lock it, and sync it.
-3. Check the target again, rename, and sync the folder.
+3. Lock the target, check it again, rename, and sync the folder. Where there was no file, a hard link gives the new one its name, because that fails if another program has just taken it. Volumes without links reserve the name with an empty file first.
+
+Running apps take turns through that lock: of several saves that know the same version, one succeeds and the others are told that the file has changed. Other programs do not know about the lock.
 
 An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
 
@@ -394,9 +404,9 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplic
 ### Known limits
 
 - Another disk that is mounted under the same name makes its files look missing.
-- A program that writes the workspace in the instant between the last check and the rename loses its version.
+- A program other than this app that writes an existing workspace in the instant between the last check and the rename loses its version.
+- On a volume without hard links, a crash in the instant after the name was reserved leaves an empty file.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.
-- A file of many small unknown values takes about 25 times its size in memory while it is read. The limit of 256 MiB is meant for honest files.
 - Two windows of the app can open one workspace. The second to save is told that the file has changed.
 - The build is not an app bundle, so the Finder cannot open `.vmanager` files with it.
 

@@ -16,4 +16,5 @@ pub mod recovery;
 pub mod scene;
 pub mod store;
 pub mod survey;
+mod weigh;
 pub mod workspace;

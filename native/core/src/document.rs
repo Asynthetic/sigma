@@ -12,7 +12,9 @@
 //! where disks were mounted instead.
 //!
 //! [`parse`] treats its input as untrusted. Whatever it accepts can be written
-//! again, including unknown fields of the document, its assets, objects and links.
+//! again, including unknown fields wherever a map has fields. Values come back
+//! equal, not letter by letter: the order of unknown fields and the spelling of
+//! numbers can change, and integers beyond 64 bits become floating point.
 
 use std::{
     borrow::Cow,
@@ -32,6 +34,7 @@ use serde_json::{Map, Value};
 use crate::{
     geometry::{Point, Rect},
     identity::{Locator, Revision},
+    weigh::{self, Shape},
 };
 
 /// First field of every document, which tells it from other JSON files.
@@ -42,6 +45,8 @@ pub const EXTENSION: &str = "vmanager";
 pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Most assets, and most objects, in one document.
 pub const MAX_RECORDS: usize = 1_000_000;
+/// Most mount points in one document.
+const MAX_VOLUMES: usize = 10_000;
 /// Farthest position and largest side. Beyond it, `f64` cannot tell positions
 /// apart that differ by less than a thousandth.
 const MAX_LENGTH: f64 = 1e12;
@@ -50,6 +55,80 @@ const MAX_LENGTH: f64 = 1e12;
 const MAX_COUNT: u64 = 1 << 53;
 /// Far more slots than files can ever be placed in, and few enough to compute.
 const MAX_SLOT: usize = 1 << 36;
+
+/// Text. Anything else in its place is kept until it has been compared with all
+/// variants of [`WirePath`], so it counts like an unknown field.
+const TEXT: Shape = Shape::Record(&[]);
+const PATH: Shape = Shape::Record(&[("bytes", TEXT)]);
+/// The fields that [`File`] and what it consists of have. Reading them takes
+/// little more memory than their text.
+const SHAPE: Shape = Shape::Record(&[
+    ("format", Shape::Plain),
+    ("version", Shape::Plain),
+    ("id", Shape::Plain),
+    ("paths", Shape::Plain),
+    ("next_key", Shape::Plain),
+    ("next_slot", Shape::Plain),
+    (
+        "view",
+        Shape::Record(&[
+            ("x", Shape::Plain),
+            ("y", Shape::Plain),
+            ("zoom", Shape::Plain),
+        ]),
+    ),
+    (
+        "root",
+        Shape::Record(&[("path", PATH), ("relative", PATH), ("scan", Shape::Plain)]),
+    ),
+    ("volumes", Shape::List(MAX_VOLUMES, &PATH)),
+    (
+        "assets",
+        Shape::List(
+            MAX_RECORDS,
+            &Shape::Record(&[
+                ("id", Shape::Plain),
+                ("path", PATH),
+                ("file", Shape::Plain),
+                ("size", Shape::Plain),
+                ("modified_ns", Shape::Plain),
+                ("pixels", Shape::Plain),
+            ]),
+        ),
+    ),
+    (
+        "objects",
+        Shape::List(
+            MAX_RECORDS,
+            &Shape::Record(&[
+                ("id", Shape::Plain),
+                ("asset", Shape::Plain),
+                ("x", Shape::Plain),
+                ("y", Shape::Plain),
+                ("width", Shape::Plain),
+                ("height", Shape::Plain),
+                ("settled", Shape::Plain),
+            ]),
+        ),
+    ),
+    (
+        "links",
+        Shape::List(
+            MAX_RECORDS,
+            &Shape::Record(&[
+                ("id", Shape::Plain),
+                ("kind", Shape::Plain),
+                (
+                    "members",
+                    Shape::List(
+                        MAX_RECORDS,
+                        &Shape::Record(&[("asset", Shape::Plain), ("role", Shape::Plain)]),
+                    ),
+                ),
+            ]),
+        ),
+    ),
+]);
 
 /// Fields that this version does not know, kept as they were.
 pub type Extra = Map<String, Value>;
@@ -154,6 +233,8 @@ pub struct Document {
     pub objects: Vec<Object>,
     pub links: Vec<Link>,
     pub extra: Extra,
+    pub view_extra: Extra,
+    pub root_extra: Extra,
     /// Unknown fields of single assets and objects.
     pub record_extra: HashMap<Key, Extra>,
 }
@@ -278,6 +359,8 @@ struct WireRoot<'a> {
     #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
     relative: Option<WirePath<'a>>,
     scan: bool,
+    #[serde(flatten)]
+    extra: Extra,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -285,6 +368,8 @@ struct WireView {
     x: f64,
     y: f64,
     zoom: f64,
+    #[serde(flatten)]
+    extra: Extra,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -390,6 +475,9 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         Some(version) if version > VERSION => return Err(DocumentError::TooNew(version)),
         _ => return Err(invalid("it has no valid version")),
     }
+    if !weigh::is_bearable(bytes, &SHAPE) {
+        return Err(DocumentError::TooLarge);
+    }
     let file: File = serde_json::from_str(text).map_err(invalid)?;
     if file.paths != "unix" {
         return Err(invalid("its paths belong to another operating system"));
@@ -430,25 +518,28 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         });
         remember(object.id, object.extra);
     }
-    let (mut root, mut relative) = (None, None);
+    let (mut root, mut relative, mut root_extra) = (None, None, Extra::new());
     if let Some(wire) = file.root {
+        root_extra = wire.extra;
         relative = wire.relative.map(WirePath::decode).transpose()?;
         root = Some(Root {
             path: wire.path.decode()?,
             scan: wire.scan,
         });
     }
+    let (view, view_extra) = file.view.map_or_else(Default::default, |view| {
+        let center = Point {
+            x: view.x,
+            y: view.y,
+        };
+        let zoom = view.zoom;
+        (Some(View { center, zoom }), view.extra)
+    });
     let document = Document {
         id: DocumentId::parse(&file.id).ok_or_else(|| invalid("it has no valid ID"))?,
         next_key: file.next_key,
         next_slot: file.next_slot,
-        view: file.view.map(|view| View {
-            center: Point {
-                x: view.x,
-                y: view.y,
-            },
-            zoom: view.zoom,
-        }),
+        view,
         root,
         volumes: file
             .volumes
@@ -459,6 +550,8 @@ pub fn parse(bytes: &[u8]) -> Result<Stored, DocumentError> {
         objects,
         links: file.links,
         extra: file.extra,
+        view_extra,
+        root_extra,
         record_extra,
     };
     if document
@@ -501,9 +594,9 @@ impl Stored {
         roots
     }
 
-    /// Some of the paths below the root, spread over all of them, with the sizes
-    /// that their files had.
-    pub fn sample(&self, count: usize) -> impl Iterator<Item = (&Path, Option<u64>)> {
+    /// Some of the paths below the root, spread over all of them, with what
+    /// identified their files.
+    pub fn sample(&self, count: usize) -> impl Iterator<Item = (&Path, Option<Revision>)> {
         let below = || {
             let files = self.paths.iter().zip(&self.document.assets);
             files.filter(|(path, _)| path.is_relative())
@@ -511,7 +604,7 @@ impl Stored {
         let step = below().count().div_ceil(count.max(1)).max(1);
         below()
             .step_by(step)
-            .map(|(path, asset)| (path.as_path(), asset.revision.map(|r| r.size)))
+            .map(|(path, asset)| (path.as_path(), asset.revision))
     }
 
     /// Completes the paths with the folder that they start from. `None` keeps
@@ -564,6 +657,8 @@ impl Document {
             objects: Vec::new(),
             links: Vec::new(),
             extra: Extra::new(),
+            view_extra: Extra::new(),
+            root_extra: Extra::new(),
             record_extra: HashMap::new(),
         }
     }
@@ -575,6 +670,8 @@ impl Document {
         if self.assets.len() > MAX_RECORDS
             || self.objects.len() > MAX_RECORDS
             || self.links.len() > MAX_RECORDS
+            || self.volumes.len() > MAX_VOLUMES
+            || (self.links.iter()).any(|link| link.members.len() > MAX_RECORDS)
         {
             return Err(DocumentError::TooLarge);
         }
@@ -660,12 +757,14 @@ impl Document {
                 x: view.center.x,
                 y: view.center.y,
                 zoom: view.zoom,
+                extra: self.view_extra.clone(),
             }),
             root: match &self.root {
                 Some(root) => Some(WireRoot {
                     path: WirePath::new(&root.path)?,
                     relative: relative.as_deref().map(WirePath::new).transpose()?,
                     scan: root.scan,
+                    extra: self.root_extra.clone(),
                 }),
                 None => None,
             },

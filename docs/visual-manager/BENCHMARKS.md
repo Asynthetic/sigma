@@ -655,4 +655,4 @@ Not covered: sound, playing for longer than 17 seconds, battery, Intel Macs and 
 
 ### Linux
 
-A Ryzen 9 7900X with GPUI on software rendering. Frame times say nothing there, so only the core was measured: queries stay below 1 ms with 100,000 objects, except for planning an overview at 1.85 ms and a detailed view at 1.9 to 2.1 ms (p99).
+See [the Linux qualification](VM-Q2-LINUX.md#performance), which includes a comparison with the M5.
