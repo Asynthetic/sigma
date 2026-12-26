@@ -121,6 +121,8 @@ pub struct Picture {
     pub time: Duration,
     pub generation: u64,
     pub surface: CFRetained<CVPixelBuffer>,
+    /// [`Options::max_pixel`] when it was made.
+    max_pixel: u32,
 }
 
 impl Picture {
@@ -266,6 +268,16 @@ impl Player {
 
     pub fn pause(&mut self, now: Instant) {
         self.clock = Clock::Paused(self.position(now));
+        self.sharpen(now);
+    }
+
+    /// Decodes a still frame again if it was queued before the size changed.
+    fn sharpen(&mut self, now: Instant) {
+        let max_pixel = self.shared.max_pixel.load(Ordering::Relaxed);
+        let is_old = (self.shown.as_ref()).is_some_and(|shown| shown.max_pixel != max_pixel);
+        if is_old && !self.is_playing() && !self.is_waiting() {
+            self.seek(self.position(now));
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -304,8 +316,9 @@ impl Player {
     }
 
     /// Makes surfaces of another size or turn from now on, without opening the file
-    /// again. Queued ones keep their size, so for a moment there are both. A paused
-    /// player decodes its frame once more, which counts as a seek. So does another
+    /// again. Queued ones keep their size, so for a moment there are both. A player
+    /// that is paused, or pauses at one of those, decodes its frame once more, which
+    /// counts as a seek. So does another
     /// turn, because the queued frames would lie on their side.
     pub fn reshape(&mut self, max_pixel: u32, turn: u8, now: Instant) {
         let size = self.shared.max_pixel.swap(max_pixel, Ordering::Relaxed) != max_pixel;
@@ -363,7 +376,9 @@ impl Player {
         drop(state);
         self.shared.wake.notify_one();
         // Replacing the frame releases the one before outside the lock.
-        Some(self.shown.insert(next))
+        self.shown = Some(next);
+        self.sharpen(now);
+        self.shown.as_ref()
     }
 
     pub fn shown(&self) -> Option<&Picture> {
@@ -476,7 +491,13 @@ fn decode(shared: &Shared, path: &Path, options: Options) -> Result<(), MediaErr
         target_ns: 0,
     };
     loop {
-        let result = run.generation();
+        let mut result = run.generation();
+        // A file that is being replaced looks damaged.
+        if result.is_err_and(|error| error != MediaError::Cancelled)
+            && let Err(changed) = run.look()
+        {
+            result = Err(changed);
+        }
         let mut state = shared.lock();
         if state.generation == run.generation && result != Err(MediaError::Cancelled) {
             state.failure = result.err();
@@ -664,11 +685,9 @@ impl Run<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
         }
         drop(state);
+        let max_pixel = shared.max_pixel.load(Ordering::Relaxed);
         if let Some(finisher) = &mut self.finisher {
-            finisher.reshape(
-                shared.max_pixel.load(Ordering::Relaxed),
-                shared.turn.load(Ordering::Relaxed),
-            );
+            finisher.reshape(max_pixel, shared.turn.load(Ordering::Relaxed));
         }
         let start = Instant::now();
         let surface = match &self.finisher {
@@ -703,6 +722,7 @@ impl Run<'_> {
                     time: Duration::from_nanos(frame.pts_ns.max(self.source.start_ns).max(0) as u64),
                     generation: self.generation,
                     surface,
+                    max_pixel,
                 });
                 Ok(())
             }

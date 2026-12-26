@@ -156,6 +156,9 @@ fn paint(
                 window.paint_quad(fill(place(first.bounds), theme.tile));
             }
             view.paint_video(first.id, place(shown), window);
+            if let Some(mark) = flag_area(view, first) {
+                window.paint_quad(paint_flag(place(mark), &theme));
+            }
             (rest, images) = (&rest[1..], &images[1..]);
             continue;
         }

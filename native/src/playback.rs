@@ -187,12 +187,21 @@ impl Playback {
 
     /// The time that the player is at.
     fn clock(&self) -> Duration {
-        let at = self.player.as_ref().map(|p| p.position(Instant::now()));
         match (self.length, self.has_ended()) {
             // The last frame begins before the end.
             (Some((_, Length::Known(length))), true) => length,
-            _ => at.unwrap_or_default(),
+            _ => self.picture_time(),
         }
+    }
+
+    /// The time to step from. The sound may go on after the last frame, and a seek
+    /// may lead beyond it, but the picture stays.
+    fn picture_time(&self) -> Duration {
+        let Some(player) = &self.player else {
+            return Duration::ZERO;
+        };
+        let last = player.shown().filter(|_| self.has_ended());
+        last.map_or_else(|| player.position(Instant::now()), |shown| shown.time)
     }
 
     fn observed(&self) -> Observed {
@@ -344,7 +353,12 @@ impl WorkspaceView {
         }
         if let Some(subject) = self.playback.session.subject() {
             let visible = !self.playback.covered && self.is_visible(subject.object);
-            let (clock, now) = (self.playback.clock(), cx.background_executor().now());
+            // Playing after the end starts over, even if that takes another player.
+            let clock = match self.playback.has_ended() {
+                true => Duration::ZERO,
+                false => self.playback.clock(),
+            };
+            let now = cx.background_executor().now();
             self.playback.session.look(visible, clock, now);
         }
         self.drive(window);
@@ -517,7 +531,9 @@ impl WorkspaceView {
         };
         let now = Instant::now();
         let is_new = player.advance(now).is_some();
-        if is_new || player.has_ended() || now - self.playback.drawn_at >= PLAYHEAD {
+        // The playhead stands still while it waits, perhaps for a disk that hangs.
+        let moves = !player.is_waiting() && now - self.playback.drawn_at >= PLAYHEAD;
+        if is_new || player.has_ended() || moves {
             self.playback.drawn_at = now;
             // Drawing follows the video as well.
             cx.notify();
@@ -567,9 +583,9 @@ impl WorkspaceView {
             return;
         };
         self.playback.trouble = None;
-        let (clock, length) = (self.playback.clock(), self.playback.length(subject));
+        let (from, length) = (self.playback.picture_time(), self.playback.length(subject));
         let session = &mut self.playback.session;
-        session.step(subject, forward, clock, length);
+        session.step(subject, forward, from, length);
         cx.notify();
     }
 
@@ -646,8 +662,11 @@ impl WorkspaceView {
     pub fn video_remark(&self, object: ObjectId) -> Option<&'static str> {
         let trouble = self.playback.trouble.filter(|(of, _)| *of == object);
         let hdr = self.playback.hdr && self.playback.shows(object);
+        let session = &self.playback.session;
+        let waits = session.is_held_up() && session.subject().is_some_and(|s| s.object == object);
         trouble
             .map(|(_, reason)| reason)
+            .or(waits.then_some("waiting for other videos to close"))
             .or(hdr.then_some("HDR shown as SDR"))
     }
 
@@ -705,12 +724,8 @@ impl WorkspaceView {
     /// The proportions of the frame on screen. Right after the object was turned,
     /// that is still one from before.
     pub fn video_size(&self, object: ObjectId) -> Option<(u32, u32)> {
-        let (width, height) = self.pixels(object)?;
         let frame = self.playback.player.as_ref()?.shown()?.size();
-        match (frame.0 > frame.1) == (width > height) {
-            true => Some((width, height)),
-            false => Some((height, width)),
-        }
+        Some(lying_like(self.pixels(object)?, frame))
     }
 
     /// Draws the frame of the player over `area`, if it has one for this object.
@@ -823,6 +838,16 @@ impl WorkspaceView {
         if let Some(area) = controls.time {
             text(time, area, window);
         }
+    }
+}
+
+/// `media`, or its sides swapped if that is closer to the proportions of `frame`. A
+/// frame has even sides, so one that is almost square can be off by a pixel.
+fn lying_like(media: (u32, u32), frame: (u32, u32)) -> (u32, u32) {
+    let aspect = |(width, height): (u32, u32)| (f64::from(width) / f64::from(height)).ln();
+    match aspect(frame) * aspect(media) < 0.0 && frame.0.abs_diff(frame.1) > 2 {
+        true => (media.1, media.0),
+        false => media,
     }
 }
 
@@ -1087,6 +1112,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn playing_starts_over_when_the_end_was_out_of_sight_for_long(cx: &mut TestAppContext) {
+        let (_fixture, view, cx) = opened(&["h264.mp4"], cx);
+        cx.simulate_keystrokes("k");
+        until(&view, cx, "the end", |view| view.playback.has_ended());
+        let last = view.read_with(cx, |view, _| shown(view).unwrap());
+        let pan = |x: f64, cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.canvas
+                    .pan(view.workspace.scene_mut(), Point { x, y: 0.0 });
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        pan(9_000.0, cx);
+        cx.executor().advance_clock(PARK);
+        reaped(&view, cx);
+        assert_eq!(players(&view, cx), (0, 0));
+        pan(-9_000.0, cx);
+        cx.simulate_keystrokes("k");
+        until(&view, cx, "a frame", |view| shown(view).is_some());
+        assert!(view.read_with(cx, |view, _| shown(view).unwrap()) < last);
+        assert!(is_playing(&view, cx));
+    }
+
+    #[gpui::test]
+    fn a_step_back_starts_at_the_picture_and_not_where_nothing_is(cx: &mut TestAppContext) {
+        let (_fixture, view, cx) = opened(&["live.mkv"], cx);
+        paused(&view, cx);
+        let step = |key: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(key);
+            until(&view, cx, "a frame", |view| {
+                view.playback
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| !p.is_waiting())
+            });
+            view.read_with(cx, |view, _| {
+                (shown(view).unwrap(), view.playback.clock().as_millis())
+            })
+        };
+        let mut last = (0, 0);
+        for _ in 0..4 {
+            last = step("l", cx);
+        }
+        // Nobody knows how long this one is, only that it has less than 5 seconds.
+        assert!(last.0 > 1_000 && last.0 == last.1, "{last:?}");
+        assert_eq!(step("j", cx), (0, 0));
+    }
+
+    #[gpui::test]
+    fn the_last_frame_gets_the_size_that_was_chosen_shortly_before(cx: &mut TestAppContext) {
+        let (_fixture, view, cx) = opened(&["count-h264-1080p30.mp4"], cx);
+        let zoom = |factor, cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.canvas.zoom_by(view.workspace.scene_mut(), factor);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        zoom(0.2, cx);
+        cx.simulate_keystrokes("k");
+        until(&view, cx, "the last frames", |view| {
+            let player = view.playback.player.as_ref();
+            player.is_some_and(Player::is_fully_decoded)
+        });
+        zoom(5.0, cx);
+        cx.executor().advance_clock(SETTLED);
+        until(&view, cx, "the end", |view| {
+            !view.playback.session.is_playing() && view.playback.has_ended()
+        });
+        view.read_with(cx, |view, _| {
+            let player = view.playback.player.as_ref().unwrap();
+            let (width, _) = player.shown().unwrap().size();
+            assert_eq!(width, view.playback.side);
+            assert!(width > 480);
+        });
+    }
+
+    #[gpui::test]
     fn any_other_selection_stops_and_a_third_player_waits(cx: &mut TestAppContext) {
         let clips = ["h264.mp4", "h264.mkv", "h264.mov"];
         let (_fixture, view, cx) = opened(&clips, cx);
@@ -1100,9 +1204,14 @@ mod tests {
         cx.simulate_keystrokes("k");
         // The clock of the executor stands still, so nobody has seen a thread end.
         assert_eq!(players(&view, cx), (0, 2));
+        let waits =
+            |view: &WorkspaceView| view.video_remark(view.workspace.scene().objects()[2].id);
+        let reason = Some("waiting for other videos to close");
+        assert_eq!(view.read_with(cx, |view, _| waits(view)), reason);
         assert!(is_playing(&view, cx));
         reaped(&view, cx);
         assert_eq!(players(&view, cx), (1, 0));
+        assert_eq!(view.read_with(cx, |view, _| waits(view)), None);
 
         cx.dispatch_action(SelectAll);
         assert_eq!(players(&view, cx), (0, 1));
@@ -1480,6 +1589,48 @@ mod tests {
             look(view).is_some_and(|(size, _)| is_wide(size))
         });
         assert_eq!(players(&view, cx), (1, 0));
+    }
+
+    #[test]
+    fn a_frame_from_before_a_turn_keeps_its_proportions() {
+        assert_eq!(lying_like((1920, 1080), (480, 270)), (1920, 1080));
+        assert_eq!(lying_like((1080, 1920), (480, 270)), (1920, 1080));
+        assert_eq!(lying_like((600, 600), (480, 480)), (600, 600));
+        for media in [(1000, 998), (998, 1000)] {
+            for frame in [(480, 480), (480, 482), (482, 480)] {
+                assert_eq!(lying_like(media, frame), media);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn turning_back_after_the_file_was_replaced_plays_on(cx: &mut TestAppContext) {
+        let (fixture, view, cx) = opened(&["count-h264-1080p30.mp4"], cx);
+        let path = fixture.0.join("0 count-h264-1080p30.mp4");
+        let settled = |cx: &mut VisualTestContext| {
+            until(&view, cx, "its poster", |view| {
+                view.previews.is_settled() && view.subject().is_some()
+            });
+        };
+        cx.simulate_keystrokes("r");
+        settled(cx);
+        // Only the turned one is on screen when the app notices.
+        let before = view.read_with(cx, |view, _| view.subject());
+        fs::copy(clip("h264.mp4"), &path).unwrap();
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        until(&view, cx, "the new file", |view| view.subject() != before);
+        settled(cx);
+        paused(&view, cx);
+        assert_eq!(remark(&view, cx), None);
+        cx.simulate_keystrokes("shift-r");
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(2));
+            frame(cx);
+        }
+        settled(cx);
+        assert_eq!(players(&view, cx), (1, 0), "the file did not change again");
+        assert_eq!(remark(&view, cx), None);
     }
 
     #[gpui::test]
