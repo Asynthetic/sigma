@@ -113,7 +113,7 @@ fn arrangement(view: &View, cx: &mut VisualTestContext) -> Vec<(PathBuf, Rect, u
         let kept = view.workspace.scene().paint_order().map(|object| {
             let path = view.locator(object.id).unwrap().as_path().to_owned();
             let flagged = view.workspace.is_flagged(object.payload.asset);
-            let turn = object.payload.turn.degrees() as u16;
+            let turn = object.payload.turn.degrees();
             (path, object.bounds, turn, flagged)
         });
         kept.collect()
