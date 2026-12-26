@@ -11,6 +11,7 @@
 
 use std::{
     collections::VecDeque,
+    ffi::OsStr,
     fs, io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -410,6 +411,9 @@ fn traverse(
                 return;
             }
             progress.entries += 1;
+            if entry.as_ref().is_ok_and(|e| is_bookkeeping(&e.file_name())) {
+                continue;
+            }
             match entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind))) {
                 Ok((entry, kind)) if kind.is_file() => {
                     progress.files += 1;
@@ -434,6 +438,13 @@ fn traverse(
         }
     }
     batcher.flush(&progress, Some(ScanEnd::Exhausted));
+}
+
+/// Whether macOS made this file for itself. On volumes that cannot store extended
+/// attributes, such as the exFAT of camera cards, it writes a `._IMG_1.JPG` beside
+/// each `IMG_1.JPG`. That is no picture, whatever its name says.
+fn is_bookkeeping(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._") || name == ".DS_Store"
 }
 
 /// Reads the folder, then reports on the known files and what is new.

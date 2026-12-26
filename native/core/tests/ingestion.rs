@@ -440,3 +440,22 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     assert_eq!(workspace.apply(batch).unwrap().added.len(), 0);
     assert_eq!(workspace.scene().objects().len(), 1);
 }
+
+/// macOS writes these on volumes such as the exFAT of camera cards.
+#[test]
+fn files_that_macos_makes_for_itself_are_left_out() {
+    let fixture = Fixture::new();
+    for name in ["IMG_1.JPG", "._IMG_1.JPG", ".DS_Store", "sub/._IMG_2.JPG"] {
+        fixture.file(name);
+    }
+    // Hidden, but someone made them.
+    fixture.file(".hidden.jpg");
+    fixture.file(".DS_Store.jpg");
+    let (found, progress, _) = scan(&fixture.0, LIMITS);
+    let names: Vec<_> = paths(&found)
+        .into_iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(names, [".DS_Store.jpg", ".hidden.jpg", "IMG_1.JPG"]);
+    assert_eq!((progress.files, progress.errors), (3, 0));
+}

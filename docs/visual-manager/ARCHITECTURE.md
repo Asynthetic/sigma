@@ -363,7 +363,7 @@ A workspace is one JSON file with the extension `.vmanager`, wherever the user s
 
 If the document has moved, its media may have too. The folder relative to the document is compared with the saved one by up to 32 of the files. It is used only on proof: more than half of the files whose size is known have the same size and time there, or the same size, if these are that many different sizes. Cameras use names again, and uncompressed files all have one size, so neither proves anything. Without proof the saved folder stays, its files are missing, and the user can point to them.
 
-Files in the saved folder that share nothing with the saved ones but the name are used, and the status bar counts them as **replaced**. An editor may have written them again, or another disk may be connected in the same place.
+Files in the saved folder that share nothing with the saved ones but the name are used, and the status bar counts them as **replaced**. An editor may have written them again, or another disk may be connected in the same place. Small volumes give out the same file numbers, so files with the same number but another size and time count too, if that is so for more than half of the files. One edited file is no other disk.
 
 The folder is then read as usual. Files that did not turn up are looked at one by one. What was found arrives through the discovery queue, so the window stays usable.
 
@@ -381,13 +381,13 @@ An object whose file is absent keeps its place and says why. **Locate Missing Fi
 
 1. Check that the target is a workspace, and the version that was opened or saved last.
 2. Write a temporary file beside it, lock it, and sync it.
-3. Lock the target, check it again, rename, and sync the folder. Where there was no file, a hard link gives the new one its name, because that fails if another program has just taken it. Volumes without links reserve the name with an empty file first.
+3. Lock the target, check it again, rename, and sync the folder. Where there was no file, a hard link gives the new one its name, because that fails if another program has just taken it. Volumes without links reserve the name with an empty file first, and another app that finds it empty waits up to a second for the contents.
 
 Running apps take turns through that lock: of several saves that know the same version, one succeeds and the others are told that the file has changed. Other programs do not know about the lock.
 
 An error at any step leaves the previous file as it was. A file that is not a workspace is never replaced, whatever the user agreed to in the panel. If only the last sync fails, or the volume does not support syncing, the app says that a power failure could undo the save.
 
-Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Questions appear one after the other, never over a file panel.
+Saves run on a background thread, one at a time. Each one carries the name of the contents it writes, so later edits still count as unsaved. Closing waits for a save in progress and then decides whether to ask. Closing a second time offers not to wait, in case the disk does not answer. Questions appear one after the other, never over a file panel. A minimized window comes back before it asks.
 
 ### Recovery
 
@@ -403,7 +403,7 @@ A finished gesture is one step. **Escape** leaves none. Moving, resizing, duplic
 
 ### Known limits
 
-- Another disk that is mounted under the same name makes its files look missing.
+- Another disk that is mounted under the same name makes its files look missing. If its files also have the same names, numbers and sizes, nothing tells them apart.
 - A program other than this app that writes an existing workspace in the instant between the last check and the rename loses its version.
 - On a volume without hard links, a crash in the instant after the name was reserved leaves an empty file.
 - The saved file keeps its permission bits. Extended attributes, access lists and other hard links are not carried over.

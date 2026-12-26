@@ -3,6 +3,7 @@
 
 use std::{
     fs::{self, File},
+    os::unix::fs::DirEntryExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
@@ -49,7 +50,11 @@ const COUNT: u64 = 40;
 fn photos(folder: &Path, size: impl Fn(u64) -> u64, hour: u64) {
     fs::create_dir_all(folder).unwrap();
     for index in 0..COUNT {
-        let file = File::create(folder.join(format!("DSCF{index:04}.RAF"))).unwrap();
+        // Emptying a file first would give it another number on exFAT.
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let path = folder.join(format!("DSCF{index:04}.RAF"));
+        let file = options.open(path).unwrap();
         file.set_len(size(index)).unwrap();
         let taken = Duration::from_secs(1_600_000_000 + hour * 3600 + index);
         file.set_modified(SystemTime::UNIX_EPOCH + taken).unwrap();
@@ -66,6 +71,14 @@ fn workspace(path: &Path, media: &Path) {
     let mut files: Vec<_> = fs::read_dir(media)
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        // As discovery does. They all have one size and look like proof.
+        .filter(|path| {
+            !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("._")
+        })
         .collect();
     files.sort();
     for (index, file) in files.into_iter().enumerate() {
@@ -224,5 +237,24 @@ fn another_disk_in_the_same_place_does_not_go_unnoticed() {
 
     fs::rename(folder.at("disk"), folder.at("unplugged")).unwrap();
     photos(&media, |index| varied(index) + 1, 5);
+    assert_eq!(exchanged(&path), COUNT as usize);
+}
+
+#[test]
+fn another_disk_that_numbers_its_files_alike_does_not_go_unnoticed() {
+    let folder = Folder::new();
+    let (media, path) = (folder.at("disk/DCIM"), folder.at("a.vmanager"));
+    photos(&media, varied, 0);
+    workspace(&path, &media);
+    // Writing into the same files keeps their numbers. Cards that were filled in
+    // the same order have the same numbers too.
+    let numbers = || -> Vec<_> {
+        let mut entries: Vec<_> = fs::read_dir(&media).unwrap().flatten().collect();
+        entries.sort_by_key(|entry| entry.path());
+        entries.iter().map(|entry| entry.ino()).collect()
+    };
+    let before = numbers();
+    photos(&media, |index| varied(index) + 1, 5);
+    assert_eq!(numbers(), before);
     assert_eq!(exchanged(&path), COUNT as usize);
 }
