@@ -6,9 +6,9 @@
 | 2 · VM-02 · implemented | Qualify the spatial engine. Start at `native/core/src/{geometry,scene,canvas,density}.rs` and legacy `spatial.ts`, `viewportMath.ts`. | Use VM-01 batches plus deterministic synthetic scenes. Define resize and rectangle selection behavior. Port viewport and hit-test fixtures and compare a grid to the linear reference under lazy insert, move, and dense overlap. Adopt an index only after measuring benefits at target sizes. | Require parity with the linear oracle for boundaries and moves. Report query/update p50/p95/p99 and input-to-frame timing with concurrent scanning. Close when 100K synthetic objects can be navigated with a reproducible frame-time budget. Risk is dense overlap dominating element construction even when querying is fast. | P0 · M |
 | 3 · VM-03 · implemented | Extract image ingestion and resource policy. Start at `src-tauri/src/lib.rs::{probe_image_blocking,generate_image_preview_blocking}`, `decode_arbiter.rs`, and `native/{core/src/previews.rs,media}`. | Keep compatibility wrappers in Tauri. Give extracted code explicit path/cache inputs, bounded concurrency and a source fingerprint. Replace the demo preview batch with viewport-prioritized reads and a byte-budgeted cache. Evaluate RAW behavior against an explicit camera/format corpus. | Use shared corrupt, missing, rotated, large and common-format fixtures. Measure discovery-to-first-preview, burst cancel behavior and stable RSS/texture usage while navigating. Require predictable error handling and eviction. Risks include decompression peaks, source changed in flight and ambiguous orientation support. | P1 · L |
 | 4 · VM-04 · implemented | Save durable native workspaces and import legacy files. Start at `src/utils/fs.ts::{getCanvasConfigData,loadCanvasFromPath}` and `src-tauri/src/canvas_persistence.rs::replace_canvas_file`. | Extend VM-01 identity and VM-02 layout with a versioned format. Implement explicit relative locators, replace-by-temp, recovery and a read-only import preview. Preserve untranslated fields or report them before saving a new native file. | Verify reopen, old relative and absolute paths, renamed workspaces, inaccessible media, injected write/replace failures and schema evolution. Require byte-identical original files and actionable unresolved-asset reports. Risk is coupling I/O and presentation before the file contract stabilizes. | P1 · L |
-| 5 · VM-05 · still frames in the app, playback as an experiment | Establish video feasibility on macOS. Start at `native_video/{worker,controller,frame_packet,profile}.rs` and `nativeVideoCompositor.worker.ts`. | Use the resource rules from VM-03 and presentation hooks from VM-02. Separate decoder process ownership, clock, seeks, and pool from Tauri IPC. Compare a bounded BGRA/YUV upload with native video-surface interoperability on identical fixtures. | Measure first frame, seek, p50/p95/p99 frame delivery, drops, copy cost and RSS for 1 and multiple streams. Exercise missing codecs, cancellation and worker teardown. Require documented quality and measured latency and memory gates before selecting a decoder/surface. Risk is GPU interoperability and long-tail decoder lifetime. | P1 · L |
-| 6 · VM-06 · search by name and arrow keys done | Add everyday file operations and navigation. Start at the VM-01 domain, native workspace entity, and `src/utils/fs.ts::revealItem` as a behavior reference. | Build search, metadata and keyboard navigation over indexed assets. Model explicit copy, move and rename commands with conflict and recovery semantics after VM-04 stabilizes. | Exercise inaccessible paths, collision and cross-volume interruption. Close after operations produce reliable, reversible or recoverable outcomes. Validate focus and screen reader behavior. | P2 · L |
-| 7 · VM-07 | Qualify replacement and distribution. Start at `.github/workflows/release.yml`, `src-tauri/tauri.conf.json` and [Migration](MIGRATION.md). | Agree on the required workflow matrix after VM-01 through VM-06. Package and sign platform builds, run install-over/rollback, verify real workspace migration and compare equivalent workloads. | Require native parity for the agreed workflows, preserved legacy data, stable upgrade identity, and measured performance. Keep a rollback build until qualification. Risk is platform-specific installer behavior and unsupported codecs. | P2 · L |
+| 5 · VM-05 · still frames and silent playback in the macOS app | Establish video feasibility on macOS. Start at `native_video/{worker,controller,frame_packet,profile}.rs` and `nativeVideoCompositor.worker.ts`. | Use the resource rules from VM-03 and presentation hooks from VM-02. Separate decoder process ownership, clock, seeks, and pool from Tauri IPC. Compare a bounded BGRA/YUV upload with native video-surface interoperability on identical fixtures. | Measure first frame, seek, p50/p95/p99 frame delivery, drops, copy cost and RSS for 1 and multiple streams. Exercise missing codecs, cancellation and worker teardown. Require documented quality and measured latency and memory gates before selecting a decoder/surface. Risk is GPU interoperability and long-tail decoder lifetime. | P1 · L |
+| 6 · VM-06 · search by name, arrow keys and the information panel done | Add everyday file operations and navigation. Start at the VM-01 domain, native workspace entity, and `src/utils/fs.ts::revealItem` as a behavior reference. | Build search, metadata and keyboard navigation over indexed assets. Model explicit copy, move and rename commands with conflict and recovery semantics after VM-04 stabilizes. | Exercise inaccessible paths, collision and cross-volume interruption. Close after operations produce reliable, reversible or recoverable outcomes. Validate focus and screen reader behavior. | P2 · L |
+| 7 · VM-07 · app bundle done, distribution open | Qualify replacement and distribution. Start at `.github/workflows/release.yml`, `src-tauri/tauri.conf.json` and [Migration](MIGRATION.md). | Agree on the required workflow matrix after VM-01 through VM-06. Package and sign platform builds, run install-over/rollback, verify real workspace migration and compare equivalent workloads. | Require native parity for the agreed workflows, preserved legacy data, stable upgrade identity, and measured performance. Keep a rollback build until qualification. Risk is platform-specific installer behavior and unsupported codecs. | P2 · L |
 
 Run the packaged Tauri suite with loopback access before changing desktop behavior. Native CI covers compile and test qualification.
 
@@ -102,15 +102,30 @@ An independent review found 19 defects before delivery. Those that lose or chang
 
 ### VM-05 status
 
-Every video in the app shows a frame. [Playback](ARCHITECTURE.md#video-vm-05) is an experiment outside the app.
+Every video in the app shows a frame. [One selected video plays](ARCHITECTURE.md#video-vm-05) in its place on the canvas, without sound.
 
 | Criterion | State |
 | --- | --- |
 | Still frames | Met for 48 of 48 files |
 | First frame, seeking, delivery, copies, memory, several streams | [Measured](BENCHMARKS.md#video) on one Apple M5 |
 | Decoder and surface | Selected: AVFoundation or the own MKV reader, VideoToolbox, `paint_surface` after one conversion per frame |
-| Sound, HDR, playback in the app | Open |
+| Playback in the app | [Built, reviewed and measured](CAMPAIGN-III-MACOS.md) |
+| Sound, HDR | Open. [What they would take](ARCHITECTURE.md#what-sound-hdr-and-tiles-would-take) |
 | Defects found by the independent review | All 15 fixed, each with a generated clip. They were wrong frames after a seek or at a cut, still frames of hidden or cropped parts, and damaged recordings. [Known limits](ARCHITECTURE.md#video-vm-05) remain. |
+
+### CUR status
+
+[Campaign III-A](CAMPAIGN-III-MACOS.md) records the evidence and the open points.
+
+| Package | State |
+| --- | --- |
+| CUR-01, CUR-02 · flags and filtering | Implemented and reviewed |
+| CUR-03 · contact sheets | Implemented and reviewed |
+| CUR-04 · quarter turns | Implemented and reviewed. Free angles are not planned. |
+| CUR-05 · information panel | Implemented and reviewed. No editing of metadata, and no filter by it. |
+| CUR-06 · comparison | Implemented and reviewed, for two photos at a time |
+| CUR-07 · full resolution | [Researched only](CAMPAIGN-III-MACOS.md#deep-zoom) |
+| CUR-08 · export | Not started |
 
 ### macOS
 
@@ -127,8 +142,8 @@ Ordered by what they change for someone with a real library.
 | Order | Step | Reason |
 | --- | --- | --- |
 | 1 | The [operator's evaluation](NATIVE-SMOKE.md#evaluation-with-a-real-library) and a review of the stacked pull requests | Trackpad, colors, panels and real disks were never judged by a person |
-| 2 | Sign the app and describe why it reads disks | macOS asks for each removable disk, and an ad-hoc signature may cause it to ask again |
-| 3 | Play the selected video in the app, first without sound | The parts are measured. GPUI's color, memory and frame rate limits need a decision first. |
+| 2 | Sign with a Developer ID and notarize the [app bundle](NATIVE-PACKAGING.md#before-giving-it-to-others) | It is signed for this Mac only. The operator has to provide the identity. |
+| 3 | Sound for the selected video | Playback is silent. [What it takes](ARCHITECTURE.md#what-sound-hdr-and-tiles-would-take) is known. |
 | 4 | Pair Live Photos and RAW with JPEG as one object | Unknown fields survive in the document, so version 1 can be extended. Needs real pairs. |
 | 5 | Watch open folders for changes | Changes appear only when the window becomes active or the folder is read again |
 | 6 | [Embedded previews of RAW files and still frames of videos on Linux](VM-Q2-LINUX.md#linux-media) | Decide only after someone needs it |
