@@ -485,13 +485,24 @@ impl<T, K: Subject> Previews<T, K> {
         self.check += 1;
     }
 
-    /// Whether anything is known about a subject.
+    /// Whether a subject has a preview and what it was made from.
     pub fn knows(&self, asset: K) -> bool {
-        self.entries.contains_key(&asset)
+        let entry = self.entries.get(&asset);
+        entry.is_some_and(|entry| entry.source.is_some() && !entry.held.is_empty())
     }
 
-    /// Lets a subject that is not known yet begin with everything that is known
-    /// about `other`, which has the same file. `make` turns the largest preview of at
+    /// Has a subject probed again unless what is known about it is of this revision,
+    /// which another subject with the same file turned out to have.
+    pub fn outdate(&mut self, asset: K, fingerprint: Fingerprint) {
+        if let Some(entry) = self.entries.get_mut(&asset)
+            && entry.source.is_some_and(|s| s.fingerprint != fingerprint)
+        {
+            (entry.source, entry.failure) = (None, None);
+        }
+    }
+
+    /// Lets a subject without a preview begin with everything that is known about
+    /// `other`, which has the same file. `make` turns the largest preview of at
     /// most `bytes` into one for the new subject, to show until its own is there.
     pub fn adopt(&mut self, new: K, other: K, bytes: u64, make: impl FnOnce(&T) -> T) -> u64 {
         if self.knows(new) {
@@ -500,17 +511,20 @@ impl<T, K: Subject> Previews<T, K> {
         let Some(from) = self.entries.get(&other).filter(|e| e.source.is_some()) else {
             return 0;
         };
-        let entry = Entry {
-            source: from.source,
-            checked: from.checked,
-            failure: from.failure,
-            stored: from.stored,
-            ..Entry::new()
-        };
+        let (source, checked, failure, stored) =
+            (from.source, from.checked, from.failure, from.stored);
         let small = |held: &&Held<T>| held.bytes <= bytes && from.current(held);
         let held = from.held.iter().rev().find(small);
         let made = held.map(|h| (h.tier, h.fingerprint, h.bytes, make(&h.preview)));
-        self.entries.insert(new, entry);
+        let entry = self.entries.entry(new).or_insert_with(Entry::new);
+        if entry.source.is_none() {
+            entry.source = source;
+            entry.checked = checked;
+            entry.failure = failure;
+            entry.stored = stored;
+        } else if entry.source.map(|s| s.fingerprint) != source.map(|s| s.fingerprint) {
+            return 0;
+        }
         made.map_or(0, |(tier, fingerprint, bytes, preview)| {
             self.hold(new, tier, fingerprint, bytes, preview);
             bytes

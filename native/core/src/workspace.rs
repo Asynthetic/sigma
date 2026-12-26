@@ -730,7 +730,10 @@ impl Workspace {
             };
             let (before, after) = (object.payload.turn, turned(object.payload.turn));
             let rect = object.bounds.turned(before.until(after));
-            if before != after && rect.is_valid() {
+            // Farther out, it could not be saved.
+            let edges = [rect.origin.x, rect.origin.y, rect.width, rect.height];
+            let fits = edges.iter().all(|v| v.abs() <= document::MAX_LENGTH);
+            if before != after && rect.is_valid() && fits {
                 bounds.push((id, object.bounds, rect));
                 turns.push((id, before, after));
             }
