@@ -3,8 +3,8 @@
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 
 use objc2_core_foundation::{
-    CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
-    CGRect, CGSize,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform,
+    CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBlendMode, CGColorSpace, CGContext, CGDataProvider, CGImage,
@@ -12,13 +12,19 @@ use objc2_core_graphics::{
 };
 use objc2_image_io::{
     CGImageSource, kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifDictionary,
-    kCGImagePropertyExifSubsecTimeOriginal, kCGImagePropertyHasAlpha,
+    kCGImagePropertyExifExposureTime, kCGImagePropertyExifFNumber,
+    kCGImagePropertyExifFocalLenIn35mmFilm, kCGImagePropertyExifFocalLength,
+    kCGImagePropertyExifISOSpeedRatings, kCGImagePropertyExifLensModel,
+    kCGImagePropertyExifOffsetTimeOriginal, kCGImagePropertyExifSubsecTimeOriginal,
+    kCGImagePropertyGPSDictionary, kCGImagePropertyGPSLatitude, kCGImagePropertyHasAlpha,
     kCGImagePropertyMakerAppleDictionary, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
-    kCGImagePropertyPixelWidth, kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFMake,
-    kCGImagePropertyTIFFModel, kCGImageSourceCreateThumbnailFromImageAlways,
-    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache,
-    kCGImageSourceThumbnailMaxPixelSize,
+    kCGImagePropertyPixelWidth, kCGImagePropertyProfileName, kCGImagePropertyTIFFDictionary,
+    kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel,
+    kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+    kCGImageSourceShouldCache, kCGImageSourceThumbnailMaxPixelSize,
 };
+
+use visual_manager_core::details::{Shot, clean, measured};
 
 use crate::{Format, MAX_SOURCE_PIXELS, MediaError, companion::Capture};
 
@@ -149,6 +155,69 @@ impl Source {
                     &CFString::from_static_str("17"),
                 ),
             }
+        }
+    }
+
+    /// Reads what the camera noted, and the name of the color profile.
+    pub fn notes(&self) -> (Shot, Option<String>) {
+        // SAFETY: ImageIO documents string keys, and every value is a CFType.
+        let properties = unsafe {
+            self.source
+                .properties_at_index(self.source.primary_image_index(), None)
+                .map(|properties| CFRetained::cast_unchecked::<Dictionary>(properties))
+        };
+        let Some(properties) = properties else {
+            return Default::default();
+        };
+        let group = |key: &CFString| {
+            let group = properties.get(key)?.downcast::<CFDictionary>().ok()?;
+            // SAFETY: as above. The groups are dictionaries with string keys.
+            Some(unsafe { CFRetained::cast_unchecked::<Dictionary>(group) })
+        };
+        let text = |group: &Option<CFRetained<Dictionary>>, key: &CFString| {
+            let value = group.as_ref()?.get(key)?;
+            clean(&value.downcast_ref::<CFString>()?.to_string())
+        };
+        let number = |group: &Option<CFRetained<Dictionary>>, key: &CFString| {
+            let value = group.as_ref()?.get(key)?;
+            measured(value.downcast_ref::<CFNumber>()?.as_f64()?)
+        };
+        // SAFETY: the keys are immutable strings exported by ImageIO.
+        unsafe {
+            let camera = group(kCGImagePropertyTIFFDictionary);
+            let exif = group(kCGImagePropertyExifDictionary);
+            let place = group(kCGImagePropertyGPSDictionary);
+            // One number for each of the ways to measure it.
+            let iso = exif.as_ref().and_then(|exif| {
+                let all = exif.get(kCGImagePropertyExifISOSpeedRatings)?;
+                let all = all.downcast::<CFArray>().ok()?;
+                let first = CFRetained::cast_unchecked::<CFArray<CFType>>(all).get(0)?;
+                u32::try_from(first.downcast_ref::<CFNumber>()?.as_i64()?).ok()
+            });
+            let whole = |value: f64| (value <= f64::from(u32::MAX)).then_some(value as u32);
+            let orientation = integer(&properties, kCGImagePropertyOrientation);
+            let shot = Shot {
+                orientation: orientation
+                    .filter(|value| (1..=8).contains(value))
+                    .map(|value| value as u8),
+                taken: text(&exif, kCGImagePropertyExifDateTimeOriginal),
+                zone: text(&exif, kCGImagePropertyExifOffsetTimeOriginal),
+                make: text(&camera, kCGImagePropertyTIFFMake),
+                model: text(&camera, kCGImagePropertyTIFFModel),
+                lens: text(&exif, kCGImagePropertyExifLensModel),
+                exposure: number(&exif, kCGImagePropertyExifExposureTime),
+                f_number: number(&exif, kCGImagePropertyExifFNumber),
+                iso: iso.filter(|&iso| iso > 0),
+                focal_length: number(&exif, kCGImagePropertyExifFocalLength),
+                equivalent: number(&exif, kCGImagePropertyExifFocalLenIn35mmFilm)
+                    .and_then(whole)
+                    .filter(|&length| length > 0),
+                has_location: place.is_some_and(|p| p.get(kCGImagePropertyGPSLatitude).is_some()),
+            };
+            let profile = properties.get(kCGImagePropertyProfileName);
+            let profile =
+                profile.and_then(|name| clean(&name.downcast_ref::<CFString>()?.to_string()));
+            (shot, profile)
         }
     }
 

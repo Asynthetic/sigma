@@ -50,6 +50,7 @@ actions!(
         ToggleFlag,
         RemoveFlag,
         ShowFlagged,
+        ToggleInspector,
         TurnRight,
         TurnLeft,
         TurnBack,
@@ -168,6 +169,7 @@ pub fn run() -> ExitCode {
             ]),
             Menu::new("View").items([
                 MenuItem::action("Show Only Flagged or All", ShowFlagged),
+                MenuItem::action("Show or Hide Info", ToggleInspector),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
@@ -299,6 +301,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(shortcut!("shift-d"), ToggleDiagnostics, None),
         KeyBinding::new("f", ToggleFlag, ELSEWHERE),
         KeyBinding::new("shift-f", ShowFlagged, ELSEWHERE),
+        KeyBinding::new("i", ToggleInspector, ELSEWHERE),
         KeyBinding::new("r", TurnRight, ELSEWHERE),
         KeyBinding::new("shift-r", TurnLeft, ELSEWHERE),
         KeyBinding::new(shortcut!("l"), LayOut, None),

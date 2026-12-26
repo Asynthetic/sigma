@@ -3,7 +3,10 @@
 
 use std::{path::Path, sync::atomic::AtomicBool};
 
-use visual_manager_core::previews::{Source, TIERS};
+use visual_manager_core::{
+    details::Details,
+    previews::{Source, TIERS},
+};
 use visual_manager_media as media;
 #[cfg(target_os = "macos")]
 use visual_manager_video as video;
@@ -25,6 +28,27 @@ pub fn is_video(path: &Path) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn is_video(_: &Path) -> bool {
     false
+}
+
+/// Whether [`probe`] and [`decode`] show the preview in a RAW file, if any.
+#[cfg(target_os = "macos")]
+pub fn is_raw(path: &Path) -> bool {
+    media::is_raw(path)
+}
+
+/// RAW files are not read on this platform yet.
+#[cfg(not(target_os = "macos"))]
+pub fn is_raw(_: &Path) -> bool {
+    false
+}
+
+/// Reads what there is to tell about a file, without decoding it.
+pub fn details(path: &Path, cancelled: &AtomicBool) -> Result<Details, MediaError> {
+    #[cfg(target_os = "macos")]
+    if is_video(path) {
+        return video::details(path, cancelled);
+    }
+    media::details(path, cancelled)
 }
 
 /// Reads the size without decoding. `side` is the smallest that will be asked of
