@@ -15,7 +15,10 @@ use gpui::{
 use visual_manager_core::{
     compare::{Comparison, Pane},
     geometry::{Point, Rect, Size},
+    history::State,
+    previews::TIERS,
     scene::{ObjectId, Selection},
+    workspace::Workspace,
 };
 
 use crate::{
@@ -34,11 +37,20 @@ const CAPTION_HEIGHT: f32 = 26.0;
 const FLAG: f64 = 12.0;
 /// Every frame looks at each of them, and nobody goes through more one by one.
 const MAX_CANDIDATES: usize = 1_000;
+/// How many selected objects are looked at to find them.
+const MAX_LOOKED_AT: usize = 5_000;
 
 pub struct Comparing {
     state: Comparison,
     /// What was selected on the canvas.
     before: Selection,
+    /// Where the user looked. Flags can move the canvas behind the comparison.
+    looked_at: (Point, f64),
+    /// The state of the workspace at the beginning. What was done on the canvas
+    /// before is not undone or redone while nobody sees it.
+    began: State,
+    /// Steps that were undone since then.
+    undone: usize,
     /// Known since the first frame.
     viewport: Size,
     /// The side that is being dragged, and where the pointer was last.
@@ -47,17 +59,18 @@ pub struct Comparing {
 
 impl WorkspaceView {
     /// The selected photos that can be compared.
-    fn candidates(&self) -> impl Iterator<Item = ObjectId> {
-        let ids = self.canvas.selection().ids().iter().copied();
+    fn candidates(&self, selection: &Selection) -> impl Iterator<Item = ObjectId> {
+        let ids = selection.ids().iter().copied().take(MAX_LOOKED_AT);
         let is_photo = |&object: &ObjectId| {
             let path = self.locator(object).map(|locator| locator.as_path());
-            path.is_some_and(|path| pictures::supported(path) && !pictures::is_video(path))
+            self.workspace.scene().is_shown(object)
+                && path.is_some_and(|path| pictures::supported(path) && !pictures::is_video(path))
         };
-        ids.take(MAX_CANDIDATES).filter(is_photo)
+        ids.filter(is_photo).take(MAX_CANDIDATES)
     }
 
     pub fn can_compare(&self) -> bool {
-        self.comparing.is_some() || self.candidates().nth(1).is_some()
+        self.comparing.is_some() || self.candidates(self.canvas.selection()).nth(1).is_some()
     }
 
     pub fn toggle_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -65,11 +78,15 @@ impl WorkspaceView {
             self.leave_comparison();
         } else {
             self.release();
-            if let Some(state) = Comparison::new(self.candidates().collect()) {
+            let candidates = self.candidates(self.canvas.selection()).collect();
+            if let Some(state) = Comparison::new(candidates) {
                 self.stop_finding(&StopFinding, window, cx);
                 self.comparing = Some(Comparing {
                     state,
                     before: self.canvas.selection().clone(),
+                    looked_at: self.canvas.looks_at(),
+                    began: self.workspace.state(),
+                    undone: 0,
                     viewport: self.canvas.viewport(),
                     dragged: None,
                 });
@@ -86,17 +103,52 @@ impl WorkspaceView {
         };
         self.canvas.select(comparing.before);
         self.canvas.prune(self.workspace.scene());
+        let (center, zoom) = comparing.looked_at;
+        if self.canvas.looks_at() != (center, zoom) {
+            self.canvas.look_at(center, zoom);
+        }
         true
     }
 
-    /// Runs with every frame. Photos can have been removed or hidden since the last
-    /// one, and other commands can have selected something else.
+    /// Whether there is something to undo that can be seen now.
+    pub fn can_undo(&self) -> bool {
+        let is_seen = |it: &Comparing| self.workspace.state() != it.began;
+        self.workspace.can_undo() && self.comparing.as_ref().is_none_or(is_seen)
+    }
+
+    pub fn can_redo(&self) -> bool {
+        let is_seen = |it: &Comparing| it.undone > 0;
+        self.workspace.can_redo() && self.comparing.as_ref().is_none_or(is_seen)
+    }
+
+    pub fn travel(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if let Some(comparing) = &mut self.comparing {
+            comparing.undone = match forward {
+                true => comparing.undone.saturating_sub(1),
+                false => comparing.undone + 1,
+            };
+        }
+        self.flag(
+            cx,
+            if forward {
+                Workspace::redo
+            } else {
+                Workspace::undo
+            },
+        );
+    }
+
+    /// Runs with every frame. Photos can have been removed, hidden or brought back
+    /// since the last one, and other commands can have selected something else.
     pub fn follow_comparison(&mut self) {
+        let Some(comparing) = &self.comparing else {
+            return;
+        };
+        let now: Vec<_> = self.candidates(&comparing.before).collect();
         let Some(comparing) = &mut self.comparing else {
             return;
         };
-        let scene = self.workspace.scene();
-        if !comparing.state.retain(|id| scene.is_shown(id)) {
+        if !comparing.state.follow(&now) {
             self.leave_comparison();
             return;
         }
@@ -243,6 +295,11 @@ impl WorkspaceView {
             let place = comparing.state.place(side, self.pane(side)?);
             let part = place.width * scale / f64::from(width) * 100.0;
             text.push_str(&format!(" · {part:.0}% of {width} × {height}"));
+            let largest = TIERS[TIERS.len() - 1];
+            if width.max(height) > largest && place.width.max(place.height) * scale > largest.into()
+            {
+                text.push_str(&format!(", enlarged from {largest} pixels"));
+            }
         }
         if pictures::is_raw(locator.as_path()) {
             text.push_str(" · embedded preview");
@@ -448,9 +505,13 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             let Some((side, from)) = comparing.dragged else {
                 return;
             };
-            // The button may have come up without telling the window.
+            if event.pressed_button.is_none() {
+                // It came up without telling the window.
+                comparing.dragged = None;
+                return;
+            }
             let at = locate(event.position);
-            comparing.dragged = event.pressed_button.map(|_| (side, at));
+            comparing.dragged = Some((side, at));
             let by = Point {
                 x: at.x - from.x,
                 y: at.y - from.y,
@@ -645,6 +706,113 @@ mod tests {
         assert!((left(cx) - from - 25.0).abs() < 0.01, "the button is up");
         let active = view.read_with(cx, |v, _| v.comparing.as_ref().unwrap().state.active());
         assert_eq!(active, 1, "the side that was pressed");
+    }
+
+    #[gpui::test]
+    fn what_a_flag_hides_comes_back_and_the_canvas_stays(cx: &mut TestAppContext) {
+        let fixture = photos(4);
+        let (view, cx) = opened(&fixture, cx);
+        cx.simulate_keystrokes("secondary-a f shift-f secondary-a");
+        view.update(cx, |view, cx| {
+            view.canvas.zoom_by(view.workspace.scene_mut(), 6.0);
+            let by = Point { x: 900.0, y: 700.0 };
+            view.canvas.pan(view.workspace.scene_mut(), by);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let looks_at = |cx: &mut VisualTestContext| {
+            let ((center, zoom), selected) = view.read_with(cx, |view, _| {
+                (view.canvas.looks_at(), view.canvas.selection().clone())
+            });
+            let places = [center.x, center.y, zoom].map(|it| (it * 1e6).round());
+            (places, selected)
+        };
+        let count = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                view.comparing
+                    .as_ref()
+                    .map(|it| it.state.candidates().len())
+            })
+        };
+        let before = looks_at(cx);
+        // The video is flagged as well, but no candidate.
+        cx.simulate_keystrokes("c");
+        assert_eq!(count(cx), Some(4));
+        cx.simulate_keystrokes("f");
+        assert_eq!(count(cx), Some(3));
+        cx.simulate_keystrokes("secondary-z");
+        assert_eq!(count(cx), Some(4));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(looks_at(cx), before);
+    }
+
+    #[gpui::test]
+    fn nothing_is_undone_behind_the_comparison(cx: &mut TestAppContext) {
+        let fixture = photos(3);
+        let (view, cx) = opened(&fixture, cx);
+        let bounds = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let objects = view.workspace.scene().objects().iter();
+                objects.map(|object| object.bounds).collect::<Vec<_>>()
+            })
+        };
+        let first = bounds(cx);
+        cx.simulate_keystrokes("secondary-a secondary-l");
+        let sheet = bounds(cx);
+        assert_ne!(first, sheet);
+        cx.simulate_keystrokes("c secondary-z f secondary-z secondary-z secondary-z");
+        assert_eq!(bounds(cx), sheet);
+        let flagged =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.workspace.flagged());
+        assert_eq!(flagged(cx), 0);
+        cx.simulate_keystrokes("secondary-shift-z secondary-shift-z");
+        assert_eq!((flagged(cx), bounds(cx)), (1, sheet.clone()));
+        cx.simulate_keystrokes("escape secondary-z secondary-z");
+        assert_eq!(bounds(cx), first);
+        // There is a step to redo, but not one that can be seen.
+        cx.simulate_keystrokes("c secondary-shift-z c");
+        assert_eq!(bounds(cx), first);
+        cx.simulate_keystrokes("secondary-shift-z");
+        assert_eq!(bounds(cx), sheet);
+    }
+
+    #[gpui::test]
+    fn missing_files_are_left_alone_and_a_lost_drag_moves_nothing(cx: &mut TestAppContext) {
+        let fixture = photos(3);
+        let (view, cx) = opened(&fixture, cx);
+        cx.simulate_keystrokes("secondary-a c secondary-= secondary-= secondary-=");
+        let x = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.places()[0].1.origin.x);
+        let size = cx.update(|window, _| window.viewport_size());
+        let (at, none) = (
+            point(size.width * 0.25, size.height / 2.0),
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, none);
+        let from = x(cx);
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_mouse_move(at + point(px(100.0), px(0.0)), None, none);
+        assert_eq!(x(cx), from);
+
+        cx.simulate_keystrokes("escape");
+        for index in 0..3 {
+            fs::remove_file(fixture.0.join(format!("{index}.png"))).unwrap();
+        }
+        cx.simulate_keystrokes("secondary-r");
+        finish(&view, cx);
+        settle(&view, cx);
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        settle(&view, cx);
+        let before = probes(cx);
+        cx.simulate_keystrokes("c");
+        settle(&view, cx);
+        assert!(shown(&view, cx).is_some());
+        assert_eq!(probes(cx), before);
     }
 
     #[gpui::test]

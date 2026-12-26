@@ -5,6 +5,8 @@
 //! linked, what changes one of them also changes the other, so that the same part
 //! of two similar pictures stays in view.
 
+use std::collections::HashSet;
+
 use crate::{
     geometry::{Point, Rect, Size},
     scene::ObjectId,
@@ -167,26 +169,31 @@ impl Comparison {
         true
     }
 
-    /// Leaves out candidates that are gone. Returns false if too few remain.
-    pub fn retain(&mut self, mut is_there: impl FnMut(ObjectId) -> bool) -> bool {
-        let there: Vec<bool> = self.candidates.iter().map(|&id| is_there(id)).collect();
-        if there.iter().all(|&there| there) {
+    /// Takes over the candidates that there are now. What is shown stays if it is
+    /// among them, and those that follow take the place of what is gone. Returns
+    /// false if too few remain.
+    pub fn follow(&mut self, now: &[ObjectId]) -> bool {
+        if self.candidates == now {
             return true;
         }
-        let count = there.iter().filter(|&&there| there).count();
+        let count = now.len();
         if count < 2 {
             return false;
         }
-        let shown = self.shown;
-        let position = |index: usize| there[..index].iter().filter(|&&there| there).count();
-        // What was shown stays, and gaps are filled by those that follow.
-        self.shown = shown.map(|index| position(index) % count);
-        if self.shown[0] == self.shown[1] {
-            let moved = usize::from(there[shown[0]]);
-            self.shown[moved] = (self.shown[moved] + 1) % count;
-        }
-        let mut there = there.into_iter();
-        self.candidates.retain(|_| there.next().unwrap_or(false));
+        let there: HashSet<_> = now.iter().copied().collect();
+        let place = |index: usize| {
+            let kept = now.iter().position(|&id| id == self.candidates[index]);
+            let before = self.candidates[..index].iter();
+            let next = before.filter(|id| there.contains(id)).count() % count;
+            (kept.unwrap_or(next), kept.is_some())
+        };
+        let [(left, left_kept), (right, _)] = self.shown.map(place);
+        self.shown = match (left == right, left_kept) {
+            (false, _) => [left, right],
+            (true, true) => [left, (right + 1) % count],
+            (true, false) => [(left + 1) % count, right],
+        };
+        self.candidates = now.to_vec();
         true
     }
 
@@ -196,9 +203,18 @@ impl Comparison {
     }
 
     fn look(&mut self, side: usize, pane: Pane, look: Look) {
-        self.looks[side] = pane.limit(look);
+        let (before, now) = (pane.limit(self.looks[side]), pane.limit(look));
+        self.looks[side] = now;
         if self.linked {
-            self.looks[1 - side] = self.looks[side];
+            // The other one moves as far. In a picture of another shape, the middle
+            // can be somewhere else, because the edges are.
+            let other = &mut self.looks[1 - side];
+            other.zoom = now.zoom;
+            let moved = |at: f64, from: f64, to: f64| (at + to - from).clamp(0.0, 1.0);
+            other.center = Point {
+                x: moved(other.center.x, before.center.x, now.center.x),
+                y: moved(other.center.y, before.center.y, now.center.y),
+            };
         }
     }
 
@@ -242,6 +258,9 @@ impl Comparison {
     /// Shows whole pictures again.
     pub fn fit(&mut self, side: usize, pane: Pane) {
         self.look(side, pane, WHOLE);
+        if self.linked {
+            self.looks = [WHOLE; 2];
+        }
     }
 
     /// Shows each pixel of the picture as one on screen. `scale` is the number of
@@ -338,6 +357,19 @@ mod tests {
     }
 
     #[test]
+    fn linked_pictures_of_other_shapes_never_jump() {
+        let mut compared = Comparison::new(ids(2)).unwrap();
+        let panes = panes((2000, 3000), (3000, 2000));
+        let top = Point { x: 250.0, y: 1.0 };
+        compared.zoom_at(0, panes[0], top, 2.0);
+        let before = compared.place(0, panes[0]);
+        compared.pan(1, panes[1], Point { x: 0.0, y: -1.0 });
+        let after = compared.place(0, panes[0]);
+        let moved = (after.origin.y - before.origin.y).abs();
+        assert!(moved < 3.0, "{moved}");
+    }
+
+    #[test]
     fn a_picture_never_leaves_its_side_and_never_gets_smaller_than_it() {
         let mut compared = Comparison::new(ids(2)).unwrap();
         let [pane, _] = panes((3000, 2000), (3000, 2000));
@@ -409,7 +441,8 @@ mod tests {
                     };
                     let before = compared.shown();
                     let remain = all.iter().filter(|&&id| is_there(id)).count();
-                    assert_eq!(compared.retain(is_there), remain > 1);
+                    let now: Vec<_> = all.iter().copied().filter(|&id| is_there(id)).collect();
+                    assert_eq!(compared.follow(&now), remain > 1);
                     if remain < 2 {
                         continue;
                     }
@@ -421,6 +454,8 @@ mod tests {
                             assert_eq!(now[side], before[side], "{left} {right} {gone:b}");
                         }
                     }
+                    assert!(compared.follow(&all), "they are back");
+                    assert_eq!(compared.shown(), now);
                 }
             }
         }
