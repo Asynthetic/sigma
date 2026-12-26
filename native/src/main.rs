@@ -17,6 +17,8 @@ mod files;
 mod find;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod inspect;
+#[cfg(all(test, target_os = "macos", feature = "workloads"))]
+mod journey;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod launch;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
