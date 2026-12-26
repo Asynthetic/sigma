@@ -82,6 +82,8 @@ pub struct Workspace {
     ingestion: Ingestion,
     /// See [`Self::exchanged`].
     exchanged: usize,
+    /// The same, except that the number of the file has not changed.
+    rewritten: usize,
     id: DocumentId,
     next_key: u64,
     next_slot: usize,
@@ -105,6 +107,7 @@ impl Default for Workspace {
             generation: None,
             ingestion: Ingestion::None,
             exchanged: 0,
+            rewritten: 0,
             id: DocumentId::random(),
             next_key: 1,
             next_slot: 0,
@@ -137,6 +140,7 @@ impl Workspace {
         self.generation = Some(generation);
         self.ingestion = Ingestion::Running(Progress::default());
         self.exchanged = 0;
+        self.rewritten = 0;
     }
 
     /// Empties the workspace. IDs stay invalid, and every batch is ignored.
@@ -345,12 +349,15 @@ impl Workspace {
                 record.presence = Presence::Found;
                 let before = record.revision;
                 record.revision = revision.or(before);
-                let is_other = |(old, new): (Revision, Revision)| {
-                    old.file != new.file
-                        && old.size != new.size
-                        && old.modified_ns != new.modified_ns
-                };
-                self.exchanged += usize::from(before.zip(revision).is_some_and(is_other));
+                if let Some((old, new)) = before.zip(revision)
+                    && old.size != new.size
+                    && old.modified_ns != new.modified_ns
+                {
+                    match old.file == new.file {
+                        true => self.rewritten += 1,
+                        false => self.exchanged += 1,
+                    }
+                }
             }
             Finding::Absent(id, _, absence) => {
                 self.record_mut(id).presence = Presence::Absent(absence);
@@ -435,8 +442,15 @@ impl Workspace {
     /// the ones that were saved but the name. An editor may have written them again,
     /// or another disk may be connected in the place of the first one. Nothing
     /// tells these apart for certain, so the user has to know.
+    ///
+    /// Disks that were filled in the same order number their files alike. A file
+    /// with its old number was probably edited, unless most of them changed.
     pub fn exchanged(&self) -> usize {
-        self.exchanged
+        let all = self.exchanged + self.rewritten;
+        match self.rewritten > 1 && 2 * all > self.records.len() {
+            true => all,
+            false => self.exchanged,
+        }
     }
 
     pub fn root(&self) -> Option<&Root> {

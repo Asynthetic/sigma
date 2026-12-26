@@ -3,6 +3,7 @@
 
 use std::{
     fs::{self, File},
+    os::unix::fs::DirEntryExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
@@ -232,5 +233,24 @@ fn another_disk_in_the_same_place_does_not_go_unnoticed() {
 
     fs::rename(folder.at("disk"), folder.at("unplugged")).unwrap();
     photos(&media, |index| varied(index) + 1, 5);
+    assert_eq!(exchanged(&path), COUNT as usize);
+}
+
+#[test]
+fn another_disk_that_numbers_its_files_alike_does_not_go_unnoticed() {
+    let folder = Folder::new();
+    let (media, path) = (folder.at("disk/DCIM"), folder.at("a.vmanager"));
+    photos(&media, varied, 0);
+    workspace(&path, &media);
+    // Writing into the same files keeps their numbers. Cards that were filled in
+    // the same order have the same numbers too.
+    let numbers = || -> Vec<_> {
+        let mut entries: Vec<_> = fs::read_dir(&media).unwrap().flatten().collect();
+        entries.sort_by_key(|entry| entry.path());
+        entries.iter().map(|entry| entry.ino()).collect()
+    };
+    let before = numbers();
+    photos(&media, |index| varied(index) + 1, 5);
+    assert_eq!(numbers(), before);
     assert_eq!(exchanged(&path), COUNT as usize);
 }
