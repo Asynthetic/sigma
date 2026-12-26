@@ -786,6 +786,17 @@ impl WorkspaceView {
                         false => self.name.clone(),
                     }),
             )
+            // After a start from the Finder nobody has been asked, and copies expire.
+            .when(self.can_recover(), |bar| {
+                bar.child(
+                    button("recover", "Recover Unsaved Work…".into())
+                        .debug_selector(|| "RECOVER".into())
+                        .text_color(theme.accent)
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.offer_recovery(window, cx)),
+                        ),
+                )
+            })
             .when(self.is_edited(), |bar| {
                 bar.child(
                     button("save", "Save".into())

@@ -60,12 +60,14 @@ fi
 
 # The result must not depend on the settings of a shell or on where the sources are.
 # Without the new names, the executable would contain the name of the user.
-unset RUSTFLAGS MACOSX_DEPLOYMENT_TARGET
+unset RUSTFLAGS MACOSX_DEPLOYMENT_TARGET CARGO_BUILD_TARGET
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 separator=$'\x1f'
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$cargo_home=/cargo"
 CARGO_ENCODED_RUSTFLAGS+="$separator--remap-path-prefix=$repository=/visual-manager"
 export CARGO_ENCODED_RUSTFLAGS
+# A setting that makes Cargo build elsewhere must not leave an old one to be signed.
+rm -f "$target/release/$executable"
 cargo "+$toolchain" build --release --locked \
   --manifest-path "$native/Cargo.toml" --target-dir "$target"
 

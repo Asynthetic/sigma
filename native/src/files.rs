@@ -1838,6 +1838,29 @@ mod tests {
         );
     }
 
+    /// Whoever only starts the app from the Finder is never asked.
+    #[gpui::test]
+    fn work_that_was_not_offered_is_a_click_away(cx: &mut TestAppContext) {
+        let (media, elsewhere) = (Fixture::new(3), Fixture::new(0));
+        let folder = elsewhere.0.join("Recovery");
+        let mut earlier = Recovery::open(folder.clone()).unwrap();
+        earlier.write(Document::new(), None).unwrap();
+        drop(earlier);
+        let (view, cx) = open(media.0.clone(), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.recover_from(folder.clone(), true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !cx.has_pending_prompt(),
+            "it was started for something else"
+        );
+        let button = cx.debug_bounds("RECOVER").expect("a button");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        answer("Delete", cx);
+        assert!(cx.debug_bounds("RECOVER").is_none());
+    }
+
     /// The disk is full once; the work must be copied as soon as it is possible.
     #[gpui::test]
     fn a_failed_copy_is_tried_again(cx: &mut TestAppContext) {

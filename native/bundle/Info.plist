@@ -97,14 +97,14 @@
 		</dict>
 	</array>
 	<key>NSDesktopFolderUsageDescription</key>
-	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<string>Visual Manager shows the photos and videos in the folders and workspaces you open, and saves workspaces where you choose.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
-	<string>Visual Manager shows the photos and videos in the folder you opened, and saves your workspaces.</string>
+	<string>Visual Manager shows the photos and videos in the folders and workspaces you open, and saves workspaces where you choose.</string>
 	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<string>Visual Manager shows the photos and videos in the folders and workspaces you open, and saves workspaces where you choose.</string>
 	<key>NSNetworkVolumesUsageDescription</key>
-	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<string>Visual Manager shows the photos and videos in the folders and workspaces you open, and saves workspaces where you choose.</string>
 	<key>NSRemovableVolumesUsageDescription</key>
-	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<string>Visual Manager shows the photos and videos in the folders and workspaces you open, and saves workspaces where you choose.</string>
 </dict>
 </plist>
