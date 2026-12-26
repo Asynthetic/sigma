@@ -36,17 +36,23 @@ if ! grep -q '"Developer ID Application: ' <<<"$(security find-identity -v -p co
   check "distribution without a Developer ID is refused" refuses "$bundle" --developer-id
 fi
 
-"$bundle" "$@" >/dev/null 2>&1
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+build() {
+  "$bundle" "$@" >"$log" 2>&1 || { cat "$log"; echo "FAIL  the app cannot be built"; exit 1; }
+}
+build "$@"
 first="$(state)"
 cargo "+$toolchain" clean --quiet --release --locked --manifest-path "$native/Cargo.toml" \
   --target-dir "$native/target" -p visual-manager-native -p visual-manager-core \
   -p visual-manager-media -p visual-manager-video -p visual-manager-matroska
 check "the second build starts over" refuses test -e "$native/target/release/visual-manager-native"
-"$bundle" "$@" >/dev/null 2>&1
+build "$@"
 check "a second build is identical" is "$first" "$(state)"
 
 check "Info.plist is a property list" plutil -lint "$plist"
 check "identifier" is "$(value CFBundleIdentifier)" com.asynthetic.visual-manager.native
+check "the Tauri app has an identifier" grep -q '"identifier"' "$native/../src-tauri/tauri.conf.json"
 check "differs from the identifier of the Tauri app" \
   refuses grep -q "\"$(value CFBundleIdentifier)\"" "$native/../src-tauri/tauri.conf.json"
 check "names its executable" is "$(value CFBundleExecutable)" "$(basename "$program")"
@@ -54,12 +60,21 @@ check "version of the package" \
   grep -qx "version = \"$(value CFBundleShortVersionString)\"" "$native/Cargo.toml"
 check "build number" test "$(value CFBundleVersion)" -gt 0
 check "commit" is "$(value VMGitCommit)" "$(git -C "$native" rev-parse HEAD)"
-check "only the workspace type is owned" is \
-  "$(value CFBundleDocumentTypes.0.LSItemContentTypes.0) $(value CFBundleDocumentTypes.0.LSHandlerRank) $(value CFBundleDocumentTypes)" \
-  "com.asynthetic.visual-manager.workspace Owner 2"
-check "folders are only an alternative" is \
-  "$(value CFBundleDocumentTypes.1.LSItemContentTypes.0) $(value CFBundleDocumentTypes.1.LSHandlerRank)" \
-  "public.folder Alternate"
+# Every type of every entry, so that the app never offers itself for more.
+types() { # <key> <property>...
+  plutil -extract "$1" json -o - "$plist" | python3 -c '
+import json, sys
+for entry in json.load(sys.stdin):
+    for key in sys.argv[1:]:
+        print(json.dumps(entry.get(key)), end=" ")' "${@:2}"
+}
+check "only the workspace type is owned, and folders are an alternative" is \
+  "$(types CFBundleDocumentTypes LSItemContentTypes LSHandlerRank CFBundleTypeExtensions)" \
+  '["com.asynthetic.visual-manager.workspace"] "Owner" null ["public.folder"] "Alternate" null '
+check "only the workspace type is declared" is \
+  "$(types UTExportedTypeDeclarations UTTypeIdentifier UTTypeTagSpecification)" \
+  '"com.asynthetic.visual-manager.workspace" {"public.filename-extension": ["vmanager"]} '
+check "no type of another app is declared" refuses plutil -extract UTImportedTypeDeclarations json -o - "$plist"
 check "executable" test -x "$program"
 check "arm64 only" is "$(lipo -archs "$program")" arm64
 oldest="$(vtool -show-build "$program" | awk '$1 == "minos" {print $2}')"

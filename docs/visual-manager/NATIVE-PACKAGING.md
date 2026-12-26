@@ -107,7 +107,7 @@ macOS does not pass a document as an argument. It sends URLs, before there is a 
 
 | Situation | What happens |
 | --- | --- |
-| A workspace or folder starts the app | It opens. Earlier unsaved work is not offered then, but stays under **File → Recover Unsaved Work…** |
+| A workspace or folder starts the app | It opens. Nothing is asked then, but **Recover Unsaved Work…** appears in the toolbar and in the File menu if there is any |
 | The app is running | The same window shows it, also if it was minimized. Unsaved work is asked about first. |
 | Several files at once | The first opens. A message names the others. |
 | Another request during a question or a save | The last one waits until that is over. If the answer was **Cancel**, the question returns for it. |
