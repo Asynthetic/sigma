@@ -265,6 +265,16 @@ impl WorkspaceView {
         self.files.saving.is_some()
     }
 
+    /// A panel or question is on screen.
+    pub fn is_asking(&self) -> bool {
+        self.files.asking.is_some()
+    }
+
+    /// Something is being read that will replace the workspace.
+    pub fn is_opening(&self) -> bool {
+        self.files.opening.is_some()
+    }
+
     /// Takes note that another workspace is in the window now.
     pub fn arrived(&mut self, file: Option<Origin>) {
         self.files.workspace += 1;
@@ -499,7 +509,7 @@ impl WorkspaceView {
         }));
     }
 
-    fn explain(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn explain(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.ask(what, why, &["OK"], window, cx, |_, _, _, _| {});
     }
 

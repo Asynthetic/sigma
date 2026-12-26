@@ -16,6 +16,7 @@ use visual_manager_core::cache::Usage;
 
 use crate::{
     find::CONTEXT,
+    launch::{self, Requests},
     loader,
     platform::{self, shortcut},
     view::WorkspaceView,
@@ -104,6 +105,11 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Before the app runs, because a document that starts it arrives first.
+    let requests = Requests::default();
+    let inbox = requests.clone();
+    application.on_open_urls(move |urls| inbox.receive(&urls));
+    application.on_reopen(launch::reopen);
     let opened = Rc::new(Cell::new(false));
     let window_opened = opened.clone();
     application.run(move |cx| {
@@ -153,6 +159,7 @@ pub fn run() -> ExitCode {
             ]),
         ]);
 
+        let documents = requests.clone();
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
         let result = cx.open_window(
             WindowOptions {
@@ -166,7 +173,7 @@ pub fn run() -> ExitCode {
             move |window, cx| {
                 #[cfg(feature = "workloads")]
                 let (path, objects) = crate::workload::arguments(path);
-                let quietly = path.is_some();
+                let quietly = path.is_some() || documents.is_waiting();
                 let view = cx.new(|cx| WorkspaceView::new(path, window, cx));
                 if let Some(folder) = recovery_folder() {
                     view.update(cx, |view, cx| {
@@ -179,7 +186,10 @@ pub fn run() -> ExitCode {
             },
         );
         cx.spawn(async move |cx| match result.await {
-            Ok(_) => window_opened.set(true),
+            Ok(window) => {
+                window_opened.set(true);
+                cx.update(|cx| requests.connect(window, cx));
+            }
             Err(error) => {
                 eprintln!("Could not open the Visual Manager window: {error:#}");
                 cx.update(|cx| cx.quit());

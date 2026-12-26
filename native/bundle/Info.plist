@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template. bundle-macos.sh fills in what is "0" or "unknown" here and removes the
+  comments. See docs/visual-manager/NATIVE-PACKAGING.md for the reasons.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Visual Manager Native</string>
+	<key>CFBundleExecutable</key>
+	<string>visual-manager-native</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<!-- Also names the folders in Caches and Application Support. Never change it. -->
+	<key>CFBundleIdentifier</key>
+	<string>com.asynthetic.visual-manager.native</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Visual Manager Native</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>0</string>
+	<key>VMGitCommit</key>
+	<string>unknown</string>
+	<key>VMGitModified</key>
+	<true/>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.photography</string>
+	<!-- The oldest version that CI tests on. The executable itself would start on 11. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- Follows the dark appearance. -->
+	<key>NSRequiresAquaSystemAppearance</key>
+	<false/>
+	<!-- Not declared: NSSupportsSuddenTermination and NSSupportsAutomaticTermination.
+	     Either would let macOS end the app before it has copied unsaved work. -->
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.asynthetic.visual-manager.workspace</string>
+			<key>UTTypeDescription</key>
+			<string>Visual Manager Workspace</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>vmanager</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Visual Manager Workspace</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<!-- Our own type, so nothing is taken from another app. -->
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.asynthetic.visual-manager.workspace</string>
+			</array>
+		</dict>
+		<dict>
+			<!-- Lets the icon in the Dock accept a folder. The Finder still opens folders. -->
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Visual Manager shows the photos and videos in the folder you opened, and saves your workspaces.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Visual Manager shows the photos and videos in the folder you opened.</string>
+</dict>
+</plist>
