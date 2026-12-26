@@ -41,20 +41,20 @@ done
 [[ "$(uname -sm)" == "Darwin arm64" ]] || fail "needs a Mac with Apple silicon"
 
 # Before the build, so that a missing identity is reported at once.
-identities() { security find-identity -v -p codesigning; }
+identities="$(security find-identity -v -p codesigning)"
 if $distribution; then
   kind="Developer ID Application"
   # The hash of each identity, because names need not be unique.
-  hashes="$(identities | awk -v kind="\"$kind: " 'index($0, kind) {print $2}')"
+  hashes="$(awk -v kind="\"$kind: " 'index($0, kind) {print $2}' <<<"$identities")"
   [[ -n "$hashes" ]] ||
     fail "there is no valid \"$kind\" identity in the keychain. The app cannot be distributed without one. See NATIVE-PACKAGING.md."
   if [[ "$identity" == "-" ]]; then
     [[ "$(wc -l <<<"$hashes")" -eq 1 ]] || fail "there are several \"$kind\" identities. Name one with --sign."
     identity="$hashes"
-  elif ! identities | grep -F -- "$identity" | grep -qF "\"$kind: "; then
+  elif ! grep -qF "\"$kind: " <<<"$(grep -F -- "$identity" <<<"$identities")"; then
     fail "the identity given with --sign is no valid \"$kind\" identity"
   fi
-elif [[ "$identity" != "-" ]] && ! identities | grep -qF -- "$identity"; then
+elif [[ "$identity" != "-" ]] && ! grep -qF -- "$identity" <<<"$identities"; then
   fail "the identity given with --sign is not in the keychain, or not valid for signing"
 fi
 

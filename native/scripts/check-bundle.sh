@@ -32,7 +32,7 @@ state() {
 check "template is a property list" plutil -lint "$native/bundle/Info.plist"
 check "unknown options are refused" refuses "$bundle" --unknown
 check "an identity that does not exist is refused" refuses "$bundle" --sign "No Such Identity"
-if ! security find-identity -v -p codesigning | grep -q '"Developer ID Application: '; then
+if ! grep -q '"Developer ID Application: ' <<<"$(security find-identity -v -p codesigning)"; then
   check "distribution without a Developer ID is refused" refuses "$bundle" --developer-id
 fi
 
