@@ -106,7 +106,7 @@ pub fn run() -> ExitCode {
         }
     };
     // Before the app runs, because a document that starts it arrives first.
-    let requests = Requests::new(path.is_some());
+    let requests = Requests::default();
     let inbox = requests.clone();
     application.on_open_urls(move |urls| inbox.receive(&urls));
     application.on_reopen(launch::reopen);

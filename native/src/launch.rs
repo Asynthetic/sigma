@@ -31,9 +31,6 @@ pub struct Requests(Rc<RefCell<State>>);
 
 #[derive(Default)]
 struct State {
-    /// AppKit takes an argument of the process for a document and sends it back as
-    /// a URL. Until the window is there, URLs are ignored if there was one.
-    echoes: bool,
     /// The last request, until it is passed on.
     request: Option<Request>,
     window: Option<(AsyncApp, WindowHandle<WorkspaceView>)>,
@@ -46,22 +43,12 @@ struct Request {
 }
 
 impl Requests {
-    /// `argument` says whether the process was started with a path.
-    pub fn new(argument: bool) -> Self {
-        let requests = Self::default();
-        requests.0.borrow_mut().echoes = argument;
-        requests
-    }
-
     /// Takes note of URLs. Does not touch the app, which may be busy.
     pub fn receive(&self, urls: &[String]) {
         let mut paths = urls.iter().filter_map(|url| path_of(url));
         let Some(path) = paths.next() else { return };
         let others = paths.collect();
         let mut state = self.0.borrow_mut();
-        if state.echoes && state.window.is_none() {
-            return;
-        }
         state.request = Some(Request { path, others });
         if let Some((app, _)) = &state.window {
             let requests = self.clone();
@@ -307,24 +294,12 @@ mod tests {
     fn a_document_that_starts_the_app_waits_for_the_window(cx: &mut TestAppContext) {
         let folder = Fixture::new(0);
         let file = workspace(&folder, "Zürich 写真 100%.vmanager");
-        let requests = Requests::new(false);
+        let requests = Requests::default();
         requests.receive(&urls(&[&file]));
         assert!(requests.is_waiting());
         let (view, cx) = window(&requests, None, cx);
         assert_eq!(name(&view, cx), "Zürich 写真 100%");
         assert!(!requests.is_waiting() && !cx.has_pending_prompt());
-    }
-
-    #[gpui::test]
-    fn an_argument_is_not_opened_again_as_a_document(cx: &mut TestAppContext) {
-        let (folder, later) = (Fixture::new(2), Fixture::new(3));
-        let requests = Requests::new(true);
-        requests.receive(&urls(&[&folder.0]));
-        assert!(!requests.is_waiting());
-        let (view, cx) = window(&requests, Some(&folder), cx);
-        receive(&requests, &[&later.0], cx);
-        finish(&view, cx);
-        assert_eq!(tiles(&view, cx), 3, "a real request counts");
     }
 
     #[gpui::test]
