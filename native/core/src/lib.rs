@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod canvas;
+pub mod compare;
 pub mod density;
 pub mod details;
 pub mod discovery;

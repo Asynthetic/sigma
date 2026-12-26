@@ -260,6 +260,9 @@ impl WorkspaceView {
     /// place that decides it. Whatever hides an object without removing it, such as
     /// a filter, has to answer `None` here, and playback stops with the next frame.
     fn subject(&self) -> Option<Subject> {
+        if self.comparing.is_some() {
+            return None;
+        }
         let &[object] = self.canvas.selection().ids() else {
             return None;
         };

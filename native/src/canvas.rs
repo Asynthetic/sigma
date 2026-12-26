@@ -217,7 +217,7 @@ fn flag_area(view: &WorkspaceView, drawn: &Drawn) -> Option<Rect> {
 }
 
 /// The dark edge keeps it visible on a picture of the same color.
-fn paint_flag(area: Bounds<Pixels>, theme: &Theme) -> gpui::PaintQuad {
+pub fn paint_flag(area: Bounds<Pixels>, theme: &Theme) -> gpui::PaintQuad {
     let mut quad = fill(area, theme.flag);
     quad.corner_radii = (area.size.width / 2.0).into();
     quad.border_widths = px(1.0).into();
@@ -520,16 +520,12 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             return;
         }
         target.update(cx, |view, cx| {
-            let delta = event.delta.pixel_delta(WHEEL_LINE);
-            let (x, y) = (f64::from(delta.x.as_f32()), f64::from(delta.y.as_f32()));
-            let wheel = matches!(event.delta, ScrollDelta::Lines(_)) && y != 0.0;
             let scene = view.workspace.scene_mut();
-            if wheel || event.modifiers.platform || event.modifiers.control {
-                let factor = (y / 200.0).clamp(-1.0, 1.0).exp();
-                view.canvas
-                    .zoom_at(scene, to_canvas(event.position), factor);
-            } else {
-                view.canvas.pan(scene, Point { x, y });
+            match wheel_zoom(event) {
+                Ok(factor) => view
+                    .canvas
+                    .zoom_at(scene, to_canvas(event.position), factor),
+                Err(by) => view.canvas.pan(scene, by),
             }
             cx.notify();
         });
@@ -550,6 +546,17 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
     });
 }
 
+/// The factor that a scroll zooms by, or else the distance that it pans.
+pub fn wheel_zoom(event: &ScrollEvent) -> Result<f64, Point> {
+    let delta = event.delta.pixel_delta(WHEEL_LINE);
+    let (x, y) = (f64::from(delta.x.as_f32()), f64::from(delta.y.as_f32()));
+    let wheel = matches!(event.delta, ScrollDelta::Lines(_)) && y != 0.0;
+    match wheel || event.modifiers.platform || event.modifiers.control {
+        true => Ok((y / 200.0).clamp(-1.0, 1.0).exp()),
+        false => Err(Point { x, y }),
+    }
+}
+
 /// macOS reports the left button as the right one while Control is held, which
 /// can change between press and release.
 fn same(a: MouseButton, b: MouseButton) -> bool {
@@ -567,7 +574,7 @@ fn cursor(hint: Hint, space_held: bool) -> CursorStyle {
     }
 }
 
-fn to_pixels(rect: Rect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
+pub fn to_pixels(rect: Rect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
     Bounds {
         origin: origin + point(px(rect.origin.x as f32), px(rect.origin.y as f32)),
         size: size(px(rect.width as f32), px(rect.height as f32)),
