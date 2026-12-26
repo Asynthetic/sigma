@@ -1,6 +1,6 @@
 # Campaign III-A: choosing photos and playing videos on macOS
 
-Built and measured on 2026-12-25 on `qual/campaign-iii-macos`, which starts at `bd53a68` on `main`. An agent did all of it on a physical Mac. **No person has used the result yet.** Key presses and clicks were synthetic. The [operator's checklist](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) covers what only a person can judge.
+Built and measured on 2026-12-25 and 26 on `qual/campaign-iii-macos`, which starts at `bd53a68` on `main`. An agent did all of it on a physical Mac. **No person has used the result yet.** Key presses and clicks were synthetic. The [operator's checklist](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) covers what only a person can judge.
 
 The native app now opens from the Finder, flags, filters, arranges, turns, inspects and compares photos, and plays one selected video without sound. It never writes to a photo or video.
 
@@ -20,7 +20,7 @@ The native app now opens from the Finder, flags, filters, arranges, turns, inspe
 | Export (CUR-08) | #7 | No, deferred | – | – | – | – | – |
 
 - **Unit and integration tests** ran on this Mac. Those of the app use a real window model, real decoders and synthetic input, but draw nothing on a screen.
-- **Rendered by the GPU:** the frame, playback and start measurements below ran in real windows. Nobody compared their pixels with a reference in this campaign.
+- **Rendered by the GPU:** the frame, playback and start measurements below ran in real windows. An agent also looked at nine scenes with generated files that Metal drew off-screen: flags on photos and on a video, a turned photo, a turned video next to one that carries its own rotation, the panel, two comparisons, the filter and a contact sheet. All were as intended. Nobody looked at the real window, because access to the screen was not granted while the operator was away.
 - **Linux:** the core, the app and its media crate are compiled and tested by CI only. Playback is absent there, and the information panel knows JPEG and PNG.
 - **Production readiness** is not claimed. The app has no Developer ID, no notarization, and no operator's verdict.
 
@@ -92,13 +92,18 @@ VISUAL_MANAGER_JOURNEY=/photos:/videos cargo +1.100.1 test --release --locked \
 [Benchmarks](BENCHMARKS.md#campaign-iii-a) has the numbers. In short:
 
 - **Canvas.** No difference from before the campaign beyond the noise: 100,000 objects still take 1.7 to 2.9 ms per frame at p50 and stay below 5 ms at p99, at 120 Hz.
-- **Start.** ENDLAUNCH
+- **Start.** The window appears after 192 to 249 ms, as before, with 24 pictures or none.
 - **Curation.** Flagging, filtering and turning 100,000 objects takes 0.1 to 1.2 ms. A contact sheet of 100,000 copies takes 21 ms.
 - **No budget was raised.** The player has [its own](ARCHITECTURE.md#video-vm-05), which was planned.
 
 ### Playing for a long time
 
-ENDURANCE
+Ten real videos in turn for 30 minutes: 325 plays, each with a start, a pause and five jumps on the track.
+
+- **Nothing failed or piled up.** Never more than one player was open, none was left closing, and no frame of the window took longer than the display waits.
+- **Memory** stayed between 214 and 353 MiB. For each video it grew by 0.57 MiB per minute until minute 24 and then not at all. That is the measurement itself: GPUI keeps a log of up to 16 MiB while tracing is on, which only these sessions turn on. Two snapshots of the heap three minutes apart agree: one plain buffer more, and no kind of object that grew. One step of 45 MiB came with larger previews, 92 instead of 71 MiB.
+- **Smoothness was only measured for a short time.** The Mac was in use, and the window went behind another app after 40 seconds. GPUI draws 30 times per second then, so 60 fps videos lost every second frame, 8,722 in all. **In front, 1 of 2,101 frames was dropped**, over eleven plays in two runs, six of them at 60 fps.
+- **Four plays did not finish.** The window was covered completely. The app closes the player after ten seconds of that, as designed, and the measurement waited for it in vain. In one round, another video than the chosen one played, most likely because of a click in the window.
 
 ## Independent review
 
@@ -124,12 +129,22 @@ Known and not fixed:
 
 ### Deep zoom
 
-DEEPZOOM
+A preview has at most 4,096 pixels on its longer side. Measured with ImageIO on up to six larger photos of each kind, read only:
+
+| | JPEG, 33 megapixels | HEIC, 24 megapixels | Peak memory of the process |
+| --- | ---: | ---: | ---: |
+| Preview with 4,096 pixels, as now | 216 ms | 105 ms | 163 to 300 MiB |
+| Whole picture | 241 ms | 223 ms | 294 MiB |
+| One region of 1,024 × 1,024, p50 | 8 ms | 16 ms | 71 MiB |
+| The slowest region | 46 ms | 88 ms | |
+
+So regions are fast enough to load while someone looks, and cheap enough for the present budget. ImageIO needs no tile format of our own. A tile layer above the preview, for the selected or compared photo only, is the next step for #106. It gains nothing for the RAW files, whose embedded previews are smaller than the limit.
 
 ## Remaining work
 
 | Open | Needs |
 | --- | --- |
+| Smoothness of 60 fps over a long time, with the window in front | Half an hour in which nobody uses the Mac |
 | Finder, Dock, permission prompts, logout, feel, color | The operator: [packaging](NATIVE-PACKAGING.md#verified) and [use](NATIVE-SMOKE.md#choosing-photos-and-playing-videos) |
 | Distribution to others | A Developer ID, which the account holder creates |
 | Sharpness of RAW files | Decoding RAW data, or larger previews. No issue covers it. |

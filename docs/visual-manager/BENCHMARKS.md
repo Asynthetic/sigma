@@ -700,6 +700,33 @@ The command covers the first three rows. The last two came from a script that wa
 
 788 real files on two disks: at most 5 ms at p50 for each kind of file, and 56 ms for the slowest one.
 
-STARTMEM
+### Start
 
-ENDUR2
+Six starts of each, in milliseconds until the window is visible. The Mac was in use.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Empty, first | 538 | 222 |
+| Empty, then | 200 to 229 | 205 to 225 |
+| 24 pictures | 207 to 228 | 192 to 249, and once 1,563 |
+
+RSS after five seconds is 78 to 87 MiB before and 75 to 97 MiB after without files, and 85 to 166 MiB with 24 pictures in both. The executable grew from 13.4 to 13.9 MB.
+
+### Playback
+
+Ten real videos with 21 to 60 fps for 30 minutes, 325 plays. The window was in front only at the beginning.
+
+| | |
+| --- | ---: |
+| First frame, p50 | 19 ms |
+| Jump on the track, p50, p95, max | 25, 67, 100 ms |
+| Draw, p50, p99, max | 0.40, 0.85, 5.5 ms |
+| Frames dropped in front, with a second short run | 1 of 2,101 |
+| Memory | 214 to 353 MiB |
+
+[What these numbers say and do not say](CAMPAIGN-III-MACOS.md#playing-for-a-long-time) is in the record.
+
+```sh
+VISUAL_MANAGER_CACHE=off VISUAL_MANAGER_WATCH=/videos VISUAL_MANAGER_SECONDS=1800 \
+    native/target/release/visual-manager-native
+```
