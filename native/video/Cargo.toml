@@ -1,0 +1,24 @@
+[package]
+name = "visual-manager-video"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/Asynthetic/visual-manager"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-core-media", "AVAsset", "AVAssetTrack", "AVAssetTrackSegment", "AVMediaFormat", "AVSampleBufferGenerator", "AVSampleCursor"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFArray", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "CMTimeRange"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-media", "objc2-core-video", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "VTPixelRotationProperties", "VTPixelRotationSession", "VTPixelTransferProperties", "VTPixelTransferSession", "VTSession"] }
+visual-manager-matroska = { path = "../matroska" }
+visual-manager-media = { path = "../media" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["objc2-core-graphics", "AVAssetImageGenerator"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }

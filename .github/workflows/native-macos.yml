@@ -5,7 +5,7 @@ permissions:
 on:
   pull_request:
     # Native work is stacked: a pull request may target another feature branch.
-    branches: [main, 'feat/**']
+    branches: [main, 'feat/**', 'qual/**']
     paths: ['native/**', 'public/fixtures/mock-image.png', '.github/workflows/native-macos.yml']
   push:
     branches: [main]
@@ -25,6 +25,54 @@ jobs:
           rustup toolchain install 1.96.1 --profile minimal
           cargo +1.96.1 test --locked --manifest-path native/core/Cargo.toml
 
+      # Needs a disk of 4 MiB, which only a namespace of its own can have here.
+      - name: Test native core on a full disk
+        run: |
+          sudo mkdir /mnt/small
+          sudo mount -t tmpfs -o size=4m,mode=1777 none /mnt/small
+          TMPDIR=/mnt/small cargo +1.96.1 test --locked --manifest-path native/core/Cargo.toml --lib full_disk -- --ignored --test-threads=1
+
+  # Compiles and tests the application for Linux. The tests draw without a GPU, so
+  # nothing here says that a window appears: docs/native/NATIVE-SMOKE.md does.
+  native-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NATIVE_RUST: '1.100.1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        run: rustup toolchain install "$NATIVE_RUST" --profile minimal --component clippy,rustfmt
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends cmake nasm pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
+
+      - name: Check formatting
+        run: |
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/matroska/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/media-linux/Cargo.toml -- --check
+
+      - name: Run Clippy
+        run: |
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/matroska/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/media-linux/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets --features workloads -- -D warnings
+
+      - name: Test the Matroska reader, Linux media crate and GPUI target
+        run: |
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/matroska/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/media-linux/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/Cargo.toml
+
+      - name: Build locked release
+        run: cargo +"$NATIVE_RUST" build --locked --release --manifest-path native/Cargo.toml
+
   native-macos:
     runs-on: macos-15
     timeout-minutes: 30
@@ -42,19 +90,25 @@ jobs:
         run: |
           cargo +"$NATIVE_RUST" fmt --manifest-path native/core/Cargo.toml -- --check
           cargo +"$NATIVE_RUST" fmt --manifest-path native/media/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/video/Cargo.toml -- --check
+          cargo +"$NATIVE_RUST" fmt --manifest-path native/video/playback/Cargo.toml -- --check
           cargo +"$NATIVE_RUST" fmt --manifest-path native/Cargo.toml -- --check
 
       - name: Run Clippy
         run: |
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/core/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/media/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/video/Cargo.toml --all-targets -- -D warnings
+          cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/video/playback/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
           cargo +"$NATIVE_RUST" clippy --locked --manifest-path native/Cargo.toml --all-targets --features workloads -- -D warnings
 
-      - name: Test native core, media crate and GPUI target
+      - name: Test native core, media crates and GPUI target
         run: |
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/core/Cargo.toml
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/media/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/video/Cargo.toml
+          cargo +"$NATIVE_RUST" test --locked --manifest-path native/video/playback/Cargo.toml
           cargo +"$NATIVE_RUST" test --locked --manifest-path native/Cargo.toml
 
       - name: Typecheck macOS measurement harness

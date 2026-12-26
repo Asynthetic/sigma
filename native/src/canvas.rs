@@ -20,11 +20,7 @@ use visual_manager_core::{
     layout,
 };
 
-use crate::{
-    loader::{self, Image},
-    theme::Theme,
-    view::WorkspaceView,
-};
+use crate::{loader::Image, pictures, theme::Theme, view::WorkspaceView};
 
 /// Objects drawn individually in one frame. See the measurements in
 /// `docs/visual-manager/BENCHMARKS.md` before raising it.
@@ -38,6 +34,9 @@ const MIN_TEXT_WIDTH: f64 = 40.0;
 const MAX_LABELS: usize = 1_000;
 const CAPTION_GAP: f64 = 4.0;
 const HANDLE: f64 = 7.0;
+/// Pictures of videos below this width have no mark.
+const MIN_BADGE_WIDTH: f64 = 40.0;
+const BADGE_GAP: f64 = 4.0;
 /// Lines that one notch of a mouse wheel stands for.
 const WHEEL_LINE: Pixels = px(18.0);
 
@@ -46,6 +45,9 @@ const WHEEL_LINE: Pixels = px(18.0);
 pub struct FrameCost {
     pub visible: usize,
     pub drawn: usize,
+    /// How many of these had a preview.
+    #[cfg(feature = "workloads")]
+    pub pictures: usize,
     pub covered: usize,
     pub plan_micros: u128,
     pub paint_micros: u128,
@@ -87,6 +89,10 @@ pub fn canvas(cx: &Context<WorkspaceView>) -> impl IntoElement + use<> {
                 painted.update(cx, |view, cx| {
                     let pictures = pictures(view, &plan, window.scale_factor().into());
                     paint(view, &plan, &pictures, bounds, window, cx);
+                    #[cfg(feature = "workloads")]
+                    {
+                        view.cost.pictures = pictures.iter().flatten().count();
+                    }
                 });
             });
             if painted.read(cx).previews.postponed() {
@@ -141,7 +147,11 @@ fn paint(
     let (mut rest, mut images) = (plan.drawn.as_slice(), pictures);
     while let Some(first) = rest.first() {
         if let Some(image) = &images[0] {
-            let (area, corners) = (place(first.bounds), gpui::Corners::default());
+            let shown = contain(first.bounds, view.pixels(first.id));
+            if shown != first.bounds {
+                window.paint_quad(fill(place(first.bounds), theme.tile));
+            }
+            let (area, corners) = (place(shown), gpui::Corners::default());
             // The only failure is a full image atlas; the tile stays empty.
             if window
                 .paint_image(area, area, corners, image.clone(), 0, false)
@@ -165,6 +175,30 @@ fn paint(
 
     paint_text(view, plan, pictures, &theme, bounds, window, cx);
     paint_selection(view, plan, &theme, bounds, window);
+}
+
+/// Where a picture goes in bounds that need not have its proportions: a file can
+/// be replaced by another one after its object was arranged.
+fn contain(bounds: Rect, pixels: Option<(u32, u32)>) -> Rect {
+    let Some((width, height)) = pixels else {
+        return bounds;
+    };
+    let aspect = f64::from(width) / f64::from(height);
+    let (width, height) = (bounds.height * aspect, bounds.width / aspect);
+    let (width, height) = match width < bounds.width {
+        true => (width, bounds.height),
+        false => (bounds.width, height),
+    };
+    // Dragging a corner leaves differences too small to see.
+    if bounds.width - width < 1.0 && bounds.height - height < 1.0 {
+        return bounds;
+    }
+    Rect::new(
+        bounds.origin.x + (bounds.width - width) / 2.0,
+        bounds.origin.y + (bounds.height - height) / 2.0,
+        width,
+        height,
+    )
 }
 
 /// Captions below objects, and the file type on those without an image. Text is
@@ -199,8 +233,9 @@ fn paint_text(
             true => (hidden(label), hidden(caption)),
             false => (true, true),
         };
+        let above_badge = hidden(badge_area(drawn.bounds));
         above.push(drawn.bounds);
-        if label_hidden && caption_hidden {
+        if label_hidden && caption_hidden && above_badge {
             continue;
         }
         let Some(locator) = view.locator(drawn.id) else {
@@ -234,8 +269,8 @@ fn paint_text(
         {
             let middle = area.origin.y + (area.size.height - CAPTION_LINE) / 2.0;
             let mut kind = kind.to_string_lossy().to_uppercase();
-            if let Some(failure) = view.failure(drawn.id) {
-                kind = format!("{kind} · {}", loader::describe(failure));
+            if let Some(remark) = view.remark(drawn.id) {
+                kind = format!("{kind} · {remark}");
             }
             line(kind.into(), theme.muted, middle, window);
         }
@@ -249,7 +284,50 @@ fn paint_text(
             let name = locator.display_name().into_owned();
             line(name.into(), color, below, window);
         }
+        // A frame of a video looks like any photo.
+        if picture.is_some()
+            && drawn.bounds.width >= MIN_BADGE_WIDTH
+            && !above_badge
+            && pictures::is_video(locator.as_path())
+        {
+            paint_badge(area, &run("▶", gpui::white()), window, cx);
+        }
     }
+}
+
+/// The lower left corner of an object.
+fn badge_area(bounds: Rect) -> Rect {
+    let side = CAPTION_LINE_HEIGHT;
+    Rect::new(
+        bounds.origin.x + BADGE_GAP,
+        bounds.bottom() - side - BADGE_GAP,
+        side,
+        side,
+    )
+}
+
+fn paint_badge(object: Bounds<Pixels>, run: &TextRun, window: &mut Window, cx: &mut App) {
+    let side = CAPTION_LINE;
+    let gap = px(BADGE_GAP as f32);
+    let origin = point(object.origin.x + gap, object.bottom() - side - gap);
+    let mut back = fill(
+        Bounds::new(origin, size(side, side)),
+        gpui::black().opacity(0.6),
+    );
+    back.corner_radii = px(3.0).into();
+    window.paint_quad(back);
+    let text = window.text_system().clone();
+    let mark = text.shape_line("▶".into(), px(9.0), std::slice::from_ref(run), None);
+    let left = origin.x + (side - mark.width()) / 2.0;
+    // Glyphs that cannot be rasterized are skipped; nothing to recover.
+    let _ = mark.paint(
+        point(left, origin.y),
+        side,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// Screen areas of the file type in the middle of an object and of its caption.
@@ -333,6 +411,7 @@ fn listen(view: &Entity<WorkspaceView>, hitbox: &Hitbox, window: &mut Window) {
             };
             let at = to_canvas(event.position);
             view.canvas.press(view.workspace.scene(), at, press);
+            view.commit(); // Of a gesture that this press has ended.
             view.pressed = Some(event.button);
             view.point_at(at);
             cx.notify();
@@ -434,5 +513,21 @@ fn to_pixels(rect: Rect, origin: gpui::Point<Pixels>) -> Bounds<Pixels> {
     Bounds {
         origin: origin + point(px(rect.origin.x as f32), px(rect.origin.y as f32)),
         size: size(px(rect.width as f32), px(rect.height as f32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_its_proportions_in_any_bounds() {
+        let square = Rect::new(10., 20., 100., 100.);
+        assert_eq!(contain(square, None), square);
+        let shown = contain(square, Some((3000, 1500)));
+        assert_eq!(shown, Rect::new(10., 45., 100., 50.));
+        let shown = contain(square, Some((10, 40)));
+        assert_eq!(shown, Rect::new(47.5, 20., 25., 100.));
+        assert_eq!(contain(square, Some((1000, 1005))), square);
     }
 }

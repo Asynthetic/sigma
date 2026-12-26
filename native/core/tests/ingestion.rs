@@ -371,9 +371,12 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     let mut workspace = Workspace::default();
 
     let first_generation = discovery.start(first.0.clone(), LIMITS).unwrap();
-    workspace.begin(first_generation);
-    let added = workspace.apply(next(&mut discovery).unwrap()).unwrap();
-    let id = workspace.object_of(added[7]).unwrap();
+    workspace.begin(first_generation, first.0.clone());
+    let added = workspace
+        .apply(next(&mut discovery).unwrap())
+        .unwrap()
+        .added;
+    let id = workspace.objects_of(added[7]).next().unwrap();
     assert_eq!(workspace.scene().get(id).unwrap().bounds, layout::slot(7));
     let moved = layout::slot(BATCH_SIZE * 9);
     workspace.scene_mut().set_bounds(id, moved);
@@ -382,14 +385,16 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         generation: held.generation,
         observations: held.observations.clone(),
         progress: held.progress.clone(),
+        findings: Vec::new(),
+        volumes: Vec::new(),
         flushed_at: Instant::now(),
         end: None,
     };
-    let more = workspace.apply(held).unwrap();
+    let more = workspace.apply(held).unwrap().added;
     assert_eq!(added.len() + more.len(), BATCH_SIZE + 1);
     let object = workspace.scene().get(id).unwrap();
-    assert_eq!((object.bounds, object.payload), (moved, added[7]));
-    let last = workspace.object_of(*more.last().unwrap()).unwrap();
+    assert_eq!((object.bounds, object.payload.asset), (moved, added[7]));
+    let last = workspace.objects_of(*more.last().unwrap()).next().unwrap();
     assert_eq!(
         workspace.scene().get(last).unwrap().bounds,
         layout::slot(BATCH_SIZE)
@@ -405,13 +410,15 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
     assert!(matches!(workspace.ingestion(), Ingestion::None));
 
     let current = discovery.start(second.0.clone(), LIMITS).unwrap();
-    workspace.begin(current);
+    workspace.begin(current, second.0.clone());
     assert!(workspace.scene().get(id).is_none());
     assert!(workspace.catalog().get(added[0]).is_none());
     let stale = Batch {
         generation: first_generation,
         observations: Vec::new(),
         progress: Progress::default(),
+        findings: Vec::new(),
+        volumes: Vec::new(),
         flushed_at: Instant::now(),
         end: Some(ScanEnd::EntryLimit),
     };
@@ -424,10 +431,12 @@ fn ingestion_keeps_placed_objects_and_ignores_stale_or_late_batches() {
         generation: batch.generation,
         observations: [batch.observations.clone(), batch.observations.clone()].concat(),
         progress: batch.progress.clone(),
+        findings: Vec::new(),
+        volumes: Vec::new(),
         flushed_at: Instant::now(),
         end: None,
     };
-    assert_eq!(workspace.apply(duplicated).unwrap().len(), 1);
-    assert_eq!(workspace.apply(batch).unwrap().len(), 0);
+    assert_eq!(workspace.apply(duplicated).unwrap().added.len(), 1);
+    assert_eq!(workspace.apply(batch).unwrap().added.len(), 0);
     assert_eq!(workspace.scene().objects().len(), 1);
 }
