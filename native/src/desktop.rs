@@ -186,7 +186,6 @@ pub fn run() -> ExitCode {
                 MenuItem::action("Other Side", SwitchSide),
                 MenuItem::action("Link or Unlink Sides", LinkSides),
                 MenuItem::separator(),
-                MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ActualSize),

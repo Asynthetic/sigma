@@ -501,11 +501,13 @@ impl<T, K: Subject> Previews<T, K> {
         }
     }
 
-    /// Lets a subject without a preview begin with everything that is known about
-    /// `other`, which has the same file. `make` turns the largest preview of at
-    /// most `bytes` into one for the new subject, to show until its own is there.
+    /// Lets a subject that has neither a preview nor a failure begin with everything
+    /// that is known about `other`, which has the same file. `make` turns the largest
+    /// preview of at most `bytes` into one for the new subject, to show until its own
+    /// is there.
     pub fn adopt(&mut self, new: K, other: K, bytes: u64, make: impl FnOnce(&T) -> T) -> u64 {
-        if self.knows(new) {
+        // One that failed must not forget that, or it would be read again forever.
+        if self.knows(new) || self.failure(new).is_some() {
             return 0;
         }
         let Some(from) = self.entries.get(&other).filter(|e| e.source.is_some()) else {

@@ -445,7 +445,7 @@ impl WorkspaceView {
     ) {
         let demand = |&(object, bounds): &(ObjectId, Rect)| {
             Some(Demand {
-                asset: self.shown(object)?,
+                asset: self.shown(object).filter(|it| self.has_picture(it.asset))?,
                 pixels: bounds.width.max(bounds.height) * scale,
                 distance: 0.0,
                 selected: false,
@@ -795,7 +795,7 @@ impl WorkspaceView {
     }
 
     /// Runs a command that can change which objects are flagged.
-    fn flag(
+    pub fn flag(
         &mut self,
         cx: &mut Context<Self>,
         run: impl FnOnce(&mut Workspace, &mut Canvas) -> bool,
@@ -1249,11 +1249,11 @@ impl Render for WorkspaceView {
                     view.offer_recovery(window, cx);
                 }))
             })
-            .when(self.workspace.can_undo(), |div| {
-                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.flag(cx, Workspace::undo)))
+            .when(self.can_undo(), |div| {
+                div.on_action(cx.listener(|view, _: &Undo, _, cx| view.travel(false, cx)))
             })
-            .when(self.workspace.can_redo(), |div| {
-                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.flag(cx, Workspace::redo)))
+            .when(self.can_redo(), |div| {
+                div.on_action(cx.listener(|view, _: &Redo, _, cx| view.travel(true, cx)))
             })
             .when(!self.canvas.selection().ids().is_empty(), |div| {
                 div.on_action(cx.listener(|view, _: &ToggleFlag, _, cx| {
@@ -2255,6 +2255,36 @@ pub mod tests {
         choose_objects(&view, &[0], cx);
         cx.simulate_keystrokes("f");
         assert_eq!(state(cx), (1, 7, true));
+    }
+
+    #[gpui::test]
+    fn a_turned_photo_that_went_away_says_so_and_is_left_alone(cx: &mut TestAppContext) {
+        let fixture = Fixture::new(0);
+        fixture.image("a.png");
+        let (view, cx) = open_view(Some(fixture.0.clone()), cx);
+        finish(&view, cx);
+        settle(&view, cx);
+        view.update(cx, |view, cx| {
+            view.canvas.select_all(view.workspace.scene());
+            view.edit(cx, |workspace, canvas| workspace.turn(canvas, Turn::Right));
+        });
+        settle(&view, cx);
+        std::fs::write(fixture.0.join("a.png"), b"no picture").unwrap();
+        let probes =
+            |cx: &mut VisualTestContext| view.read_with(cx, |view, _| view.previews.stats().probes);
+        let before = probes(cx);
+        view.update(cx, |view, cx| {
+            view.previews.recheck();
+            cx.notify();
+        });
+        for _ in 0..1_000 {
+            cx.executor().tick();
+        }
+        assert!(probes(cx) - before < 10, "{}", probes(cx) - before);
+        view.read_with(cx, |view, _| {
+            let id = view.workspace.scene().objects()[0].id;
+            assert!(view.remark(id).is_some());
+        });
     }
 
     #[gpui::test]
