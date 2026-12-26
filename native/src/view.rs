@@ -534,6 +534,12 @@ impl WorkspaceView {
             self.workspace
                 .learn_size(&mut self.canvas, shown.asset, width, height);
         }
+        // Its other turns may still be those of an older file.
+        if let Some(source) = self.previews.source(shown).copied() {
+            for other in shown.others() {
+                self.previews.outdate(other, source.fingerprint);
+            }
+        }
         if changed {
             cx.notify();
         }

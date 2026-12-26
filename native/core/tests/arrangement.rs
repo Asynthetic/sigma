@@ -432,6 +432,22 @@ fn a_sheet_of_everything_stays_where_it_is_and_one_at_the_edge_of_the_world_is_r
 }
 
 #[test]
+fn nothing_is_turned_to_where_it_could_not_be_saved() {
+    let (mut workspace, mut canvas) = workspace(2);
+    let all = ids(&workspace);
+    let edge = Rect::new(document::MAX_LENGTH, 0., 400., 100.);
+    workspace.scene_mut().set_bounds(all[0], edge);
+    canvas.select_all(workspace.scene());
+    assert!(workspace.turn(&mut canvas, Turn::Right));
+    assert_eq!(
+        (turn(&workspace, all[0]), bounds(&workspace, all[0])),
+        (Turn::None, edge)
+    );
+    assert_eq!(turn(&workspace, all[1]), Turn::Right);
+    text(&workspace.snapshot(canvas.looks_at()));
+}
+
+#[test]
 #[ignore = "a measurement, for a release build"]
 fn what_arranging_many_objects_costs() {
     for count in [1_000, 10_000, 100_000] {
