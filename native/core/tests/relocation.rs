@@ -50,7 +50,11 @@ const COUNT: u64 = 40;
 fn photos(folder: &Path, size: impl Fn(u64) -> u64, hour: u64) {
     fs::create_dir_all(folder).unwrap();
     for index in 0..COUNT {
-        let file = File::create(folder.join(format!("DSCF{index:04}.RAF"))).unwrap();
+        // Emptying a file first would give it another number on exFAT.
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        let path = folder.join(format!("DSCF{index:04}.RAF"));
+        let file = options.open(path).unwrap();
         file.set_len(size(index)).unwrap();
         let taken = Duration::from_secs(1_600_000_000 + hour * 3600 + index);
         file.set_modified(SystemTime::UNIX_EPOCH + taken).unwrap();
