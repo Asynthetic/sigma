@@ -25,7 +25,8 @@
 //!
 //! - A surface has the size that the object takes on screen, in four steps, and at
 //!   most that of a 4K frame: 12 MiB. A player has at most [`SURFACES`] of them,
-//!   which makes 119 MiB. Its decoder holds a few frames of its own on top.
+//!   which makes 119 MiB. Its decoder holds frames of its own on top. Playing 4K
+//!   took about 160 MiB in all.
 //! - One player is open. One more may be closing, and a third waits for it.
 //! - While the size changes, frames of both sizes are in the queue.
 

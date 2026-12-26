@@ -13,6 +13,9 @@
 //!   here.
 //! - `jitter` is how much later or earlier than its time stamp a frame came after
 //!   the one before. The display alone causes up to one of its frames.
+//! - `footprint_mib` contains `previews_mib`, which grow with every video seen.
+//!   Compare the difference in the first line, before anything has played, with that
+//!   in the last, after everything was closed.
 //! - `draw` is GPUI's work on the main thread for one frame of the window.
 //!
 //! Keep the window in front. macOS asks for no frames while it is covered, so the
@@ -117,7 +120,7 @@ pub fn start(view: &Entity<WorkspaceView>, window: &mut Window) -> bool {
     println!(
         "round,video,seconds,width,height,rate,surface,first_ms,seek_p50,seek_p95,seek_p99,\
          seek_max,shown,dropped,jitter_p50,jitter_p95,jitter_p99,draw_p50,draw_p99,draw_max,\
-         late_draws,open,closing,footprint_mib,active,end"
+         late_draws,open,closing,previews_mib,footprint_mib,active,end"
     );
     set_trace_enabled(true);
     let now = Instant::now();
@@ -164,7 +167,6 @@ impl Watch {
                 let read = matches!(view.workspace.ingestion(), Ingestion::Ended(..));
                 if read {
                     self.videos = self.find(cx);
-                    println!("before,,,,,,,,,,,,,,,,,,,,,,,{},,", footprint());
                     if self.videos.is_empty() {
                         eprintln!("There is no video to watch.");
                         return cx.quit();
@@ -177,6 +179,9 @@ impl Watch {
             }
             Phase::Poster => {
                 if view.has_controls() && view.previews.is_settled() {
+                    if self.round == 0 {
+                        self.report("before", &mut Measured::default(), "", cx);
+                    }
                     self.collector = FrameTimingCollector::new();
                     self.toggle(cx);
                     self.enter(Phase::First);
@@ -357,7 +362,7 @@ impl Watch {
         // Names of files stay out of it.
         println!(
             "{round},{},{:.0},{width},{height},{rate:.2},{across}x{down},{:.1},{:.1},{:.1},{:.1},\
-             {:.1},{},{},{:.1},{:.1},{:.1},{:.2},{:.2},{:.2},{},{open},{closing},{},{},{end}",
+             {:.1},{},{},{:.1},{:.1},{:.1},{:.2},{:.2},{:.2},{},{open},{closing},{},{},{},{end}",
             self.round % self.videos.len(),
             self.started.elapsed().as_secs_f64(),
             at(&mut measured.first, 50),
@@ -374,6 +379,7 @@ impl Watch {
             at(&mut measured.draws, 99),
             at(&mut measured.draws, 100),
             measured.late_draws,
+            view.previews.stats().held_bytes >> 20,
             footprint(),
             !self.inactive,
         );
