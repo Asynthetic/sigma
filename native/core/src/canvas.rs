@@ -238,10 +238,10 @@ impl Canvas {
         std::mem::take(&mut self.edits)
     }
 
-    /// Forgets selected objects that no longer exist.
+    /// Forgets selected objects that no longer exist or are hidden.
     pub fn prune<T>(&mut self, scene: &Scene<T>) {
         let ids = self.selection.ids().iter().copied();
-        self.selection = ids.filter(|&id| scene.get(id).is_some()).collect();
+        self.selection = ids.filter(|&id| scene.is_shown(id)).collect();
     }
 
     pub fn select(&mut self, selection: Selection) {
@@ -395,22 +395,31 @@ impl Canvas {
     /// Ends the gesture in progress and selects everything.
     pub fn select_all<T>(&mut self, scene: &Scene<T>) {
         self.release(scene);
-        self.selection = scene.objects().iter().map(|object| object.id).collect();
+        self.selection = scene.shown().map(|object| object.id).collect();
+    }
+
+    /// Selects the object whose middle is nearest to a point, and shows it.
+    pub fn select_nearest<T>(&mut self, scene: &mut Scene<T>, to: Point) {
+        let distance = |bounds: Rect| {
+            let middle = bounds.middle();
+            (middle.x - to.x).hypot(middle.y - to.y)
+        };
+        let distances = scene.shown().map(|o| (distance(o.bounds), o.id));
+        if let Some((_, id)) = distances.min_by(|a, b| a.0.total_cmp(&b.0)) {
+            self.selection = [id].into_iter().collect();
+            self.show_selection(scene);
+        }
     }
 
     /// Selects the nearest object on one side of the selection and shows it.
     /// Without a selection, starts in the middle of the screen.
     pub fn step<T>(&mut self, scene: &mut Scene<T>, side: Side) {
-        let middle = |bounds: Rect| Point {
-            x: bounds.origin.x + bounds.width / 2.0,
-            y: bounds.origin.y + bounds.height / 2.0,
-        };
-        let selected = self.selected_bounds(scene).map(middle);
+        let selected = self.selected_bounds(scene).map(Rect::middle);
         let from = selected.unwrap_or_else(|| self.camera.to_world(self.center()));
         // Distance along the direction, and across it with twice the weight.
         // Whatever is more to another side does not count.
         let cost = |bounds: Rect| {
-            let to = middle(bounds);
+            let to = bounds.middle();
             let (x, y) = (to.x - from.x, to.y - from.y);
             let (along, across) = match side {
                 Side::Left => (-x, y),
@@ -425,7 +434,7 @@ impl Canvas {
                 None => Some(x.hypot(y)),
             }
         };
-        let others = scene.objects().iter();
+        let others = scene.shown();
         let others = others.filter(|object| !self.selection.contains(object.id));
         let costs = others.filter_map(|object| Some((cost(object.bounds)?, object.id)));
         if let Some((_, id)) = costs.min_by(|a, b| a.0.total_cmp(&b.0)) {

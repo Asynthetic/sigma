@@ -58,7 +58,18 @@ struct Record {
     key: Key,
     revision: Option<Revision>,
     pixels: Option<(u32, u32)>,
+    flagged: bool,
     presence: Presence,
+}
+
+/// Which objects are shown. Belongs to the session: a workspace opens with all of
+/// them, so that nothing seems to be missing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    /// Only those whose asset is flagged.
+    Flagged,
 }
 
 /// Assets that a batch affected.
@@ -78,6 +89,11 @@ pub struct Workspace {
     /// Which objects show an asset.
     placements: BTreeSet<(AssetId, ObjectId)>,
     history: History,
+    filter: Filter,
+    /// Where the canvas looked before the filter, to return there.
+    unfiltered: Option<(Point, f64)>,
+    /// How many assets are flagged.
+    flagged: usize,
     generation: Option<Generation>,
     ingestion: Ingestion,
     /// See [`Self::exchanged`].
@@ -104,6 +120,9 @@ impl Default for Workspace {
             records: Vec::new(),
             placements: BTreeSet::new(),
             history: History::default(),
+            filter: Filter::All,
+            unfiltered: None,
+            flagged: 0,
             generation: None,
             ingestion: Ingestion::None,
             exchanged: 0,
@@ -190,8 +209,10 @@ impl Workspace {
                 key: asset.key,
                 revision: asset.revision,
                 pixels: asset.pixels,
+                flagged: asset.flagged,
                 presence: Presence::Unchecked,
             });
+            self.flagged += usize::from(asset.flagged);
         }
         for object in document.objects {
             if let Some(&asset) = ids.get(&object.asset) {
@@ -234,6 +255,7 @@ impl Workspace {
                     locator: asset.locator.clone(),
                     revision: record.revision,
                     pixels: record.pixels,
+                    flagged: record.flagged,
                 })
                 .collect(),
             objects: self
@@ -290,6 +312,7 @@ impl Workspace {
                         key,
                         revision,
                         pixels: None,
+                        flagged: false,
                         presence: Presence::Found,
                     });
                     let (index, slot) = slots.next().expect("one per file");
@@ -314,6 +337,9 @@ impl Workspace {
                     }
                 }
             }
+        }
+        if !applied.added.is_empty() && self.filter != Filter::All {
+            self.hide_others();
         }
         if !batch.volumes.is_empty() {
             self.volumes = batch.volumes;
@@ -384,7 +410,7 @@ impl Workspace {
                 break;
             }
             if round == ROUNDS {
-                let beyond = self.scene.extent().and_then(layout::first_slot_beyond);
+                let beyond = self.scene.full_extent().and_then(layout::first_slot_beyond);
                 next = next.max(beyond.unwrap_or(next));
             }
             let slots: Vec<_> = (next..next + count - free.len())
@@ -394,7 +420,7 @@ impl Workspace {
             let area = slots.iter().map(|(_, slot)| *slot).reduce(Rect::union);
             let nearby: Vec<_> = area
                 .into_iter()
-                .flat_map(|area| self.scene.visible(area))
+                .flat_map(|area| self.scene.occupying(area))
                 .map(|object| object.bounds)
                 .collect();
             // Nothing lies beyond everything, unless that would be too far away.
@@ -476,6 +502,94 @@ impl Workspace {
     /// Size of the media of an asset as displayed, once known.
     pub fn pixels(&self, asset: AssetId) -> Option<(u32, u32)> {
         self.record(asset)?.pixels
+    }
+
+    pub fn is_flagged(&self, asset: AssetId) -> bool {
+        self.record(asset).is_some_and(|record| record.flagged)
+    }
+
+    /// How many assets are flagged, also those without an object.
+    pub fn flagged(&self) -> usize {
+        self.flagged
+    }
+
+    pub fn filter(&self) -> Filter {
+        self.filter
+    }
+
+    /// Shows only some of the objects, or all again. Nothing moves, and this is no
+    /// edit. The canvas stays where it is if that shows something, and otherwise
+    /// goes to what is left. Showing all of them returns to the earlier view.
+    pub fn show(&mut self, canvas: &mut Canvas, filter: Filter) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.hide_others();
+        canvas.prune(&self.scene);
+        if filter == Filter::All {
+            if let Some((center, zoom)) = self.unfiltered.take() {
+                canvas.look_at(center, zoom);
+            }
+            return;
+        }
+        self.unfiltered = Some(canvas.looks_at());
+        let area = canvas.camera().visible_world(canvas.viewport());
+        if self.scene.visible(area).next().is_none() {
+            canvas.fit_all(&mut self.scene);
+        }
+    }
+
+    /// Hides what the filter leaves out.
+    fn hide_others(&mut self) {
+        let (catalog, records) = (&self.catalog, &self.records);
+        match self.filter {
+            Filter::All => self.scene.hide(|_| false),
+            Filter::Flagged => self.scene.hide(|object| {
+                let record = catalog.index(object.payload.asset);
+                !record.is_some_and(|index| records[index].flagged)
+            }),
+        }
+    }
+
+    /// Flags what the selected objects show, or removes the flag if all of it has
+    /// one. All objects of an asset share its flag.
+    pub fn toggle_flag(&mut self, canvas: &mut Canvas) -> bool {
+        let assets = self.selected_assets(canvas);
+        let flagged = assets.iter().all(|&asset| self.is_flagged(asset));
+        self.flag(canvas, !flagged)
+    }
+
+    /// Sets the flag of everything that the selected objects show. Returns false
+    /// if nothing changed. When the filter then hides the whole selection, the
+    /// nearest object that is left takes its place, to go on from there.
+    pub fn flag(&mut self, canvas: &mut Canvas, flagged: bool) -> bool {
+        let mut assets = self.selected_assets(canvas);
+        assets.retain(|&asset| self.is_flagged(asset) != flagged);
+        if assets.is_empty() {
+            return false;
+        }
+        let selected = canvas.selection().ids().iter().copied();
+        let from = self.scene.bounds_of(selected).map(Rect::middle);
+        let mut change = Change::Flag { assets, flagged };
+        self.apply_change(canvas, &mut change, true);
+        self.history.record(change);
+        if canvas.selection().ids().is_empty()
+            && let Some(from) = from
+        {
+            canvas.select_nearest(&mut self.scene, from);
+        }
+        true
+    }
+
+    /// What the selected objects show, each once.
+    fn selected_assets(&self, canvas: &Canvas) -> Vec<AssetId> {
+        let objects = canvas.selection().ids().iter();
+        let assets = objects.filter_map(|&id| Some(self.scene.get(id)?.payload.asset));
+        let mut assets: Vec<_> = assets.collect();
+        assets.sort_unstable();
+        assets.dedup();
+        assets
     }
 
     /// The files that could not be found.
@@ -683,6 +797,21 @@ impl Workspace {
                     for Object { id, payload, .. } in absent {
                         self.placements.remove(&(payload.asset, *id));
                     }
+                }
+                // What was put back may have been hidden when it was taken out.
+                self.hide_others();
+                canvas.prune(&self.scene);
+            }
+            Change::Flag { assets, flagged } => {
+                let flagged = *flagged == forward;
+                for &asset in assets.iter() {
+                    let record = self.record_mut(asset);
+                    let before = std::mem::replace(&mut record.flagged, flagged);
+                    self.flagged += usize::from(flagged);
+                    self.flagged -= usize::from(before);
+                }
+                if self.filter != Filter::All {
+                    self.hide_others();
                     canvas.prune(&self.scene);
                 }
             }

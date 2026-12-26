@@ -18,6 +18,8 @@ pub struct Object<T> {
     pub id: ObjectId,
     pub bounds: Rect,
     pub payload: T,
+    /// Left out of what the user sees and can point at. See [`Scene::hide`].
+    hidden: bool,
 }
 
 /// Objects in the order they were inserted, which is also how they are painted,
@@ -59,6 +61,7 @@ impl<T> Scene<T> {
             id,
             bounds,
             payload,
+            hidden: false,
         });
         id
     }
@@ -123,9 +126,28 @@ impl<T> Scene<T> {
         }
     }
 
-    /// All objects in the order they were inserted.
+    /// All objects in the order they were inserted, also hidden ones.
     pub fn objects(&self) -> &[Object<T>] {
         &self.objects
+    }
+
+    /// Hides the objects that this names and shows all others. A hidden object
+    /// keeps its ID, bounds and place in the paint order, but no query finds it.
+    /// Has to be called again when objects were added or put back.
+    pub fn hide(&mut self, is_hidden: impl Fn(&Object<T>) -> bool) {
+        for object in &mut self.objects {
+            object.hidden = is_hidden(object);
+        }
+    }
+
+    /// The objects that are not hidden, in the order they were inserted.
+    pub fn shown(&self) -> impl Iterator<Item = &Object<T>> {
+        self.objects.iter().filter(|object| !object.hidden)
+    }
+
+    /// Whether an object exists and is not hidden.
+    pub fn is_shown(&self, id: ObjectId) -> bool {
+        self.get(id).is_some_and(|object| !object.hidden)
     }
 
     /// Removes every object. IDs issued earlier stay invalid.
@@ -180,7 +202,7 @@ impl<T> Scene<T> {
             .is_some_and(|&raised| raised)
     }
 
-    /// All objects from back to front.
+    /// All objects from back to front, also hidden ones.
     pub fn paint_order(&self) -> impl DoubleEndedIterator<Item = &Object<T>> {
         let rest = self.objects.iter();
         rest.filter(|object| self.raised.is_empty() || !self.is_raised(object.id))
@@ -189,6 +211,12 @@ impl<T> Scene<T> {
 
     /// Objects that overlap an area of the world, in paint order.
     pub fn visible(&self, area: Rect) -> impl DoubleEndedIterator<Item = &Object<T>> {
+        self.occupying(area).filter(|object| !object.hidden)
+    }
+
+    /// Like [`Scene::visible`], but with hidden objects. Whatever looks for a free
+    /// place has to ask this, because hidden objects return to theirs.
+    pub fn occupying(&self, area: Rect) -> impl DoubleEndedIterator<Item = &Object<T>> {
         self.paint_order()
             .filter(move |object| object.bounds.intersects(area))
     }
@@ -197,7 +225,7 @@ impl<T> Scene<T> {
     pub fn hit_test(&self, point: Point) -> Option<ObjectId> {
         self.paint_order()
             .rev()
-            .find(|object| object.bounds.contains(point))
+            .find(|object| !object.hidden && object.bounds.contains(point))
             .map(|object| object.id)
     }
 
@@ -208,8 +236,13 @@ impl<T> Scene<T> {
             .reduce(Rect::union)
     }
 
-    /// The smallest rectangle around everything.
+    /// The smallest rectangle around everything that is not hidden.
     pub fn extent(&self) -> Option<Rect> {
+        self.shown().map(|object| object.bounds).reduce(Rect::union)
+    }
+
+    /// The smallest rectangle around everything, also hidden objects.
+    pub fn full_extent(&self) -> Option<Rect> {
         self.objects
             .iter()
             .map(|object| object.bounds)
