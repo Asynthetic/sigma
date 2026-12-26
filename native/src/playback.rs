@@ -721,12 +721,8 @@ impl WorkspaceView {
     /// The proportions of the frame on screen. Right after the object was turned,
     /// that is still one from before.
     pub fn video_size(&self, object: ObjectId) -> Option<(u32, u32)> {
-        let (width, height) = self.pixels(object)?;
         let frame = self.playback.player.as_ref()?.shown()?.size();
-        match (frame.0 > frame.1) == (width > height) {
-            true => Some((width, height)),
-            false => Some((height, width)),
-        }
+        Some(lying_like(self.pixels(object)?, frame))
     }
 
     /// Draws the frame of the player over `area`, if it has one for this object.
@@ -839,6 +835,16 @@ impl WorkspaceView {
         if let Some(area) = controls.time {
             text(time, area, window);
         }
+    }
+}
+
+/// `media`, or its sides swapped if that is closer to the proportions of `frame`. A
+/// frame has even sides, so one that is almost square can be off by a pixel.
+fn lying_like(media: (u32, u32), frame: (u32, u32)) -> (u32, u32) {
+    let aspect = |(width, height): (u32, u32)| (f64::from(width) / f64::from(height)).ln();
+    match aspect(frame) * aspect(media) < 0.0 && frame.0.abs_diff(frame.1) > 2 {
+        true => (media.1, media.0),
+        false => media,
     }
 }
 
@@ -1580,6 +1586,48 @@ mod tests {
             look(view).is_some_and(|(size, _)| is_wide(size))
         });
         assert_eq!(players(&view, cx), (1, 0));
+    }
+
+    #[test]
+    fn a_frame_from_before_a_turn_keeps_its_proportions() {
+        assert_eq!(lying_like((1920, 1080), (480, 270)), (1920, 1080));
+        assert_eq!(lying_like((1080, 1920), (480, 270)), (1920, 1080));
+        assert_eq!(lying_like((600, 600), (480, 480)), (600, 600));
+        for media in [(1000, 998), (998, 1000)] {
+            for frame in [(480, 480), (480, 482), (482, 480)] {
+                assert_eq!(lying_like(media, frame), media);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn turning_back_after_the_file_was_replaced_plays_on(cx: &mut TestAppContext) {
+        let (fixture, view, cx) = opened(&["count-h264-1080p30.mp4"], cx);
+        let path = fixture.0.join("0 count-h264-1080p30.mp4");
+        let settled = |cx: &mut VisualTestContext| {
+            until(&view, cx, "its poster", |view| {
+                view.previews.is_settled() && view.subject().is_some()
+            });
+        };
+        cx.simulate_keystrokes("r");
+        settled(cx);
+        // Only the turned one is on screen when the app notices.
+        let before = view.read_with(cx, |view, _| view.subject());
+        fs::copy(clip("h264.mp4"), &path).unwrap();
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        until(&view, cx, "the new file", |view| view.subject() != before);
+        settled(cx);
+        paused(&view, cx);
+        assert_eq!(remark(&view, cx), None);
+        cx.simulate_keystrokes("shift-r");
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(2));
+            frame(cx);
+        }
+        settled(cx);
+        assert_eq!(players(&view, cx), (1, 0), "the file did not change again");
+        assert_eq!(remark(&view, cx), None);
     }
 
     #[gpui::test]
